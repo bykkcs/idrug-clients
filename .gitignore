@@ -1,0 +1,34 @@
+# Local credentials and signing keys
+.env
+.env.*
+!.env.example
+**/google-services.json
+**/service-account*.json
+**/*firebase-adminsdk*.json
+*.pem
+*.key
+*.jks
+*.keystore
+*.p12
+*.pfx
+local.properties
+# Build output and local tools
+**/.gradle*/
+**/.kotlin/
+**/.idea/
+**/.cxx/
+**/build/
+**/target/
+**/target-core/
+**/toolchains/
+**/dist/
+**/release-private/
+**/reports/
+**/node_modules/
+**/__pycache__/
+*.pyc
+*.log
+*.jsonl
+*.Zone.Identifier
+.DS_Store
+Thumbs.db

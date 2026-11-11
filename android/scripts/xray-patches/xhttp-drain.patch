@@ -1,0 +1,104 @@
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -80,6 +80,8 @@
+ 	}
+ 
+ 	xmuxClient := xmuxManager.GetXmuxClient(ctx)
++	// Reserve under the pool lock: retirement cannot close a selected client.
++	xmuxClient.AddRunning()
+ 	return xmuxClient.XmuxConn.(DialerClient), xmuxClient
+ }
+ 
+@@ -403,12 +405,6 @@
+ 		errors.LogInfo(ctx, fmt.Sprintf("XHTTP is downloading from %s, mode %s, HTTP version %s, host %s", dest2, "stream-down", httpVersion2, requestURL2.Host))
+ 	}
+ 
+-	if xmuxClient != nil {
+-		xmuxClient.AddRunning()
+-	}
+-	if xmuxClient2 != nil && xmuxClient2 != xmuxClient {
+-		xmuxClient2.AddRunning()
+-	}
+ 	var closed atomic.Int32
+ 
+ 	reader, writer := io.Pipe()
+@@ -421,7 +417,7 @@
+ 			if xmuxClient != nil {
+ 				xmuxClient.DoneRunning()
+ 			}
+-			if xmuxClient2 != nil && xmuxClient2 != xmuxClient {
++			if xmuxClient2 != nil && transportConfiguration.DownloadSettings != nil {
+ 				xmuxClient2.DoneRunning()
+ 			}
+ 		},
+@@ -434,7 +430,8 @@
+ 			xmuxClient.LeftRequests.Add(-1)
+ 		}
+ 		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, reader, false)
+-		if err != nil { // browser dialer only
++		if err != nil { // browser dialer or retired owner
++			conn.Close()
+ 			return nil, err
+ 		}
+ 		return stat.Connection(&conn), nil
+@@ -443,7 +440,8 @@
+ 			xmuxClient2.LeftRequests.Add(-1)
+ 		}
+ 		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient2.OpenStream(ctx, requestURL2.String(), sessionId, nil, false)
+-		if err != nil { // browser dialer only
++		if err != nil { // browser dialer or retired owner
++			conn.Close()
+ 			return nil, err
+ 		}
+ 	}
+@@ -452,7 +450,8 @@
+ 			xmuxClient.LeftRequests.Add(-1)
+ 		}
+ 		_, _, _, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, reader, true)
+-		if err != nil { // browser dialer only
++		if err != nil { // browser dialer or retired owner
++			conn.Close()
+ 			return nil, err
+ 		}
+ 		return stat.Connection(&conn), nil
+@@ -483,6 +482,10 @@
+ 
+ 		dynamicHTTPClient := httpClient
+ 		dynamicXmuxClient := xmuxClient
++		ownsDynamicLease := false
++		defer func() {
++			if ownsDynamicLease && dynamicXmuxClient != nil { dynamicXmuxClient.DoneRunning() }
++		}()
+ 		for {
+ 			// by offloading the uploads into a buffered pipe, multiple conn.Write
+ 			// calls get automatically batched together into larger POST requests.
+@@ -519,10 +522,17 @@
+ 
+ 				if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 ||
+ 					(dynamicXmuxClient.UnreusableAt != time.Time{} && lastWrite.After(dynamicXmuxClient.UnreusableAt))) {
++					previousLease := dynamicXmuxClient
+ 					dynamicHTTPClient, dynamicXmuxClient = getHTTPClient(ctx, dest, streamSettings)
+-				}
+-
+-				go func(hClient DialerClient) {
++					if ownsDynamicLease && previousLease != nil { previousLease.DoneRunning() }
++					ownsDynamicLease = true
++				}
++
++				// A POST can outlive the loop's next pool rotation. Keep its
++				// transport until the response/error, not just WroteRequest.
++				if dynamicXmuxClient != nil { dynamicXmuxClient.AddRunning() }
++				go func(hClient DialerClient, lease *XmuxClient) {
++					if lease != nil { defer lease.DoneRunning() }
+ 					err := hClient.PostPacket(
+ 						ctx,
+ 						requestURL.String(),
+@@ -536,7 +546,7 @@
+ 						uploadPipeReader.Interrupt()
+ 						doSplit.Store(false)
+ 					}
+-				}(dynamicHTTPClient)
++				}(dynamicHTTPClient, dynamicXmuxClient)
+ 
+ 				if _, ok := dynamicHTTPClient.(*DefaultDialerClient); ok {
+ 					<-wroteRequest.Wait()

@@ -1,0 +1,132 @@
+--- a/common/signal/timer.go
++++ b/common/signal/timer.go
+@@ -2,26 +2,25 @@
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"sync"
+-	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/task"
+ )
+ 
+-type ActivityUpdater interface {
+-	Update()
+-}
++type ActivityUpdater interface{ Update() }
+ 
+ type ActivityTimer struct {
+-	mu        sync.RWMutex
++	mu        sync.Mutex
+ 	updated   chan struct{}
+ 	checkTask *task.Periodic
+ 	onTimeout func()
+-	consumed  atomic.Bool
+-	once      sync.Once
++	consumed  bool
+ }
++
++var errRetiredActivityCheck = errors.New("activity check retired")
+ 
+ func (t *ActivityTimer) Update() {
+ 	select {
+@@ -30,56 +29,67 @@
+ 	}
+ }
+ 
+-func (t *ActivityTimer) check() error {
++// A callback from a replaced task must not consume the new task's activity or
++// expire its deadline. Never invoke Periodic.Start or user callbacks under mu:
++// Start executes the first check synchronously and callbacks may call Close.
++func (t *ActivityTimer) check(owner *task.Periodic) error {
++	t.mu.Lock()
++	if t.consumed || t.checkTask != owner {
++		t.mu.Unlock()
++		return errRetiredActivityCheck
++	}
+ 	select {
+ 	case <-t.updated:
++		t.mu.Unlock()
++		return nil
+ 	default:
+-		t.finish()
++		t.consumed = true
++		t.checkTask = nil
++		t.mu.Unlock()
++		_ = owner.Close()
++		t.onTimeout()
++		return nil
+ 	}
+-	return nil
+ }
+ 
+ func (t *ActivityTimer) finish() {
+-	t.once.Do(func() {
+-		t.consumed.Store(true)
+-		t.mu.Lock()
+-		defer t.mu.Unlock()
+-
+-		common.CloseIfExists(t.checkTask)
+-		t.onTimeout()
+-	})
++	t.mu.Lock()
++	if t.consumed {
++		t.mu.Unlock()
++		return
++	}
++	t.consumed = true
++	old := t.checkTask
++	t.checkTask = nil
++	t.mu.Unlock()
++	common.CloseIfExists(old)
++	t.onTimeout()
+ }
+ 
+ func (t *ActivityTimer) SetTimeout(timeout time.Duration) {
+-	if t.consumed.Load() {
+-		return
+-	}
+ 	if timeout == 0 {
+ 		t.finish()
+ 		return
+ 	}
+-
++	next := &task.Periodic{Interval: timeout}
++	next.Execute = func() error { return t.check(next) }
+ 	t.mu.Lock()
+-	defer t.mu.Unlock()
+-	// double check, just in case
+-	if t.consumed.Load() {
++	if t.consumed {
++		t.mu.Unlock()
+ 		return
+ 	}
+-	newCheckTask := &task.Periodic{
+-		Interval: timeout,
+-		Execute:  t.check,
+-	}
+-	common.CloseIfExists(t.checkTask)
+-	t.checkTask = newCheckTask
++	old := t.checkTask
++	t.checkTask = next
+ 	t.Update()
+-	common.Must(newCheckTask.Start())
++	t.mu.Unlock()
++	common.CloseIfExists(old)
++	// Another SetTimeout/finish can retire next before Start. Its synchronous
++	// ownership check then returns an error, stopping it without a stale timer.
++	_ = next.Start()
+ }
+ 
+ func CancelAfterInactivity(ctx context.Context, cancel context.CancelFunc, timeout time.Duration) *ActivityTimer {
+-	timer := &ActivityTimer{
+-		updated:   make(chan struct{}, 1),
+-		onTimeout: cancel,
+-	}
++	timer := &ActivityTimer{updated: make(chan struct{}, 1), onTimeout: cancel}
+ 	timer.SetTimeout(timeout)
+ 	return timer
+ }

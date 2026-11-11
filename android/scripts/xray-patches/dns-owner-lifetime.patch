@@ -1,0 +1,164 @@
+--- a/app/dns/cache_controller.go
++++ b/app/dns/cache_controller.go
+@@ -25,6 +25,11 @@
+ )
+ 
+ type CacheController struct {
++	lifetime context.Context
++	cancelLifetime context.CancelFunc
++	lifecycleMu sync.Mutex
++	closed bool // protected by RWMutex
++
+ 	name            string
+ 	disableCache    bool
+ 	serveStale      bool
+@@ -41,7 +46,9 @@
+ }
+ 
+ func NewCacheController(name string, disableCache bool, serveStale bool, serveExpiredTTL uint32) *CacheController {
++	ctx, cancel := context.WithCancel(context.Background())
+ 	c := &CacheController{
++		lifetime: ctx, cancelLifetime: cancel,
+ 		name:            name,
+ 		disableCache:    disableCache,
+ 		serveStale:      serveStale,
+@@ -221,6 +228,7 @@
+ func (c *CacheController) flush(batch []migrationEntry) {
+ 	c.Lock()
+ 	defer c.Unlock()
++	if c.closed { return }
+ 
+ 	for _, dirty := range batch {
+ 		if cur := c.ips[dirty.key]; cur != nil {
+@@ -243,6 +251,7 @@
+ }
+ 
+ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
++	if c.lifetime.Err() != nil { return }
+ 	rtt := time.Since(req.start)
+ 
+ 	switch req.reqType {
+@@ -258,6 +267,7 @@
+ 	}
+ 
+ 	c.Lock()
++	if c.closed { c.Unlock(); return }
+ 	lockWait := time.Since(req.start) - rtt
+ 
+ 	newRec := &record{}
+@@ -304,7 +314,9 @@
+ 	errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt, ", lock: ", lockWait)
+ 
+ 	if !c.serveStale || c.serveExpiredTTL != 0 {
+-		common.Must(c.cacheCleanup.Start())
++		c.lifecycleMu.Lock()
++		if c.lifetime.Err() == nil { common.Must(c.cacheCleanup.Start()) }
++		c.lifecycleMu.Unlock()
+ 	}
+ }
+ 
+--- a/app/dns/nameserver_cached.go
++++ b/app/dns/nameserver_cached.go
+@@ -23,6 +23,7 @@
+ 	fqdn := Fqdn(domain)
+ 
+ 	cache := s.getCacheController()
++	if cache.lifetime.Err() != nil { return nil, 0, cache.lifetime.Err() }
+ 	if !cache.disableCache {
+ 		if rec := cache.findRecords(fqdn); rec != nil {
+ 			ips, ttl, err := merge(option, rec.A, rec.AAAA)
+@@ -55,6 +56,12 @@
+ }
+ 
+ func fetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) ([]net.IP, uint32, error) {
++	owner := s.getCacheController().lifetime
++	if owner.Err() != nil { return nil, 0, owner.Err() }
++	ctx, cancel := context.WithCancel(ctx)
++	stop := context.AfterFunc(owner, cancel)
++	defer func() { stop(); cancel() }()
++
+ 	key := fqdn
+ 	switch {
+ 	case option.IPv4Enable && option.IPv6Enable:
+--- a/app/dns/dns.go
++++ b/app/dns/dns.go
+@@ -209,6 +209,12 @@
+ 
+ // Close implements common.Closable.
+ func (s *DNS) Close() error {
++	// Cancel DNS work before draining transports. Optimistic cache refreshes
++	// intentionally outlive callers, but must never outlive their core owner.
++	for _, client := range s.clients {
++		if server, ok := client.server.(CachedNameserver); ok { server.getCacheController().close() }
++	}
++
+ 	for _, client := range s.clients {
+ 		if closer, ok := client.server.(interface{ Close() error }); ok {
+ 			_ = closer.Close()
+--- a/app/dns/nameserver_tcp.go
++++ b/app/dns/nameserver_tcp.go
+@@ -21,6 +21,7 @@
+ 
+ // TCPNameServer implemented DNS over TCP (RFC7766).
+ type TCPNameServer struct {
++	runtime *dohRuntime
+ 	cacheController *CacheController
+ 	destination     *net.Destination
+ 	reqID           uint32
+@@ -82,6 +83,7 @@
+ 	dest := net.TCPDestination(net.ParseAddress(url.Hostname()), port)
+ 
+ 	s := &TCPNameServer{
++		runtime: newDoHRuntime(),
+ 		cacheController: NewCacheController(prefix+"//"+dest.NetAddr(), disableCache, serveStale, serveExpiredTTL),
+ 		destination:     &dest,
+ 		clientIP:        clientIP,
+@@ -162,7 +164,7 @@
+ 
+ 			defer b.Release()
+ 
+-			conn, err := s.dial(dnsCtx)
++			conn, err := s.dialOwned(dnsCtx)
+ 			if err != nil {
+ 				errors.LogErrorInner(ctx, err, "failed to dial namesever")
+ 				if noResponseErrCh != nil {
+--- a/app/dns/nameserver_udp.go
++++ b/app/dns/nameserver_udp.go
+@@ -129,7 +129,7 @@
+ 			newMsg.Additionals = append(newMsg.Additionals, *opt)
+ 			newMsg.ID = s.newReqID()
+ 			newReq.msg = &newMsg
+-			s.addPendingRequest(&newReq)
++			if !s.addPendingRequest(&newReq) { return }
+ 			b, _ := dns.PackMessage(newReq.msg)
+ 			s.udpServer.Dispatch(toDnsContext(newReq.ctx, s.address.String()), *s.address, b)
+ 			return
+@@ -143,13 +143,18 @@
+ 	return uint16(atomic.AddUint32(&s.reqID, 1))
+ }
+ 
+-func (s *ClassicNameServer) addPendingRequest(req *udpDnsRequest) {
++func (s *ClassicNameServer) addPendingRequest(req *udpDnsRequest) bool {
++	s.cacheController.lifecycleMu.Lock()
++	defer s.cacheController.lifecycleMu.Unlock()
++	if s.cacheController.lifetime.Err() != nil { return false }
++
+ 	s.Lock()
+ 	id := req.msg.ID
+ 	req.expire = time.Now().Add(time.Second * 8)
+ 	s.requests[id] = req
+ 	s.Unlock()
+ 	common.Must(s.requestsCleanup.Start())
++	return true
+ }
+ 
+ // getCacheController implements CachedNameserver.
+@@ -180,7 +185,7 @@
+ 			dnsRequest: *req,
+ 			ctx:        ctx,
+ 		}
+-		s.addPendingRequest(udpReq)
++		if !s.addPendingRequest(udpReq) { return }
+ 		b, err := dns.PackMessage(req.msg)
+ 		if err != nil {
+ 			errors.LogErrorInner(ctx, err, "failed to pack dns query")

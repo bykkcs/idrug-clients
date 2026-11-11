@@ -1,0 +1,19 @@
+<resources>
+    <string name="play_verified_tls">Verify the server certificate (required)</string>
+    <string name="play_payment_unavailable">Could not complete the request. Please try again.</string>
+    <string name="play_consumption_only">You can sign in and use your existing subscription or import a connection profile.</string>
+    <string name="play_privacy_title">Privacy and account</string>
+    <string name="play_privacy_policy">Privacy policy</string>
+    <string name="play_privacy_support">Data used by the app and your rights</string>
+    <string name="play_delete_account">Request account deletion</string>
+    <string name="play_delete_support">Delete your account and associated data, not just sign out</string>
+    <string name="play_delete_body">To delete your account and related data, open the request page and contact support from your account email. Signing out does not delete your account.</string>
+    <string name="play_delete_open">Open request page</string>
+    <string name="play_vpn_title">How iDrug Connections uses VPN</string>
+    <string name="play_vpn_body">To connect, iDrug processes network packets, DNS requests and destination addresses from selected applications and routes them through your chosen VPN server. Traffic to the server is encrypted; its operator may see connection details and data not separately protected by HTTPS. Excluded applications use your ordinary connection. Allow VPN traffic processing?</string>
+    <string name="play_vpn_accept">Agree and continue</string>
+    <string name="play_cancel">Cancel</string>
+    <string name="play_close">Close</string>
+    <string name="play_vpn_consent_required">Open iDrug Connections and accept the VPN disclosure before connecting.</string>
+    <string name="play_encrypted_tunnel_required">This Google Play build requires an encrypted VPN connection with server verification. Use VLESS TLS/REALITY, Trojan TLS, authenticated Shadowsocks, or AmneziaWG.</string>
+</resources>

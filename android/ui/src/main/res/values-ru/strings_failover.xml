@@ -1,0 +1,18 @@
+<resources>
+    <string name="failover_reconnecting">Автоматическое переподключение</string>
+    <string name="failover_waiting">Ожидание рабочего резерва</string>
+    <string name="failover_section">Надёжность подключения</string>
+    <string name="failover_title">Автопереключение</string>
+    <string name="failover_support">Переходить на резерв, если повторные запросы через текущее подключение не проходят.</string>
+    <string name="failover_reserves">Резервные подключения</string>
+    <string name="failover_choose">Выберите, какие подключения можно использовать</string>
+    <string name="failover_selected">Выбрано: %1$d · в порядке приоритета</string>
+    <string name="failover_note">Простой телефона не вызывает переключение. Правила для приложений сохраняются. При выключенном экране проверки идут реже. Автопереключение работает, пока запущен VPN-сервис.</string>
+    <string name="failover_picker_support">Xray и AmneziaWG, подписки и добавленные вручную конфиги. Резервы проверяются сверху вниз. Изменения сохраняются сразу.</string>
+    <string name="failover_empty">Пока нет подключений. Сначала добавьте подписку или импортируйте конфиг.</string>
+    <string name="failover_priority">Приоритет %1$d</string>
+    <string name="failover_move_up">Повысить приоритет</string>
+    <string name="failover_move_down">Понизить приоритет</string>
+    <string name="failover_done">Готово</string>
+    <string name="failover_exhausted">Резервы недоступны. VPN сохранён; повторная попытка через две минуты.</string>
+</resources>

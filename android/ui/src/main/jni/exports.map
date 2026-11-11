@@ -1,0 +1,7 @@
+{
+  global:
+    Java_pw_idrug_connections_engine_NativeBridge_nativeParseYaml;
+    Java_pw_idrug_connections_engine_NativeBridge_nativeBindSocket;
+  local:
+    *;
+};

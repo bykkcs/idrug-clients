@@ -1,0 +1,18 @@
+<resources>
+    <string name="failover_reconnecting">Automatic reconnection</string>
+    <string name="failover_waiting">Waiting for a working reserve</string>
+    <string name="failover_section">Connection reliability</string>
+    <string name="failover_title">Automatic failover</string>
+    <string name="failover_support">Switch to a reserve when repeated requests through the current connection fail.</string>
+    <string name="failover_reserves">Reserve connections</string>
+    <string name="failover_choose">Choose which connections the app may use</string>
+    <string name="failover_selected">Selected: %1$d · in priority order</string>
+    <string name="failover_note">Idle traffic does not trigger a switch. App routing is preserved. Checks run less often with the screen off. Automatic failover works while the VPN service is running.</string>
+    <string name="failover_picker_support">Works with Xray and AmneziaWG, subscriptions and imported configurations. Selected reserves are tried from top to bottom. Changes are saved immediately.</string>
+    <string name="failover_empty">No connections yet. Add a subscription or import a configuration first.</string>
+    <string name="failover_priority">Priority %1$d</string>
+    <string name="failover_move_up">Increase priority</string>
+    <string name="failover_move_down">Decrease priority</string>
+    <string name="failover_done">Done</string>
+    <string name="failover_exhausted">Reserves are unavailable. VPN is retained; another attempt will follow in two minutes.</string>
+</resources>

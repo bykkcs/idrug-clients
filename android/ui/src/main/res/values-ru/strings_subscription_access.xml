@@ -1,0 +1,4 @@
+<resources>
+    <string name="subscription_device_limit_label">Лимит устройств</string>
+    <string name="subscription_device_limit_blocked">Достигнут лимит устройств. Отвяжите другое устройство и обновите подписку.</string>
+</resources>

@@ -1,0 +1,15 @@
+[package]
+name = "idrug-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+idrug-core = { path = "../idrug-core" }
+idrug-runtime = { path = "../idrug-runtime" }
+serde = { workspace = true }
+iced = { version = "=0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "sysinfo", "x11", "tokio", "svg", "advanced"] }
+serde_json.workspace = true
+tokio = { version = "1.48.0", features = ["fs", "rt"] }
+png = "0.18"

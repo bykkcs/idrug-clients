@@ -1,0 +1,41 @@
+--- a/features/dns/localdns/client.go
++++ b/features/dns/localdns/client.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"context"
+ 	"syscall"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -10,6 +11,15 @@
+ 	"github.com/xtls/xray-core/features/dns"
+ 	"github.com/xtls/xray-core/transport/internet"
+ )
++
++// The Android integration installs a resolver backed by its selected physical
++// Network. A protected Go DNS socket alone cannot provide Android private DNS,
++// DNS64 or per-network DNS server selection. Keep the fallback for other hosts.
++var platformResolver atomic.Pointer[net.Resolver]
++
++func SetPlatformResolver(resolver *net.Resolver) *net.Resolver {
++    return platformResolver.Swap(resolver)
++}
+ 
+ // Client is an implementation of dns.Client, which queries localhost for DNS.
+ type Client struct {
+@@ -32,8 +42,12 @@
+ func (c *Client) LookupIP(host string, option dns.IPOption) ([]net.IP, uint32, error) {
+ 	var ips []net.IP
+ 	var err error
+-	if len(internet.Controllers) > 0 {
+-		ips, err = c.r.LookupIP(context.Background(), "ip", host)
++	if resolver := platformResolver.Load(); resolver != nil {
++        ctx, cancel := context.WithTimeout(context.Background(), 16*time.Second)
++        defer cancel()
++        ips, err = resolver.LookupIP(ctx, "ip", host)
++    } else if len(internet.Controllers) > 0 {
++        ips, err = c.r.LookupIP(context.Background(), "ip", host)
+ 	} else {
+ 		ips, err = net.LookupIP(host)
+ 	}

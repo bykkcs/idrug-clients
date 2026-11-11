@@ -1,0 +1,44 @@
+--- a/dns/enhancer.go
++++ b/dns/enhancer.go
+@@ -29,9 +29,6 @@
+ }
+ 
+ func (h *ResolverEnhancer) IsExistFakeIP(ip netip.Addr) bool {
+-	if !h.FakeIPEnabled() {
+-		return false
+-	}
+ 
+ 	if pool := h.fakeIPPool; pool != nil {
+ 		if pool.Exist(ip) {
+@@ -49,9 +46,6 @@
+ }
+ 
+ func (h *ResolverEnhancer) IsFakeIP(ip netip.Addr) bool {
+-	if !h.FakeIPEnabled() {
+-		return false
+-	}
+ 
+ 	if pool := h.fakeIPPool; pool != nil {
+ 		if pool.IPNet().Contains(ip) && ip != pool.Gateway() && ip != pool.Broadcast() {
+@@ -69,9 +63,6 @@
+ }
+ 
+ func (h *ResolverEnhancer) IsFakeBroadcastIP(ip netip.Addr) bool {
+-	if !h.FakeIPEnabled() {
+-		return false
+-	}
+ 
+ 	if pool := h.fakeIPPool; pool != nil {
+ 		if pool.Broadcast() == ip {
+@@ -177,9 +168,8 @@
+ 
+ 	if cfg.EnhancedMode != C.DNSNormal {
+ 		e.fakeIPPool = cfg.FakeIPPool
+-		if cfg.IPv6 {
+-			e.fakeIPPool6 = cfg.FakeIPPool6
+-		}
++		// Retain reverse lookups even when new AAAA answers are disabled.
++		e.fakeIPPool6 = cfg.FakeIPPool6
+ 		e.fakeIPSkipper = cfg.FakeIPSkipper
+ 		e.fakeIPTTL = cfg.FakeIPTTL
+ 		if e.fakeIPTTL < 1 {

@@ -1,0 +1,201 @@
+--- a/ui/src/main/java/pw/idrug/connections/connection/ConnectionController.kt
++++ b/ui/src/main/java/pw/idrug/connections/connection/ConnectionController.kt
+@@ -379,7 +379,8 @@
+         }
+         if (!dispatched) return state()
+ 
+-        if (!waitUntilRunning(prepared.id, expectedNonce, controllerCommand)) {
++        if (waitForStartAcknowledgement(prepared.id, expectedNonce, controllerCommand) ==
++            ConnectionStartWaitDecision.FAILED) {
+             IDrugVpnService.connectionCommandRejection(expectedNonce)?.let { reason ->
+                 synchronized(lock) {
+                     if (commandGeneration == controllerCommand) {
+@@ -404,11 +405,14 @@
+             }
+             throw IllegalStateException(error)
+         }
+-        val connectedState = state()
++        // An accepted offline start remains CONNECTING. Release this blocking
++        // waiter instead of sending STOP after 40s; the Service owns the pending
++        // command until its physical-network callback or an explicit STOP.
++        val observedState = state()
+         // Keep the same-process Binder while the tunnel is alive. It is the
+         // authoritative state source shared by UI and Quick Settings, exactly
+         // as in 2.0.1. disconnect() releases it after native cleanup completes.
+-        return connectedState
++        return observedState
+     }
+ 
+     fun disconnect(): ConnectionState {
+@@ -719,36 +723,38 @@
+     private fun isCurrentCommand(command: Long): Boolean =
+         synchronized(lock) { commandGeneration == command }
+ 
+-    private fun waitUntilRunning(
++    private fun waitForStartAcknowledgement(
+         expectedConfigurationId: UUID,
+         expectedNonce: Long,
+         controllerCommand: Long
+-    ): Boolean {
++    ): ConnectionStartWaitDecision {
+         val deadline = SystemClock.elapsedRealtime() + TimeUnit.SECONDS.toMillis(40)
+         var requestWasAccepted = false
+-        while (SystemClock.elapsedRealtime() < deadline) {
+-            if (!isCurrentCommand(controllerCommand)) return false
+-            if (IDrugVpnService.connectionCommandRejection(expectedNonce) != null) return false
+-            val service = synchronized(lock) { vpnService }
++        while (true) {
++            val service = synchronized(lock) { vpnService ?: IDrugVpnService.liveInstance }
+             val observedNonce = IDrugVpnService.observedRequestedConnectionNonce()
+             if (observedNonce == expectedNonce) requestWasAccepted = true
+-            if (requestWasAccepted && observedNonce != expectedNonce) return false
+-            if (service != null &&
++            val running = service != null &&
+                 pw.idrug.connections.vpn.VpnLifecyclePolicy.isConnectionAcknowledged(
+                     isRunning = service.isRunning,
+                     expectedNonce = expectedNonce,
+                     acknowledgedNonce = service.activeConnectionNonce
+                 ) &&
+                 service.activeConfigurationId == expectedConfigurationId
+-            ) return true
+-            val observedState = service?.lifecycleState
+-            if (observedState == IDrugVpnService.LifecycleState.ERROR) return false
+-            if (requestWasAccepted && observedState == IDrugVpnService.LifecycleState.IDLE) {
+-                return false
+-            }
++            val decision = connectionStartWaitDecision(
++                currentCommand = isCurrentCommand(controllerCommand),
++                rejected = IDrugVpnService.connectionCommandRejection(expectedNonce) != null,
++                acceptedPreviously = requestWasAccepted,
++                expectedNonce = expectedNonce,
++                observedNonce = observedNonce,
++                acknowledgedRunning = running,
++                deferredForNetwork = service?.isAwaitingPhysicalNetwork(expectedConfigurationId, expectedNonce) == true,
++                lifecycle = service?.lifecycleState,
++                deadlineReached = SystemClock.elapsedRealtime() >= deadline
++            )
++            if (decision != ConnectionStartWaitDecision.WAIT) return decision
+             Thread.sleep(100)
+         }
+-        return false
+     }
+ 
+     private fun waitUntilStopped(request: DisconnectRequest): Boolean {
+--- a/ui/src/main/java/pw/idrug/connections/vpn/IDrugVpnService.kt
++++ b/ui/src/main/java/pw/idrug/connections/vpn/IDrugVpnService.kt
+@@ -89,6 +89,16 @@
+         contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
+     private data class PendingNetworkStart(val config: ProxyConfiguration, val request: Long, val nonce: Long)
+     @Volatile private var pendingNetworkStart: PendingNetworkStart? = null
++
++    /** Acknowledges ownership, not connectivity; the network callback resumes this command. */
++    internal fun isAwaitingPhysicalNetwork(configurationId: java.util.UUID, nonce: Long): Boolean =
++        synchronized(lifecycleStateLock) {
++            val pending = pendingNetworkStart
++            !serviceDestroyed && !stopping && lifecycleState == LifecycleState.CONNECTING &&
++                pending != null && pending.request == lifecycleRequest.get() &&
++                pending.nonce == nonce && runtimeRequestedConnectionNonce == nonce &&
++                pending.config.id == configurationId
++        }
+ 
+     override fun onCreate() {
+         super.onCreate()
+--- /dev/null
++++ b/ui/src/main/java/pw/idrug/connections/connection/ConnectionStartWaitPolicy.kt
+@@ -0,0 +1,28 @@
++package pw.idrug.connections.connection
++
++import pw.idrug.connections.vpn.IDrugVpnService
++
++internal enum class ConnectionStartWaitDecision { WAIT, RUNNING, WAITING_NETWORK, FAILED }
++
++/** The service can accept a command without having a usable radio yet. */
++internal fun connectionStartWaitDecision(
++    currentCommand: Boolean,
++    rejected: Boolean,
++    acceptedPreviously: Boolean,
++    expectedNonce: Long,
++    observedNonce: Long?,
++    acknowledgedRunning: Boolean,
++    deferredForNetwork: Boolean,
++    lifecycle: IDrugVpnService.LifecycleState?,
++    deadlineReached: Boolean
++): ConnectionStartWaitDecision = when {
++    !currentCommand || rejected -> ConnectionStartWaitDecision.FAILED
++    acceptedPreviously && observedNonce != expectedNonce -> ConnectionStartWaitDecision.FAILED
++    observedNonce == expectedNonce && acknowledgedRunning -> ConnectionStartWaitDecision.RUNNING
++    observedNonce == expectedNonce && deferredForNetwork &&
++        lifecycle == IDrugVpnService.LifecycleState.CONNECTING -> ConnectionStartWaitDecision.WAITING_NETWORK
++    lifecycle == IDrugVpnService.LifecycleState.ERROR -> ConnectionStartWaitDecision.FAILED
++    acceptedPreviously && lifecycle == IDrugVpnService.LifecycleState.IDLE -> ConnectionStartWaitDecision.FAILED
++    deadlineReached -> ConnectionStartWaitDecision.FAILED
++    else -> ConnectionStartWaitDecision.WAIT
++}
+--- /dev/null
++++ b/ui/src/test/java/pw/idrug/connections/connection/ConnectionStartWaitPolicyTest.kt
+@@ -0,0 +1,65 @@
++package pw.idrug.connections.connection
++
++import org.junit.Assert.assertEquals
++import org.junit.Test
++import pw.idrug.connections.vpn.IDrugVpnService.LifecycleState
++
++class ConnectionStartWaitPolicyTest {
++    private fun decision(
++        current: Boolean = true,
++        rejected: Boolean = false,
++        accepted: Boolean = true,
++        nonce: Long? = 7,
++        running: Boolean = false,
++        deferred: Boolean = false,
++        lifecycle: LifecycleState? = LifecycleState.CONNECTING,
++        expired: Boolean = false
++    ) = connectionStartWaitDecision(current, rejected, accepted, 7, nonce,
++        running, deferred, lifecycle, expired)
++
++    @Test fun `accepted offline start releases waiter without claiming connected`() {
++        assertEquals(ConnectionStartWaitDecision.WAITING_NETWORK, decision(deferred = true))
++    }
++
++    @Test fun `forty second deadline cannot cancel an accepted network wait`() {
++        assertEquals(ConnectionStartWaitDecision.WAITING_NETWORK, decision(deferred = true, expired = true))
++    }
++
++    @Test fun `manual stop wins over pending network start`() {
++        assertEquals(ConnectionStartWaitDecision.FAILED, decision(current = false, deferred = true))
++    }
++
++    @Test fun `superseded nonce cannot keep an old start alive`() {
++        assertEquals(ConnectionStartWaitDecision.FAILED, decision(nonce = 8, deferred = true))
++    }
++
++    @Test fun `unaccepted service state cannot acknowledge another command`() {
++        assertEquals(ConnectionStartWaitDecision.WAIT, decision(accepted = false, nonce = 8, deferred = true))
++    }
++
++    @Test fun `permission rejection wins over a deferred snapshot`() {
++        assertEquals(ConnectionStartWaitDecision.FAILED, decision(rejected = true, deferred = true))
++    }
++
++    @Test fun `native initialization still has a finite deadline`() {
++        assertEquals(ConnectionStartWaitDecision.WAIT, decision())
++        assertEquals(ConnectionStartWaitDecision.FAILED, decision(expired = true))
++    }
++
++    @Test fun `network return may already have completed the start`() {
++        assertEquals(ConnectionStartWaitDecision.RUNNING,
++            decision(running = true, lifecycle = LifecycleState.CONNECTED, expired = true))
++    }
++
++    @Test fun `terminal service failure cannot masquerade as waiting for network`() {
++        assertEquals(ConnectionStartWaitDecision.FAILED,
++            decision(deferred = true, lifecycle = LifecycleState.ERROR))
++        assertEquals(ConnectionStartWaitDecision.FAILED,
++            decision(deferred = true, lifecycle = LifecycleState.IDLE))
++    }
++
++    @Test fun `stopping service cannot defer the timeout`() {
++        assertEquals(ConnectionStartWaitDecision.FAILED,
++            decision(deferred = true, lifecycle = LifecycleState.STOPPING, expired = true))
++    }
++}

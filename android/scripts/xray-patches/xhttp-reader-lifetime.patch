@@ -1,0 +1,99 @@
+--- a/transport/internet/splithttp/client.go
++++ b/transport/internet/splithttp/client.go
+@@ -197,36 +197,44 @@
+ 	return nil
+ }
+ 
++// The response may arrive after a stream has already been closed. Publish
++// reader ownership atomically with the closed state; never expose a late body.
+ type WaitReadCloser struct {
+-	wait   *done.Instance
+-	reader atomic.Pointer[io.ReadCloser]
++    wait *done.Instance
++    mu sync.Mutex
++    reader io.ReadCloser
++    closed bool
+ }
+ 
+ func (w *WaitReadCloser) Set(rc io.ReadCloser) {
+-	w.reader.Store(&rc)
+-	if w.wait.Done() {
+-		if p := w.reader.Swap(nil); p != nil {
+-			(*p).Close()
+-		}
+-	}
+-	w.wait.Close()
++    w.mu.Lock()
++    if w.closed || w.reader != nil {
++        w.mu.Unlock()
++        rc.Close()
++        return
++    }
++    w.reader = rc
++    w.mu.Unlock()
++    w.wait.Close()
+ }
+ 
+ func (w *WaitReadCloser) Read(b []byte) (int, error) {
+-	rc := w.reader.Load()
+-	if rc == nil {
+-		<-w.wait.Wait()
+-		if rc = w.reader.Load(); rc == nil {
+-			return 0, io.ErrClosedPipe
+-		}
+-	}
+-	return (*rc).Read(b)
++    <-w.wait.Wait()
++    w.mu.Lock()
++    rc := w.reader
++    closed := w.closed
++    w.mu.Unlock()
++    if closed || rc == nil { return 0, io.ErrClosedPipe }
++    return rc.Read(b)
+ }
+ 
+ func (w *WaitReadCloser) Close() error {
+-	w.wait.Close()
+-	if p := w.reader.Swap(nil); p != nil {
+-		return (*p).Close()
+-	}
+-	return nil
+-}
++    w.mu.Lock()
++    w.closed = true
++    rc := w.reader
++    w.reader = nil
++    w.mu.Unlock()
++    w.wait.Close()
++    if rc != nil { return rc.Close() }
++    return nil
++}
+--- a/transport/internet/splithttp/connection.go
++++ b/transport/internet/splithttp/connection.go
+@@ -4,6 +4,8 @@
+ 	"io"
+ 	"net"
+ 	"time"
++
++ "github.com/xtls/xray-core/common"
+ )
+ 
+ type splitConn struct {
+@@ -27,14 +29,14 @@
+ 		c.onClose()
+ 	}
+ 
+-	err := c.writer.Close()
+-	err2 := c.reader.Close()
++	err := common.Close(c.writer)
++	err2 := common.Close(c.reader)
+ 	if err != nil {
+ 		return err
+ 	}
+ 
+ 	if err2 != nil {
+-		return err
++		return err2
+ 	}
+ 
+ 	return nil

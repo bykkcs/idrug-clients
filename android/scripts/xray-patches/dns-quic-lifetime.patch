@@ -1,0 +1,301 @@
+--- a/app/dns/nameserver_quic.go
++++ b/app/dns/nameserver_quic.go
+@@ -3,20 +3,23 @@
+ import (
+ 	"bytes"
+ 	"context"
++ gotls "crypto/tls"
+ 	"encoding/binary"
+ 	"net/url"
+ 	"sync"
++	"errors"
+ 	"time"
+ 
+ 	"github.com/apernet/quic-go"
+ 	"github.com/xtls/xray-core/common/buf"
+-	"github.com/xtls/xray-core/common/errors"
++	xerrors "github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/protocol/dns"
+ 	"github.com/xtls/xray-core/common/session"
+ 	dns_feature "github.com/xtls/xray-core/features/dns"
+ 	"github.com/xtls/xray-core/transport/internet/tls"
++	"github.com/xtls/xray-core/transport/internet"
+ 	"golang.org/x/net/http2"
+ )
+ 
+@@ -28,7 +31,8 @@
+ 
+ // QUICNameServer implemented DNS over QUIC
+ type QUICNameServer struct {
+-	sync.RWMutex
++	connectionGate chan struct{}
++	closeTransport func()
+ 	cacheController *CacheController
+ 	destination     *net.Destination
+ 	connection      *quic.Conn
+@@ -48,12 +52,14 @@
+ 	dest := net.UDPDestination(net.ParseAddress(url.Hostname()), port)
+ 
+ 	s := &QUICNameServer{
++		connectionGate: make(chan struct{}, 1),
+ 		cacheController: NewCacheController(url.String(), disableCache, serveStale, serveExpiredTTL),
+ 		destination:     &dest,
+ 		clientIP:        clientIP,
+ 	}
+ 
+-	errors.LogInfo(context.Background(), "DNS: created Local DNS-over-QUIC client for ", url.String())
++	s.connectionGate <- struct{}{}
++	xerrors.LogInfo(context.Background(), "DNS: created Local DNS-over-QUIC client for ", url.String())
+ 	return s, nil
+ }
+ 
+@@ -76,11 +82,11 @@
+ 
+ // sendQuery implements CachedNameServer.
+ func (s *QUICNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- error, fqdn string, option dns_feature.IPOption) {
+-	errors.LogInfo(ctx, s.Name(), " querying: ", fqdn)
++	xerrors.LogInfo(ctx, s.Name(), " querying: ", fqdn)
+ 
+ 	reqs, err := buildReqMsgs(fqdn, option, s.newReqID, genEDNS0Options(s.clientIP, 0))
+ 	if err != nil {
+-		errors.LogErrorInner(ctx, err, "failed to build dns query for ", fqdn)
++		xerrors.LogErrorInner(ctx, err, "failed to build dns query for ", fqdn)
+ 		if noResponseErrCh != nil {
+ 			if option.IPv4Enable {
+ 				noResponseErrCh <- err
+@@ -121,17 +127,19 @@
+ 
+ 			b, err := dns.PackMessage(r.msg)
+ 			if err != nil {
+-				errors.LogErrorInner(ctx, err, "failed to pack dns query")
+-				if noResponseErrCh != nil {
+-					noResponseErrCh <- err
+-				}
+-				return
+-			}
+-
++				xerrors.LogErrorInner(ctx, err, "failed to pack dns query")
++				if noResponseErrCh != nil {
++					noResponseErrCh <- err
++				}
++				return
++			}
++
++			defer b.Release()
+ 			dnsReqBuf := buf.New()
++			defer dnsReqBuf.Release()
+ 			err = binary.Write(dnsReqBuf, binary.BigEndian, uint16(b.Len()))
+ 			if err != nil {
+-				errors.LogErrorInner(ctx, err, "binary write failed")
++				xerrors.LogErrorInner(ctx, err, "binary write failed")
+ 				if noResponseErrCh != nil {
+ 					noResponseErrCh <- err
+ 				}
+@@ -139,26 +147,30 @@
+ 			}
+ 			_, err = dnsReqBuf.Write(b.Bytes())
+ 			if err != nil {
+-				errors.LogErrorInner(ctx, err, "buffer write failed")
+-				if noResponseErrCh != nil {
+-					noResponseErrCh <- err
+-				}
+-				return
+-			}
+-			b.Release()
++				xerrors.LogErrorInner(ctx, err, "buffer write failed")
++				if noResponseErrCh != nil {
++					noResponseErrCh <- err
++				}
++				return
++			}
+ 
+ 			conn, err := s.openStream(dnsCtx)
+ 			if err != nil {
+-				errors.LogErrorInner(ctx, err, "failed to open quic connection")
+-				if noResponseErrCh != nil {
+-					noResponseErrCh <- err
+-				}
+-				return
+-			}
+-
++				xerrors.LogErrorInner(ctx, err, "failed to open quic connection")
++				if noResponseErrCh != nil {
++					noResponseErrCh <- err
++				}
++				return
++			}
++
++			defer conn.CancelRead(0)
++			defer conn.CancelWrite(0)
++			stopCancel := context.AfterFunc(dnsCtx, func() { conn.CancelRead(0); conn.CancelWrite(0) })
++			defer stopCancel()
++			_ = conn.SetDeadline(deadline)
+ 			_, err = conn.Write(dnsReqBuf.Bytes())
+ 			if err != nil {
+-				errors.LogErrorInner(ctx, err, "failed to send query")
++				xerrors.LogErrorInner(ctx, err, "failed to send query")
+ 				if noResponseErrCh != nil {
+ 					noResponseErrCh <- err
+ 				}
+@@ -171,7 +183,7 @@
+ 			defer respBuf.Release()
+ 			n, err := respBuf.ReadFullFrom(conn, 2)
+ 			if err != nil && n == 0 {
+-				errors.LogErrorInner(ctx, err, "failed to read response length")
++				xerrors.LogErrorInner(ctx, err, "failed to read response length")
+ 				if noResponseErrCh != nil {
+ 					noResponseErrCh <- err
+ 				}
+@@ -180,7 +192,7 @@
+ 			var length uint16
+ 			err = binary.Read(bytes.NewReader(respBuf.Bytes()), binary.BigEndian, &length)
+ 			if err != nil {
+-				errors.LogErrorInner(ctx, err, "failed to parse response length")
++				xerrors.LogErrorInner(ctx, err, "failed to parse response length")
+ 				if noResponseErrCh != nil {
+ 					noResponseErrCh <- err
+ 				}
+@@ -189,7 +201,7 @@
+ 			respBuf.Clear()
+ 			n, err = respBuf.ReadFullFrom(conn, int32(length))
+ 			if err != nil && n == 0 {
+-				errors.LogErrorInner(ctx, err, "failed to read response length")
++				xerrors.LogErrorInner(ctx, err, "failed to read response length")
+ 				if noResponseErrCh != nil {
+ 					noResponseErrCh <- err
+ 				}
+@@ -198,7 +210,7 @@
+ 
+ 			rec, err := parseResponse(respBuf.Bytes())
+ 			if err != nil {
+-				errors.LogErrorInner(ctx, err, "failed to handle response")
++				xerrors.LogErrorInner(ctx, err, "failed to handle response")
+ 				if noResponseErrCh != nil {
+ 					noResponseErrCh <- err
+ 				}
+@@ -223,66 +235,63 @@
+ 	}
+ }
+ 
+-func (s *QUICNameServer) getConnection() (*quic.Conn, error) {
+-	var conn *quic.Conn
+-	s.RLock()
+-	conn = s.connection
+-	if conn != nil && isActive(conn) {
+-		s.RUnlock()
+-		return conn, nil
+-	}
+-	if conn != nil {
+-		// we're recreating the connection, let's create a new one
+-		_ = conn.CloseWithError(0, "")
+-	}
+-	s.RUnlock()
+-
+-	s.Lock()
+-	defer s.Unlock()
+-
+-	var err error
+-	conn, err = s.openConnection()
+-	if err != nil {
+-		// This does not look too nice, but QUIC (or maybe quic-go)
+-		// doesn't seem stable enough.
+-		// Maybe retransmissions aren't fully implemented in quic-go?
+-		// Anyways, the simple solution is to make a second try when
+-		// it fails to open the QUIC connection.
+-		conn, err = s.openConnection()
+-		if err != nil {
+-			return nil, err
+-		}
+-	}
+-	s.connection = conn
+-	return conn, nil
+-}
+-
+-func (s *QUICNameServer) openConnection() (*quic.Conn, error) {
+-	tlsConfig := tls.Config{}
+-	quicConfig := &quic.Config{
+-		HandshakeIdleTimeout: handshakeTimeout,
+-	}
+-	tlsConfig.ServerName = s.destination.Address.String()
+-	conn, err := quic.DialAddr(context.Background(), s.destination.NetAddr(), tlsConfig.GetTLSConfig(tls.WithNextProto("http/1.1", http2.NextProtoTLS, NextProtoDQ)), quicConfig)
+-	log.Record(&log.AccessMessage{
+-		From:   "DNS",
+-		To:     s.destination,
+-		Status: log.AccessAccepted,
+-		Detour: "local",
+-	})
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	return conn, nil
++// A waiting caller can cancel independently; no mutex is held across network I/O.
++func (s *QUICNameServer) getConnection(ctx context.Context) (*quic.Conn, error) {
++    select {
++    case <-ctx.Done(): return nil, ctx.Err()
++    case <-s.cacheController.lifetime.Done(): return nil, s.cacheController.lifetime.Err()
++    case <-s.connectionGate:
++    }
++    defer func() { s.connectionGate <- struct{}{} }()
++    if err := s.cacheController.lifetime.Err(); err != nil { return nil, err }
++    if err := ctx.Err(); err != nil { return nil, err }
++    if s.connection != nil && isActive(s.connection) { return s.connection, nil }
++    if s.closeTransport != nil { s.closeTransport(); s.closeTransport = nil }
++    s.connection = nil
++    conn, cleanup, err := s.openConnection(ctx)
++    if err != nil { return nil, err }
++    if err := s.cacheController.lifetime.Err(); err != nil { cleanup(); return nil, err }
++    s.connection, s.closeTransport = conn, cleanup
++    return conn, nil
++}
++
++func (s *QUICNameServer) openConnection(ctx context.Context) (*quic.Conn, func(), error) {
++    tlsConfig := tls.Config{ServerName: s.destination.Address.String()}
++    return s.dialConnection(ctx, tlsConfig.GetTLSConfig(tls.WithNextProto("http/1.1", http2.NextProtoTLS, NextProtoDQ)))
++}
++
++func (s *QUICNameServer) dialConnection(ctx context.Context, tlsConfig *gotls.Config) (*quic.Conn, func(), error) {
++    ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
++    stop := context.AfterFunc(s.cacheController.lifetime, cancel)
++    defer func() { stop(); cancel() }()
++    // DialAddr allocates its own UDP socket and bypasses Android's protector.
++    raw, err := internet.DialSystem(ctx, *s.destination, nil)
++    if err != nil { return nil, nil, err }
++    wrapped, ok := raw.(*net.PacketConnWrapper)
++    if !ok { raw.Close(); return nil, nil, errors.New("DNS QUIC requires a packet socket") }
++    packet := wrapped.PacketConn
++    transport := &quic.Transport{Conn: packet}
++    var once sync.Once
++    cleanup := func() { once.Do(func() { _ = transport.Close(); _ = packet.Close() }) }
++    conn, err := transport.Dial(ctx, raw.RemoteAddr(), tlsConfig,
++        &quic.Config{HandshakeIdleTimeout: handshakeTimeout})
++    if err != nil { cleanup(); return nil, nil, err }
++    context.AfterFunc(conn.Context(), cleanup)
++    log.Record(&log.AccessMessage{From: "DNS", To: s.destination, Status: log.AccessAccepted, Detour: "local"})
++    return conn, cleanup, nil
++}
++
++func (s *QUICNameServer) Close() error {
++    s.cacheController.close()
++    <-s.connectionGate // the cancelled dial releases this gate before returning
++    defer func() { s.connectionGate <- struct{}{} }()
++    if s.connection != nil { _ = s.connection.CloseWithError(0, "DNS owner stopped"); s.connection = nil }
++    if s.closeTransport != nil { s.closeTransport(); s.closeTransport = nil }
++    return nil
+ }
+ 
+ func (s *QUICNameServer) openStream(ctx context.Context) (*quic.Stream, error) {
+-	conn, err := s.getConnection()
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	// open a new stream
+-	return conn.OpenStreamSync(ctx)
+-}
++    conn, err := s.getConnection(ctx)
++    if err != nil { return nil, err }
++    return conn.OpenStreamSync(ctx)
++}

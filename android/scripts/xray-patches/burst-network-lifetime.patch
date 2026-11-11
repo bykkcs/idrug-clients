@@ -1,0 +1,307 @@
+--- a/app/observatory/burst/healthping.go
++++ b/app/observatory/burst/healthping.go
+@@ -10,6 +10,7 @@
+ 
+ 	"github.com/xtls/xray-core/common/dice"
+ 	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/idrugpath"
+ 	"github.com/xtls/xray-core/features/routing"
+ )
+ 
+@@ -25,12 +26,11 @@
+ 
+ // HealthPing is the health checker for balancers
+ type HealthPing struct {
+-	ctx           context.Context
+-	cancelCtx     context.CancelFunc
+-	cancelPending atomic.Pointer[context.CancelFunc]
+-	dispatcher    routing.Dispatcher
+-	access        sync.Mutex
+-	ticker        *time.Ticker
++	ctx              context.Context
++	cancelCtx        context.CancelFunc
++	schedulerStarted atomic.Bool
++	dispatcher       routing.Dispatcher
++	access           sync.Mutex
+ 
+ 	Settings *HealthPingSettings
+ 	Results  map[string]*HealthPingRTTS
+@@ -89,60 +89,53 @@
+ 
+ // StartScheduler implements the HealthChecker
+ func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
+-	if h.ticker != nil {
++	if !h.schedulerStarted.CompareAndSwap(false, true) {
+ 		return
+ 	}
+-	interval := h.Settings.Interval * time.Duration(h.Settings.SamplingCount)
+-	ticker := time.NewTicker(interval)
+-	h.ticker = ticker
+-
+-	// init run to get a fast check result
+ 	go func() {
+-		tags, err := selector()
+-		if err != nil {
+-			errors.LogWarning(h.ctx, "error select outbounds for initial health check: ", err)
+-			return
+-		}
+-		h.Check(tags)
++		interval := h.Settings.Interval * time.Duration(h.Settings.SamplingCount)
++		initial := true
++		for h.ctx.Err() == nil {
++			_, changed, available := idrugpath.Physical.Snapshot()
++			if !available {
++				initial = true
++				select {
++				case <-changed:
++					continue
++				case <-h.ctx.Done():
++					return
++				}
++			}
++			tags, err := selector()
++			if err != nil {
++				errors.LogWarning(h.ctx, "error selecting burst outbounds: ", err)
++			}
++			if err == nil && initial {
++				h.Check(tags)
++				initial = false
++			}
++			// The window begins before sampling, retaining the configured rate.
++			// Network loss cancels samples; recovery starts with an immediate check.
++			timer := time.NewTimer(interval)
++			if err == nil {
++				h.doCheck(h.ctx, tags, interval, h.Settings.SamplingCount)
++				h.Cleanup(tags)
++			}
++			select {
++			case <-changed:
++				initial = true
++			case <-timer.C:
++			case <-h.ctx.Done():
++				timer.Stop()
++				return
++			}
++			timer.Stop()
++		}
+ 	}()
+-
+-	go func() {
+-		for {
+-			go func() {
+-				tags, err := selector()
+-				if err != nil {
+-					errors.LogWarning(h.ctx, "error select outbounds for scheduled health check: ", err)
+-					return
+-				}
+-				subCtx, cancel := context.WithCancel(h.ctx)
+-				old := h.cancelPending.Swap(&cancel)
+-				if old != nil {
+-					errors.LogDebug(h.ctx, "scheduled health check not finished before next round, canceling previous one")
+-					(*old)()
+-				}
+-				h.doCheck(subCtx, tags, interval, h.Settings.SamplingCount)
+-				h.cancelPending.CompareAndSwap(&cancel, nil)
+-				h.Cleanup(tags)
+-			}()
+-			select {
+-			case <-ticker.C:
+-				continue
+-			case <-h.ctx.Done():
+-				return
+-			}
+-		}
+-	}()
+-}
+-
+-// StopScheduler implements the HealthChecker
+-func (h *HealthPing) StopScheduler() {
+-	if h.ticker == nil {
+-		return
+-	}
+-	h.ticker.Stop()
+-	h.ticker = nil
+-	h.cancelCtx()
+-}
++}
++
++// StopScheduler also cancels manual checks when no scheduler was started.
++func (h *HealthPing) StopScheduler() { h.cancelCtx() }
+ 
+ // Check implements the HealthChecker
+ func (h *HealthPing) Check(tags []string) error {
+@@ -163,6 +156,15 @@
+ // sure all tags are valid for current balancer
+ // cancel ctx will stop all pending checks
+ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.Duration, rounds int) {
++	epoch, _, available := idrugpath.Physical.Snapshot()
++	if !available || ctx.Err() != nil {
++		return
++	}
++	ctx, cancel := context.WithCancel(ctx)
++	stop := context.AfterFunc(epoch, cancel)
++	defer stop()
++	defer cancel()
++
+ 	count := len(tags) * rounds
+ 	if count == 0 {
+ 		return
+@@ -172,7 +174,7 @@
+ 	for _, tag := range tags {
+ 		handler := tag
+ 		client := newPingClient(
+-			h.ctx,
++			ctx,
+ 			h.dispatcher,
+ 			h.Settings.Destination,
+ 			h.Settings.Timeout,
+@@ -184,6 +186,9 @@
+ 				delay = time.Duration(dice.RollInt63n(int64(duration)))
+ 			}
+ 			timers = append(timers, time.AfterFunc(delay, func() {
++				if ctx.Err() != nil {
++					return
++				}
+ 				errors.LogDebug(h.ctx, "checking ", handler)
+ 				delay, err := client.MeasureDelay(h.Settings.HttpMethod)
+ 				if err == nil {
+@@ -193,7 +198,10 @@
+ 					}
+ 					return
+ 				}
+-				if !h.checkConnectivity() {
++				if ctx.Err() != nil {
++					return
++				}
++				if !h.checkConnectivity(ctx) {
+ 					errors.LogWarning(h.ctx, "network is down")
+ 					ch <- &rtt{
+ 						handler: handler,
+@@ -219,7 +227,9 @@
+ 		case rtt := <-ch:
+ 			if rtt.value > 0 {
+ 				// should not put results when network is down
+-				h.PutResult(rtt.handler, rtt.value)
++				if ctx.Err() == nil {
++					idrugpath.Physical.Commit(epoch, func() { h.PutResult(rtt.handler, rtt.value) })
++				}
+ 			}
+ 		case <-ctx.Done():
+ 			for _, timer := range timers {
+@@ -271,11 +281,12 @@
+ 
+ // checkConnectivity checks the network connectivity, it returns
+ // true if network is good or "connectivity check url" not set
+-func (h *HealthPing) checkConnectivity() bool {
++func (h *HealthPing) checkConnectivity(ctx context.Context) bool {
+ 	if h.Settings.Connectivity == "" {
+ 		return true
+ 	}
+ 	tester := newDirectPingClient(
++		ctx,
+ 		h.Settings.Connectivity,
+ 		h.Settings.Timeout,
+ 	)
+--- a/app/observatory/burst/ping.go
++++ b/app/observatory/burst/ping.go
+@@ -9,25 +9,46 @@
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/utils"
+ 	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/transport/internet"
+ 	"github.com/xtls/xray-core/transport/internet/tagged"
+ )
+ 
++type pingOwnerKey struct{}
++
++// net/http deliberately detaches DialContext cancellation for connection reuse.
++// These probes own their sockets; carry the actual request lifetime as a value.
++func pingDialContext(ctx context.Context) context.Context {
++ if owner,ok:=ctx.Value(pingOwnerKey{}).(context.Context);ok{return owner};return ctx
++}
++
+ type pingClient struct {
++	ctx         context.Context
+ 	destination string
+ 	httpClient  *http.Client
+ }
+ 
+ func newPingClient(ctx context.Context, dispatcher routing.Dispatcher, destination string, timeout time.Duration, handler string) *pingClient {
+ 	return &pingClient{
++		ctx:         ctx,
+ 		destination: destination,
+ 		httpClient:  newHTTPClient(ctx, dispatcher, handler, timeout),
+ 	}
+ }
+ 
+-func newDirectPingClient(destination string, timeout time.Duration) *pingClient {
++func newDirectPingClient(ctx context.Context, destination string, timeout time.Duration) *pingClient {
+ 	return &pingClient{
++		ctx:         ctx,
+ 		destination: destination,
+-		httpClient:  &http.Client{Timeout: timeout},
++		httpClient: &http.Client{Timeout: timeout, Transport: &http.Transport{
++			DisableKeepAlives: true,
++			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
++				dest, err := net.ParseDestination(network + ":" + addr)
++				if err != nil {
++					return nil, err
++				}
++				return internet.DialSystem(pingDialContext(ctx), dest, nil)
++			},
++		}},
+ 	}
+ }
+ 
+@@ -39,7 +60,7 @@
+ 			if err != nil {
+ 				return nil, err
+ 			}
+-			return tagged.Dialer(ctxv, dispatcher, dest, handler)
++			return tagged.Dialer(pingDialContext(ctx), dispatcher, dest, handler)
+ 		},
+ 	}
+ 	return &http.Client{
+@@ -58,7 +79,13 @@
+ 		panic("pingClient not initialized")
+ 	}
+ 
+-	req, err := http.NewRequest(httpMethod, s.destination, nil)
++	ctx := s.ctx
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	ctx,cancel:=context.WithTimeout(ctx,s.httpClient.Timeout)
++ defer cancel()
++ req, err := http.NewRequestWithContext(context.WithValue(ctx,pingOwnerKey{},ctx), httpMethod, s.destination, nil)
+ 	if err != nil {
+ 		return rttFailed, err
+ 	}
+@@ -69,13 +96,13 @@
+ 	if err != nil {
+ 		return rttFailed, err
+ 	}
++	defer resp.Body.Close()
+ 	if httpMethod == http.MethodGet {
+-		_, err = io.Copy(io.Discard, resp.Body)
++		_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+ 		if err != nil {
+ 			return rttFailed, err
+ 		}
+ 	}
+-	resp.Body.Close()
+ 
+ 	return time.Since(start), nil
+ }
+--- a/app/observatory/burst/burstobserver.go
++++ b/app/observatory/burst/burstobserver.go
+@@ -82,8 +82,8 @@
+ }
+ 
+ func (o *Observer) Close() error {
++	o.hp.StopScheduler()
+ 	if o.finished != nil {
+-		o.hp.StopScheduler()
+ 		return o.finished.Close()
+ 	}
+ 	return nil

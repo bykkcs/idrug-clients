@@ -1,0 +1,13 @@
+// Opt into release host tests for this invocation without changing APK settings.
+allprojects {
+    plugins.withId('com.android.application') {
+        def components = extensions.getByName('androidComponents')
+        components.beforeVariants(components.selector().all()) { variant ->
+            // Current project uses release; retain compatibility with older
+            // snapshots where the Play build type was called googleplay.
+            if (variant.buildType in ['release', 'googleplay']) {
+                variant.hostTests.get('UnitTest').enable = true
+            }
+        }
+    }
+}

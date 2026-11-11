@@ -1,0 +1,33 @@
+--- a/infra/conf/router_strategy.go
++++ b/infra/conf/router_strategy.go
+@@ -1,6 +1,8 @@
+ package conf
+ 
+ import (
++ "math"
++ "errors"
+ 	"strings"
+ 
+ 	"google.golang.org/protobuf/proto"
+@@ -54,6 +56,12 @@
+ }
+ 
+ func (h HealthCheckSettings) Build() (proto.Message, error) {
++    sampling := h.SamplingCount
++    if sampling <= 0 { sampling = 10 }
++    if sampling > 64 { return nil, errors.New("burst sampling exceeds Android limit of 64") }
++    if int64(h.Interval) > math.MaxInt64/int64(sampling) {
++        return nil, errors.New("burst interval and sampling overflow the scheduler window")
++    }
+ 	var httpMethod string
+ 	if h.HttpMethod == "" {
+ 		httpMethod = "HEAD"
+@@ -65,7 +73,7 @@
+ 		Connectivity:  h.Connectivity,
+ 		Interval:      int64(h.Interval),
+ 		Timeout:       int64(h.Timeout),
+-		SamplingCount: int32(h.SamplingCount),
++		SamplingCount: int32(sampling),
+ 		HttpMethod:    httpMethod,
+ 	}, nil
+ }

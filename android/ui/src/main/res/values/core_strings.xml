@@ -1,0 +1,6 @@
+<resources>
+    <string name="settings_core_title">VPN core</string>
+    <string name="connection_stopping">Disconnecting…</string>
+    <string name="connection_waiting_network">Waiting for network</string>
+    <string name="connection_checking_reserve">Checking another location</string>
+</resources>

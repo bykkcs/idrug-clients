@@ -1,0 +1,35 @@
+<resources>
+    <string name="family_title">Семья</string>
+    <string name="family_subtitle">Общая подписка и устройства</string>
+    <string name="family_loading">Загружаем семью…</string>
+    <string name="family_error">Не удалось загрузить семейную подписку.</string>
+    <string name="family_retry">Повторить</string>
+    <string name="family_unavailable_title">Семейная подписка недоступна</string>
+    <string name="family_unavailable_body">Сначала активируйте подписку. После этого её можно будет использовать вместе с близкими.</string>
+    <string name="family_devices_usage">%1$d из %2$d устройств</string>
+    <string name="family_devices_free">Свободно: %1$d</string>
+    <string name="family_manage_devices">Семейные устройства</string>
+    <string name="family_members_count">Участников: %1$d из %2$d</string>
+    <string name="family_owner">Владелец</string>
+    <string name="family_you">Вы</string>
+    <string name="family_member_devices">Устройств: %1$d</string>
+    <string name="family_members">Участники</string>
+    <string name="family_invite">Пригласить</string>
+    <string name="family_invite_support">Друг откроет ссылку в iDrug и подключится к этой подписке.</string>
+    <string name="family_creating_invite">Создаём приглашение…</string>
+    <string name="family_share">Поделиться</string>
+    <string name="family_copy">Скопировать</string>
+    <string name="family_copied">Ссылка скопирована</string>
+    <string name="family_remove">Удалить из семьи</string>
+    <string name="family_remove_title">Удалить %1$s?</string>
+    <string name="family_remove_body">Доступ участника будет отозван, а его устройства отключены от общей подписки.</string>
+    <string name="family_remove_confirm">Удалить</string>
+    <string name="family_leave">Выйти из семьи</string>
+    <string name="family_leave_title">Выйти из семейной подписки?</string>
+    <string name="family_leave_body">Ваш доступ и ваши устройства будут отключены. Подписка владельца не изменится.</string>
+    <string name="family_leave_confirm">Выйти</string>
+    <string name="family_joined">Вы присоединились к семейной подписке</string>
+    <string name="family_invite_error">Не удалось принять приглашение. Проверьте его срок и состояние аккаунта.</string>
+    <string name="family_action_error">Не удалось выполнить действие. Попробуйте ещё раз.</string>
+    <string name="family_expires">Подписка действует до %1$s</string>
+</resources>

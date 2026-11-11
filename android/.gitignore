@@ -1,0 +1,75 @@
+# Gradle and Android build state
+.gradle/
+.gradle-cache/
+.gradle-local/
+.kotlin/
+**/build/
+**/graphify-out/
+**/.cxx/
+**/.externalNativeBuild/
+**/intermediates/
+**/generated/
+**/outputs/
+captures/
+
+# Android Studio and local SDK configuration
+.idea/
+*.iml
+local.properties
+*.Zone.Identifier
+
+# Compiled and packaged artifacts
+*.apk
+*.aab
+*.aar
+*.ap_
+*.arsc.flat
+*.class
+*.dex
+*.dm
+*.o
+*.obj
+*.so
+*.dylib
+*.dll
+*.exe
+*.hprof
+*.log
+*.bin
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+
+# Release archives and signing material
+*.zip
+*.7z
+*.tar
+*.tar.gz
+*.tgz
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+
+# Service configuration and environment secrets
+**/google-services.json
+**/service-account*.json
+**/*firebase-adminsdk*.json
+.env
+.env.*
+!.env.example
+
+# OS and editor temporary files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.tmp
+*.bak
+__pycache__/
+*.pyc
+*~
+
+# Reviewed vendored dependency required by the Android build
+!/ui/libs/amneziawg-tunnel-3.1.20260814.aar

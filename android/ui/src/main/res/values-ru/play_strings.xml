@@ -1,0 +1,19 @@
+<resources>
+    <string name="play_verified_tls">Проверять сертификат сервера (обязательно)</string>
+    <string name="play_payment_unavailable">Не удалось выполнить запрос. Попробуйте ещё раз.</string>
+    <string name="play_consumption_only">Можно войти и использовать действующую подписку или импортировать профиль подключения.</string>
+    <string name="play_privacy_title">Конфиденциальность и аккаунт</string>
+    <string name="play_privacy_policy">Политика конфиденциальности</string>
+    <string name="play_privacy_support">Какие данные использует приложение и ваши права</string>
+    <string name="play_delete_account">Запросить удаление аккаунта</string>
+    <string name="play_delete_support">Удаление аккаунта и связанных данных, а не просто выход</string>
+    <string name="play_delete_body">Чтобы удалить аккаунт и связанные данные, откройте страницу запроса и напишите в поддержку с почты аккаунта. Выход из приложения не удаляет аккаунт.</string>
+    <string name="play_delete_open">Открыть страницу</string>
+    <string name="play_vpn_title">Как iDrug Connections использует VPN</string>
+    <string name="play_vpn_body">Для подключения iDrug обрабатывает сетевые пакеты, DNS-запросы и адреса назначения выбранных приложений и направляет их через выбранный VPN-сервер. Трафик до сервера шифруется; его оператор может видеть сведения о соединении и данные без отдельного HTTPS-шифрования. Исключённые приложения используют обычное подключение. Разрешить обработку VPN-трафика?</string>
+    <string name="play_vpn_accept">Согласен, продолжить</string>
+    <string name="play_cancel">Отмена</string>
+    <string name="play_close">Закрыть</string>
+    <string name="play_vpn_consent_required">Откройте iDrug Connections и примите условия обработки VPN-трафика перед подключением.</string>
+    <string name="play_encrypted_tunnel_required">Эта Google Play-сборка требует шифрованного VPN-соединения с проверкой сервера. Используйте VLESS TLS/REALITY, Trojan TLS, Shadowsocks с аутентификацией или AmneziaWG.</string>
+</resources>

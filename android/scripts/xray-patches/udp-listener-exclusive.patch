@@ -1,0 +1,48 @@
+--- a/transport/internet/system_listener.go
++++ b/transport/internet/system_listener.go
+@@ -20,7 +20,7 @@
+ 	controllers []func(network, address string, c syscall.RawConn) error
+ }
+ 
+-func getControlFunc(ctx context.Context, sockopt *SocketConfig, controllers []func(network, address string, c syscall.RawConn) error) func(network, address string, c syscall.RawConn) error {
++func getControlFunc(ctx context.Context, sockopt *SocketConfig, controllers []func(network, address string, c syscall.RawConn) error, reusePort bool) func(network, address string, c syscall.RawConn) error {
+ 	return func(network, address string, c syscall.RawConn) error {
+ 		return c.Control(func(fd uintptr) {
+ 			for _, controller := range controllers {
+@@ -35,7 +35,9 @@
+ 				}
+ 			}
+ 
+-			setReusePort(fd)
++			if reusePort {
++				setReusePort(fd)
++			}
+ 		})
+ 	}
+ }
+@@ -86,7 +88,7 @@
+ 	case *net.TCPAddr:
+ 		network = addr.Network()
+ 		address = addr.String()
+-		lc.Control = getControlFunc(ctx, sockopt, dl.controllers)
++		lc.Control = getControlFunc(ctx, sockopt, dl.controllers, true)
+ 		// default disable keepalive
+ 		lc.KeepAlive = -1
+ 		if sockopt != nil {
+@@ -176,7 +178,15 @@
+ func (dl *DefaultListener) ListenPacket(ctx context.Context, addr net.Addr, sockopt *SocketConfig) (net.PacketConn, error) {
+ 	var lc net.ListenConfig
+ 
+-	lc.Control = getControlFunc(ctx, sockopt, dl.controllers)
++	// An ephemeral endpoint belongs to one owner (e.g. SOCKS UDP ASSOCIATE).
++	// SO_REUSEPORT allows bind(:0) to pick an already-bound reusable port and
++	// hash packets into a different association. Keep fixed server-port sharing,
++	// but let the kernel reserve a unique ephemeral port or fail explicitly.
++	reusePort := true
++	if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr.Port == 0 {
++		reusePort = false
++	}
++	lc.Control = getControlFunc(ctx, sockopt, dl.controllers, reusePort)
+ 
+ 	return lc.ListenPacket(ctx, addr.Network(), addr.String())
+ }

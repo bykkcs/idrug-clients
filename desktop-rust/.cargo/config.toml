@@ -1,0 +1,3 @@
+[build]
+target-dir = "target-core"
+jobs = 4

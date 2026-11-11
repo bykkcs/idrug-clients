@@ -1,0 +1,52 @@
+--- a/transport/internet/grpc/dial.go
++++ b/transport/internet/grpc/dial.go
+@@ -56,23 +56,29 @@
+ 	if err != nil {
+ 		return nil, errors.New("Cannot dial gRPC").Base(err)
+ 	}
++	streamCtx, cancel := context.WithCancel(ctx)
++	var released sync.Once
++	release := func() { released.Do(func() { cancel(); releaseRuntimeStream(conn) }) }
+ 	client := encoding.NewGRPCServiceClient(conn)
+ 	if grpcSettings.MultiMode {
+ 		errors.LogDebug(ctx, "using gRPC multi mode service name: `"+grpcSettings.getServiceName()+"` stream name: `"+grpcSettings.getTunMultiStreamName()+"`")
+-		grpcService, err := client.(encoding.GRPCServiceClientX).TunMultiCustomName(ctx, grpcSettings.getServiceName(), grpcSettings.getTunMultiStreamName())
++		grpcService, err := client.(encoding.GRPCServiceClientX).TunMultiCustomName(streamCtx, grpcSettings.getServiceName(), grpcSettings.getTunMultiStreamName())
+ 		if err != nil {
++			release()
+ 			return nil, errors.New("Cannot dial gRPC").Base(err)
+ 		}
+-		return encoding.NewMultiHunkConn(grpcService, nil, nil), nil
++		stop := context.AfterFunc(grpcService.Context(), release)
++		return encoding.NewMultiHunkConn(grpcService, func() { stop(); release() }, nil), nil
+ 	}
+ 
+ 	errors.LogDebug(ctx, "using gRPC tun mode service name: `"+grpcSettings.getServiceName()+"` stream name: `"+grpcSettings.getTunStreamName()+"`")
+-	grpcService, err := client.(encoding.GRPCServiceClientX).TunCustomName(ctx, grpcSettings.getServiceName(), grpcSettings.getTunStreamName())
++	grpcService, err := client.(encoding.GRPCServiceClientX).TunCustomName(streamCtx, grpcSettings.getServiceName(), grpcSettings.getTunStreamName())
+ 	if err != nil {
++		release()
+ 		return nil, errors.New("Cannot dial gRPC").Base(err)
+ 	}
+-
+-	return encoding.NewHunkConn(grpcService, nil, nil), nil
++	stop := context.AfterFunc(grpcService.Context(), release)
++	return encoding.NewHunkConn(grpcService, func() { stop(); release() }, nil), nil
+ }
+ 
+ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (*grpc.ClientConn, error) {
+@@ -90,11 +96,12 @@
+ 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
+ 	grpcSettings := streamSettings.ProtocolSettings.(*Config)
+ 
+-	if client, found := globalDialerMap[dialerConf{dest, streamSettings}]; found && client.GetState() != connectivity.Shutdown {
++	if client, found := globalDialerMap[dialerConf{dest, streamSettings}]; found && client != nil && client.GetState() != connectivity.Shutdown {
++		runtimeDialers[client].streams++
+ 		return client, nil
+ 	}
+ 
+-	lifetime := &runtimeDialer{}
++	lifetime := &runtimeDialer{streams: 1}
+ 	dialOptions := []grpc.DialOption{
+ 		grpc.WithConnectParams(grpc.ConnectParams{
+ 			Backoff: backoff.Config{

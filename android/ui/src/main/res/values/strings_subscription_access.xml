@@ -1,0 +1,4 @@
+<resources>
+    <string name="subscription_device_limit_label">Device limit reached</string>
+    <string name="subscription_device_limit_blocked">Device limit reached. Unlink another device and refresh the subscription.</string>
+</resources>

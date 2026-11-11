@@ -1,0 +1,41 @@
+--- a/app/dns/nameserver_tcp.go
++++ b/app/dns/nameserver_tcp.go
+@@ -160,6 +160,8 @@
+ 				return
+ 			}
+ 
++			defer b.Release()
++
+ 			conn, err := s.dial(dnsCtx)
+ 			if err != nil {
+ 				errors.LogErrorInner(ctx, err, "failed to dial namesever")
+@@ -169,7 +171,13 @@
+ 				return
+ 			}
+ 			defer conn.Close()
++			// A dial context stops dialing; it does not interrupt later socket I/O.
++			// Retire a stalled response immediately when the query is cancelled.
++			stopClose := context.AfterFunc(dnsCtx, func() { _ = conn.Close() })
++			defer stopClose()
++			_ = conn.SetDeadline(deadline)
+ 			dnsReqBuf := buf.New()
++			defer dnsReqBuf.Release()
+ 			err = binary.Write(dnsReqBuf, binary.BigEndian, uint16(b.Len()))
+ 			if err != nil {
+ 				errors.LogErrorInner(ctx, err, "binary write failed")
+@@ -186,7 +194,6 @@
+ 				}
+ 				return
+ 			}
+-			b.Release()
+ 
+ 			_, err = conn.Write(dnsReqBuf.Bytes())
+ 			if err != nil {
+@@ -196,7 +203,6 @@
+ 				}
+ 				return
+ 			}
+-			dnsReqBuf.Release()
+ 
+ 			respBuf := buf.New()
+ 			defer respBuf.Release()

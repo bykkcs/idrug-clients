@@ -1,0 +1,35 @@
+<resources>
+    <string name="family_title">Family</string>
+    <string name="family_subtitle">Shared subscription and devices</string>
+    <string name="family_loading">Loading family…</string>
+    <string name="family_error">Could not load the family subscription.</string>
+    <string name="family_retry">Retry</string>
+    <string name="family_unavailable_title">Family sharing is unavailable</string>
+    <string name="family_unavailable_body">Activate a subscription first. Then you can share it with people close to you.</string>
+    <string name="family_devices_usage">%1$d of %2$d devices</string>
+    <string name="family_devices_free">Available: %1$d</string>
+    <string name="family_manage_devices">Family devices</string>
+    <string name="family_members_count">Members: %1$d of %2$d</string>
+    <string name="family_owner">Owner</string>
+    <string name="family_you">You</string>
+    <string name="family_member_devices">Devices: %1$d</string>
+    <string name="family_members">Members</string>
+    <string name="family_invite">Invite</string>
+    <string name="family_invite_support">Your invitee opens the link in iDrug and joins this subscription.</string>
+    <string name="family_creating_invite">Creating invitation…</string>
+    <string name="family_share">Share</string>
+    <string name="family_copy">Copy</string>
+    <string name="family_copied">Link copied</string>
+    <string name="family_remove">Remove from family</string>
+    <string name="family_remove_title">Remove %1$s?</string>
+    <string name="family_remove_body">Their access will be revoked and their devices disconnected from the shared subscription.</string>
+    <string name="family_remove_confirm">Remove</string>
+    <string name="family_leave">Leave family</string>
+    <string name="family_leave_title">Leave the family subscription?</string>
+    <string name="family_leave_body">Your access and devices will be disconnected. The owner’s subscription will not change.</string>
+    <string name="family_leave_confirm">Leave</string>
+    <string name="family_joined">You joined the family subscription</string>
+    <string name="family_invite_error">Could not accept the invitation. Check its expiry and your account state.</string>
+    <string name="family_action_error">Could not complete the action. Try again.</string>
+    <string name="family_expires">Subscription active until %1$s</string>
+</resources>

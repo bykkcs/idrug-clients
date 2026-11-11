@@ -1,0 +1,259 @@
+--- a/core/xray.go
++++ b/core/xray.go
+@@ -4,6 +4,7 @@
+ 	"context"
+ 	"reflect"
+ 	"sync"
++	"sync/atomic"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -84,7 +85,7 @@
+ 	features                   []features.Feature
+ 	pendingResolutions         []resolution
+ 	pendingOptionalResolutions []resolution
+-	running                    bool
++	running                    atomic.Bool
+ 	resolveLock                sync.Mutex
+ 
+ 	ctx context.Context
+@@ -92,10 +93,12 @@
+ 
+ // Instance state
+ func (server *Instance) IsRunning() bool {
+-	server.statusLock.Lock()
+-	defer server.statusLock.Unlock()
+-	return server.running
+-}
++	return server.running.Load()
++}
++
++// Retire fences new transport creation before cancelling and draining the old generation.
++func (server *Instance) Retire() { server.running.Store(false) }
++
+ 
+ func AddInboundHandler(server *Instance, config *InboundHandlerConfig) error {
+ 	inboundManager := server.GetFeature(inbound.ManagerType()).(inbound.Manager)
+@@ -264,7 +267,7 @@
+ 	s.statusLock.Lock()
+ 	defer s.statusLock.Unlock()
+ 
+-	s.running = false
++	s.running.Store(false)
+ 
+ 	var errs []interface{}
+ 	for _, f := range s.features {
+@@ -390,7 +393,7 @@
+ 	s.statusLock.Lock()
+ 	defer s.statusLock.Unlock()
+ 
+-	s.running = true
++	s.running.Store(true)
+ 	for _, f := range s.features {
+ 		if err := f.Start(); err != nil {
+ 			return err
+--- a/transport/internet/grpc/dial.go
++++ b/transport/internet/grpc/dial.go
+@@ -12,6 +12,7 @@
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/common/utils"
++	"github.com/xtls/xray-core/core"
+ 	"github.com/xtls/xray-core/transport/internet"
+ 	"github.com/xtls/xray-core/transport/internet/grpc/encoding"
+ 	"github.com/xtls/xray-core/transport/internet/reality"
+@@ -77,6 +78,10 @@
+ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (*grpc.ClientConn, error) {
+ 	globalDialerAccess.Lock()
+ 	defer globalDialerAccess.Unlock()
++	owner := core.FromContext(ctx)
++	if owner != nil && !owner.IsRunning() {
++		return nil, errors.New("retired core transport")
++	}
+ 
+ 	if globalDialerMap == nil {
+ 		globalDialerMap = make(map[dialerConf]*grpc.ClientConn)
+@@ -89,6 +94,7 @@
+ 		return client, nil
+ 	}
+ 
++	lifetime := &runtimeDialer{}
+ 	dialOptions := []grpc.DialOption{
+ 		grpc.WithConnectParams(grpc.ConnectParams{
+ 			Backoff: backoff.Config{
+@@ -100,6 +106,13 @@
+ 			MinConnectTimeout: 5 * time.Second,
+ 		}),
+ 		grpc.WithContextDialer(func(gctx context.Context, s string) (net.Conn, error) {
++			if !lifetime.begin() {
++				return nil, context.Canceled
++			}
++			defer lifetime.pending.Done()
++			if owner != nil && !owner.IsRunning() {
++				return nil, errors.New("retired core transport")
++			}
+ 			select {
+ 			case <-gctx.Done():
+ 				return nil, gctx.Err()
+@@ -198,6 +211,12 @@
+ 		conn.Connect()
+ 	}
+ 	globalDialerMap[dialerConf{dest, streamSettings}] = conn
++	if conn != nil {
++		if runtimeDialers == nil {
++			runtimeDialers = make(map[*grpc.ClientConn]*runtimeDialer)
++		}
++		runtimeDialers[conn] = lifetime
++	}
+ 	return conn, err
+ }
+ 
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -23,6 +23,7 @@
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/net/cnc"
+ 	"github.com/xtls/xray-core/common/signal/done"
++	"github.com/xtls/xray-core/core"
+ 	"github.com/xtls/xray-core/transport/internet"
+ 	"github.com/xtls/xray-core/transport/internet/browser_dialer"
+ 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion"
+@@ -54,6 +55,9 @@
+ 	globalDialerAccess.Lock()
+ 	defer globalDialerAccess.Unlock()
+ 
++	if owner := core.FromContext(ctx); owner != nil && !owner.IsRunning() {
++		return retiredDialerClient{}, nil
++	}
+ 	if globalDialerMap == nil {
+ 		globalDialerMap = make(map[dialerConf]*XmuxManager)
+ 	}
+@@ -101,6 +105,7 @@
+ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStreamConfig) DialerClient {
+ 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
+ 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
++	lifetime := newRuntimeLifetime()
+ 
+ 	httpVersion := decideHTTPVersion(tlsConfig, realityConfig)
+ 	if httpVersion == "3" {
+@@ -119,9 +124,9 @@
+ 		var conn net.Conn
+ 		var err error
+ 		if streamSettings.FinalMask != nil {
+-			conn, err = streamSettings.FinalMask.DialTCP(ctxInner, dest)
++			conn, err = dialCustomWithLifetime(lifetime, ctxInner, dest, func(ctx context.Context) (net.Conn, error) { return streamSettings.FinalMask.DialTCP(ctx, dest) })
+ 		} else {
+-			conn, err = internet.DialSystem(ctxInner, dest, streamSettings.SocketSettings)
++			conn, err = dialWithLifetime(lifetime, ctxInner, dest, streamSettings.SocketSettings)
+ 		}
+ 		if err != nil {
+ 			return nil, err
+@@ -195,14 +200,14 @@
+ 				var pktConn net.PacketConn
+ 				var udpAddr net.Addr
+ 				if streamSettings.FinalMask != nil {
+-					conn, err := streamSettings.FinalMask.DialUDP(ctx, dest)
++					conn, err := dialCustomWithLifetime(lifetime, ctx, dest, func(ctx context.Context) (net.Conn, error) { return streamSettings.FinalMask.DialUDP(ctx, dest) })
+ 					if err != nil {
+ 						return nil, errors.New("failed to dial to dest").Base(err)
+ 					}
+ 					pktConn = conn.(*net.PacketConnWrapper).PacketConn
+ 					udpAddr = conn.RemoteAddr()
+ 				} else {
+-					conn, err := internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
++					conn, err := dialWithLifetime(lifetime, ctx, dest, streamSettings.SocketSettings)
+ 					if err != nil {
+ 						return nil, errors.New("failed to dial to dest").Base(err)
+ 					}
+@@ -274,6 +279,8 @@
+ 	}
+ 
+ 	client := &DefaultDialerClient{
++		lifetime:        lifetime,
++		cancelLifetime:  lifetime.Close,
+ 		transportConfig: transportConfig,
+ 		client: &http.Client{
+ 			Transport: transport,
+--- a/transport/internet/splithttp/client.go
++++ b/transport/internet/splithttp/client.go
+@@ -34,6 +34,9 @@
+ 	transportConfig *Config
+ 	client          *http.Client
+ 	closed          atomic.Bool
++	lifetime        context.Context
++	cancelLifetime  context.CancelFunc
++	closeOnce       sync.Once
+ 	httpVersion     string
+ 	// pool of net.Conn, created using dialUploadConn
+ 	uploadRawPool  *sync.Pool
+@@ -61,7 +64,7 @@
+ 	if body != nil {
+ 		method = c.transportConfig.GetNormalizedUplinkHTTPMethod() // stream-up/one
+ 	}
+-	req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), method, url, body)
++	req, err := http.NewRequestWithContext(c.requestContext(ctx), method, url, body)
+ 	if err != nil {
+ 		errors.LogInfoInner(ctx, err, "failed to create HTTP request for "+url)
+ 		return nil, nil, nil, err
+@@ -100,7 +103,7 @@
+ 
+ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessionId string, seqStr string, payload buf.MultiBuffer) error {
+ 	method := c.transportConfig.GetNormalizedUplinkHTTPMethod()
+-	req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), method, url, nil)
++	req, err := http.NewRequestWithContext(c.requestContext(ctx), method, url, nil)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -135,7 +138,7 @@
+ 			uploadConn = c.uploadRawPool.Get()
+ 			newConnection := uploadConn == nil
+ 			if newConnection {
+-				newConn, err := c.dialUploadConn(context.WithoutCancel(ctx))
++				newConn, err := c.dialUploadConn(c.requestContext(ctx))
+ 				if err != nil {
+ 					return err
+ 				}
+@@ -178,12 +181,18 @@
+ 	return nil
+ }
+ 
+-// HTTP/1.1 and HTTP/2 will close itself, we only handle HTTP/3 here
++// Retiring a runtime closes active requests, raw uploads and pooled transports.
+ func (c *DefaultDialerClient) Close() error {
+-	transport := c.client.Transport
+-	if h3Transport, ok := transport.(*http3.Transport); ok {
+-		h3Transport.Close()
+-	}
++	c.closeOnce.Do(func() {
++		c.closed.Store(true)
++		if c.cancelLifetime != nil {
++			c.cancelLifetime()
++		}
++		c.client.CloseIdleConnections()
++		if h3Transport, ok := c.client.Transport.(*http3.Transport); ok {
++			_ = h3Transport.Close()
++		}
++	})
+ 	return nil
+ }
+ 
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -290,6 +290,7 @@
+ 		dialUploadConn: dialContext,
+ 	}
+ 
++	trackRuntimeClient(client)
+ 	return client
+ }
+ 
+--- a/transport/internet/splithttp/client.go
++++ b/transport/internet/splithttp/client.go
+@@ -184,6 +184,7 @@
+ // Retiring a runtime closes active requests, raw uploads and pooled transports.
+ func (c *DefaultDialerClient) Close() error {
+ 	c.closeOnce.Do(func() {
++		defer forgetRuntimeClient(c)
+ 		c.closed.Store(true)
+ 		if c.cancelLifetime != nil {
+ 			c.cancelLifetime()

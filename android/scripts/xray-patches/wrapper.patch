@@ -1,0 +1,22 @@
+--- a/xray/xray.go
++++ b/xray/xray.go
+@@ -46,6 +46,8 @@
+ 		return err
+ 	}
+ 	if err = server.Start(); err != nil {
++		server.Retire()
++		closeRuntimeTransports()
+ 		_ = server.Close()
+ 		return err
+ 	}
+@@ -66,7 +68,10 @@
+ func StopXray() error {
+ 	coreServerMu.Lock()
+ 	defer coreServerMu.Unlock()
++	defer closeRuntimeTransports()
+ 	if coreServer != nil {
++		coreServer.Retire()
++		closeRuntimeTransports()
+ 		err := coreServer.Close()
+ 		coreServer = nil
+ 		if err != nil {

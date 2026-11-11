@@ -1,0 +1,32 @@
+<resources>
+    <string name="referrals_title">Referrals</string>
+    <string name="referrals_hero_title">Earn with VPN</string>
+    <string name="referrals_tier_partner">Partner · 1–5 paying friends</string>
+    <string name="referrals_tier_active">Active partner · 6–15 paying friends</string>
+    <string name="referrals_tier_ambassador">Ambassador · 16+ paying friends</string>
+    <string name="referrals_paid_count">Paid: %1$s</string>
+    <string name="referrals_example">If 5 friends pay %1$s RUB for a month, the estimated reward is %2$s.</string>
+    <string name="referrals_example_disclaimer">This is an example, not an income guarantee. Your rate depends on the number of paying friends.</string>
+    <string name="referrals_withdrawal_unavailable">Withdrawals are not available yet.</string>
+    <string name="referrals_balance_label">Referral balance</string>
+    <string name="referrals_invited_label">Friends invited</string>
+    <string name="referrals_earned_label">Total earned</string>
+    <string name="referrals_loading">Loading referrals…</string>
+    <string name="referrals_refresh">Refresh referrals</string>
+    <string name="referrals_share_error">Could not open sharing. You can copy the link instead.</string>
+    <string name="referrals_support">Invite friends and view rewards</string>
+    <string name="referrals_reward">Earn %1$d%% on purchases made by your referrals.</string>
+    <string name="referrals_count">Invited: %1$d</string>
+    <string name="referrals_balance">Balance: %1$s</string>
+    <string name="referrals_earned">Earned: %1$s</string>
+    <string name="referrals_share">Share invitation</string>
+    <string name="referrals_copy">Copy link</string>
+    <string name="referrals_copied">Copied</string>
+    <string name="referrals_members">Invited friends</string>
+    <string name="referrals_empty">No referrals yet. Share your invitation link with a friend.</string>
+    <string name="referrals_error">Could not load referrals. Check your connection and refresh the list.</string>
+    <string name="referrals_active">Subscription active</string>
+    <string name="referrals_expired">Subscription expired</string>
+    <string name="referrals_registered">Registered</string>
+    <string name="referrals_recent">Showing the %1$d most recent referrals.</string>
+</resources>

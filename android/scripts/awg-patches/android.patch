@@ -1,0 +1,95 @@
+--- a/api-android.go
++++ b/api-android.go
+@@ -18,6 +18,7 @@
+ 	"runtime"
+ 	"runtime/debug"
+ 	"strings"
++	"sync"
+ 	"unsafe"
+ 
+ 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
+@@ -51,6 +52,7 @@
+ }
+ 
+ var tunnelHandles map[int32]TunnelHandle
++var tunnelHandlesMu sync.RWMutex
+ 
+ func init() {
+ 	tunnelHandles = make(map[int32]TunnelHandle)
+@@ -74,6 +76,8 @@
+ 
+ //export awgTurnOn
+ func awgTurnOn(interfaceName string, tunFd int32, settings string) int32 {
++	tunnelHandlesMu.Lock()
++	defer tunnelHandlesMu.Unlock()
+ 	tag := cstring("AmneziaWG/" + interfaceName)
+ 	logger := &device.Logger{
+ 		Verbosef: AndroidLogger{level: C.ANDROID_LOG_DEBUG, tag: tag}.Printf,
+@@ -88,11 +92,11 @@
+ 	}
+ 
+ 	logger.Verbosef("Attaching to interface %v", name)
+-	device := device.NewDevice(tun, conn.NewStdNetBind(), logger)
++	device := device.NewDevice(tun, androidProtectedBind(), logger)
+ 
+ 	err = device.IpcSet(settings)
+ 	if err != nil {
+-		unix.Close(int(tunFd))
++		device.Close()
+ 		logger.Errorf("IpcSet: %v", err)
+ 		return -1
+ 	}
+@@ -124,7 +128,7 @@
+ 	err = device.Up()
+ 	if err != nil {
+ 		logger.Errorf("Unable to bring up device: %v", err)
+-		uapiFile.Close()
++		if uapiFile != nil { uapiFile.Close() }
+ 		device.Close()
+ 		return -1
+ 	}
+@@ -138,7 +142,7 @@
+ 	}
+ 	if i == math.MaxInt32 {
+ 		logger.Errorf("Unable to find empty handle")
+-		uapiFile.Close()
++		if uapiFile != nil { uapiFile.Close() }
+ 		device.Close()
+ 		return -1
+ 	}
+@@ -148,6 +152,8 @@
+ 
+ //export awgTurnOff
+ func awgTurnOff(tunnelHandle int32) {
++	tunnelHandlesMu.Lock()
++	defer tunnelHandlesMu.Unlock()
+ 	handle, ok := tunnelHandles[tunnelHandle]
+ 	if !ok {
+ 		return
+@@ -161,6 +167,8 @@
+ 
+ //export awgGetSocketV4
+ func awgGetSocketV4(tunnelHandle int32) int32 {
++	tunnelHandlesMu.RLock()
++	defer tunnelHandlesMu.RUnlock()
+ 	handle, ok := tunnelHandles[tunnelHandle]
+ 	if !ok {
+ 		return -1
+@@ -178,6 +186,8 @@
+ 
+ //export awgGetSocketV6
+ func awgGetSocketV6(tunnelHandle int32) int32 {
++	tunnelHandlesMu.RLock()
++	defer tunnelHandlesMu.RUnlock()
+ 	handle, ok := tunnelHandles[tunnelHandle]
+ 	if !ok {
+ 		return -1
+@@ -195,6 +205,8 @@
+ 
+ //export awgGetConfig
+ func awgGetConfig(tunnelHandle int32) *C.char {
++	tunnelHandlesMu.RLock()
++	defer tunnelHandlesMu.RUnlock()
+ 	handle, ok := tunnelHandles[tunnelHandle]
+ 	if !ok {
+ 		return nil

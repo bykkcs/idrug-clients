@@ -1,0 +1,99 @@
+--- a/app/dns/dns.go
++++ b/app/dns/dns.go
+@@ -209,6 +209,11 @@
+ 
+ // Close implements common.Closable.
+ func (s *DNS) Close() error {
++	for _, client := range s.clients {
++		if closer, ok := client.server.(interface{ Close() error }); ok {
++			_ = closer.Close()
++		}
++	}
+ 	if s.script != nil {
+ 		s.script.close()
+ 	}
+--- a/app/dns/nameserver_doh.go
++++ b/app/dns/nameserver_doh.go
+@@ -30,6 +30,7 @@
+ // which is compatible with traditional dns over udp(RFC1035),
+ // thus most of the DOH implementation is copied from udpns.go
+ type DoHNameServer struct {
++	runtime         *dohRuntime
+ 	cacheController *CacheController
+ 	httpClient      *http.Client
+ 	dohURL          string
+@@ -45,6 +46,7 @@
+ 	}
+ 	errors.LogInfo(context.Background(), "DNS: created ", mode, " client for ", url.String(), ", with h2c ", h2c)
+ 	s := &DoHNameServer{
++		runtime:         newDoHRuntime(),
+ 		cacheController: NewCacheController(mode+"//"+url.Host, disableCache, serveStale, serveExpiredTTL),
+ 		dohURL:          url.String(),
+ 		clientIP:        clientIP,
+@@ -54,6 +56,12 @@
+ 			IdleConnTimeout: net.ConnIdleTimeout,
+ 			ReadIdleTimeout: net.ChromeH2KeepAlivePeriod,
+ 			DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
++				ctx, finishDial, err := s.runtime.beginDial(ctx)
++				if err != nil {
++					return nil, err
++				}
++				defer finishDial()
++
+ 				dest, err := net.ParseDestination(network + ":" + addr)
+ 				if err != nil {
+ 					return nil, err
+@@ -68,6 +76,10 @@
+ 					link, err := dispatcher.Dispatch(dnsCtx, dest)
+ 					select {
+ 					case <-ctx.Done():
++						if link != nil {
++							common.Close(link.Reader)
++							common.Close(link.Writer)
++						}
+ 						return nil, ctx.Err()
+ 					default:
+ 					}
+@@ -101,10 +113,11 @@
+ 				if !h2c {
+ 					conn = utls.UClient(conn, &utls.Config{ServerName: url.Hostname()}, utls.HelloChrome_Auto)
+ 					if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
++						conn.Close()
+ 						return nil, err
+ 					}
+ 				}
+-				return conn, nil
++				return s.runtime.track(conn)
+ 			},
+ 		},
+ 	}
+@@ -224,6 +237,12 @@
+ }
+ 
+ func (s *DoHNameServer) dohHTTPSContext(ctx context.Context, b []byte) ([]byte, error) {
++	ctx, finishRequest, err := s.runtime.requestContext(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer finishRequest()
++
+ 	body := bytes.NewBuffer(b)
+ 	req, err := http.NewRequest("POST", s.dohURL, body)
+ 	if err != nil {
+--- a/features/routing/dns/context.go
++++ b/features/routing/dns/context.go
+@@ -27,6 +27,14 @@
+ 		return nil
+ 	}
+ 
++	// routeOnly sniffing supplies a routing domain while retaining a real IP
++	// destination. Match that actual IP, not a second (possibly different) DNS
++	// answer. FakeDNS has already restored a domain and has no real target IP.
++	if ips := ctx.Context.GetTargetIPs(); len(ips) != 0 {
++		ctx.cacheIPs = ips
++		return ips
++	}
++
+ 	if domain := ctx.GetTargetDomain(); len(domain) != 0 {
+ 		ips, _, err := ctx.dnsClient.LookupIP(domain, dns.IPOption{
+ 			IPv4Enable: true,

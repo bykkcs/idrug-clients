@@ -1,0 +1,14 @@
+<resources>
+    <string name="settings_update">App updates</string>
+    <string name="settings_check_update">Check for updates</string>
+    <string name="settings_update_support">Installed version: %1$s</string>
+    <string name="update_available_title">Update available</string>
+    <string name="update_available_version">iDrug Connections %1$s</string>
+    <string name="update_available_support">After downloading, Android will ask you to confirm installation.</string>
+    <string name="update_install">Download and install</string>
+    <string name="update_no_new_version">You have the latest version.</string>
+    <string name="update_check_failed">Could not check for updates. Try again later.</string>
+    <string name="update_download_failed">Could not download or verify the update. Try again.</string>
+    <string name="update_install_permission_denied">Allow iDrug to install updates, then return to the app.</string>
+    <string name="update_installer_unavailable">Could not open the Android installer.</string>
+</resources>

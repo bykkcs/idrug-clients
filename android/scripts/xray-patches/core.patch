@@ -1,0 +1,33 @@
+--- a/app/dns/fakedns/fake.go
++++ b/app/dns/fakedns/fake.go
+@@ -42,6 +42,11 @@
+ }
+ 
+ func (fkdns *Holder) Start() error {
++	fkdns.mu.Lock()
++	defer fkdns.mu.Unlock()
++	if fkdns.ipRange != nil {
++		return nil
++	}
+ 	if fkdns.config != nil && fkdns.config.IpPool != "" && fkdns.config.LruSize != 0 {
+ 		return fkdns.initializeFromConfig()
+ 	}
+@@ -68,7 +73,7 @@
+ }
+ 
+ func NewFakeDNSHolderConfigOnly(conf *FakeDnsPool) (*Holder, error) {
+-	return &Holder{config: conf}, nil
++	return retainedHolder(conf)
+ }
+ 
+ func (fkdns *Holder) initializeFromConfig() error {
+--- a/core/functions.go
++++ b/core/functions.go
+@@ -35,6 +35,7 @@
+ 		return nil, err
+ 	}
+ 	if err := instance.Start(); err != nil {
++		_ = instance.Close()
+ 		return nil, err
+ 	}
+ 	return instance, nil

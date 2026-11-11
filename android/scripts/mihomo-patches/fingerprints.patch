@@ -1,0 +1,6 @@
+--- a/component/tls/utls.go
++++ b/component/tls/utls.go
+@@ -81,1 +81,3 @@
+ 	"firefox": utls.HelloFirefox_Auto,
++	"firefox148": utls.HelloFirefox_148,
++	"safari26": utls.HelloSafari_26_3,

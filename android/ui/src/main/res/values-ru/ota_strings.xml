@@ -1,0 +1,14 @@
+<resources>
+    <string name="settings_update">Обновления приложения</string>
+    <string name="settings_check_update">Проверить обновления</string>
+    <string name="settings_update_support">Установлена версия %1$s</string>
+    <string name="update_available_title">Доступно обновление</string>
+    <string name="update_available_version">iDrug Connections %1$s</string>
+    <string name="update_available_support">После загрузки Android попросит подтвердить установку.</string>
+    <string name="update_install">Скачать и установить</string>
+    <string name="update_no_new_version">У вас актуальная версия.</string>
+    <string name="update_check_failed">Не удалось проверить обновления. Попробуйте позже.</string>
+    <string name="update_download_failed">Не удалось скачать или проверить обновление. Попробуйте ещё раз.</string>
+    <string name="update_install_permission_denied">Разрешите iDrug устанавливать обновления и вернитесь в приложение.</string>
+    <string name="update_installer_unavailable">Не удалось открыть установщик Android.</string>
+</resources>

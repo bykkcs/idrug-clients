@@ -1,0 +1,473 @@
+//! Per-connection elevated broker. Typed TUN requests only; caller PID, image and
+//! SID checked on the OS pipe. No imported JSON is ever executed elevated.
+use super::{plan::TunSpec, process::Process, ConnectionError, CoreBundle, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    mem::{size_of, zeroed},
+    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    path::PathBuf,
+    ptr::{null, null_mut},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Security::{Authorization::*, *},
+    System::{Pipes::*, Threading::*},
+    UI::{Shell::*, WindowsAndMessaging::SW_HIDE},
+};
+const DEADLINE: Duration = Duration::from_secs(25);
+const PREFIX: &str = r"\\.\pipe\iDRUG.Rust.TUN.";
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", deny_unknown_fields)]
+enum Command {
+    Start { spec: Box<TunSpec> },
+    Ping,
+    Alive,
+    Stop,
+    Shutdown,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    ok: bool,
+}
+struct Handle(isize);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0 as HANDLE);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Client {
+    commands: tokio::sync::mpsc::Sender<(Command, tokio::sync::oneshot::Sender<Result<()>>)>,
+}
+impl Client {
+    pub async fn start(spec: TunSpec) -> Result<Self> {
+        spec.document()?;
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| ConnectionError::Random)?;
+        let name = format!(
+            "{PREFIX}{}",
+            random
+                .iter()
+                .map(|v| format!("{v:02x}"))
+                .collect::<String>()
+        );
+        let sid = process_sid(unsafe { GetCurrentProcess() })?;
+        let mut pipe = private_pipe(&name, &sid)?;
+        let exe = std::env::current_exe().map_err(|_| ConnectionError::Broker)?;
+        let parameters = format!("--tun-broker {} {}", name, std::process::id());
+        let process = tokio::task::spawn_blocking(move || launch(exe, parameters))
+            .await
+            .map_err(|_| ConnectionError::Broker)??;
+        tokio::time::timeout(Duration::from_secs(60), pipe.connect())
+            .await
+            .map_err(|_| ConnectionError::Broker)?
+            .map_err(|_| ConnectionError::Broker)?;
+        let mut pid = 0;
+        if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } == 0
+            || pid != unsafe { GetProcessId(process.0 as HANDLE) }
+        {
+            return Err(ConnectionError::Broker);
+        }
+        verify_peer(pid, true)?;
+        let ready: Reply = receive(&mut pipe).await?;
+        if !ready.ok {
+            return Err(ConnectionError::Broker);
+        }
+        send(
+            &mut pipe,
+            &Command::Start {
+                spec: Box::new(spec),
+            },
+        )
+        .await?;
+        let reply: Reply = receive(&mut pipe).await?;
+        if !reply.ok {
+            return Err(ConnectionError::Broker);
+        }
+        let (commands, mut rx) =
+            tokio::sync::mpsc::channel::<(Command, tokio::sync::oneshot::Sender<Result<()>>)>(4);
+        tokio::spawn(async move {
+            let _owned_process = process;
+            loop {
+                let incoming = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+                let (command, ack) = match incoming {
+                    Ok(Some((c, a))) => (c, Some(a)),
+                    Ok(None) => (Command::Shutdown, None),
+                    Err(_) => (Command::Alive, None),
+                };
+                let stopping = matches!(command, Command::Shutdown);
+                let result = async {
+                    send(&mut pipe, &command).await?;
+                    let reply: Reply = receive(&mut pipe).await?;
+                    if reply.ok {
+                        Ok(())
+                    } else {
+                        Err(ConnectionError::Process)
+                    }
+                }
+                .await;
+                let failed = result.is_err();
+                if let Some(ack) = ack {
+                    let _ = ack.send(result);
+                }
+                if failed || stopping {
+                    break;
+                }
+            }
+        });
+        Ok(Self { commands })
+    }
+    async fn request(&self, command: Command) -> Result<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.commands
+            .send((command, tx))
+            .await
+            .map_err(|_| ConnectionError::Broker)?;
+        rx.await.map_err(|_| ConnectionError::Broker)?
+    }
+    pub async fn configure(&mut self, spec: TunSpec) -> Result<()> {
+        self.request(Command::Start {
+            spec: Box::new(spec),
+        })
+        .await
+    }
+    pub async fn ping(&mut self) -> Result<()> {
+        self.request(Command::Ping).await
+    }
+    pub async fn stop(&mut self) -> Result<()> {
+        self.request(Command::Stop).await
+    }
+}
+fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain(Some(0)).collect()
+}
+fn launch(exe: PathBuf, args: String) -> Result<Handle> {
+    let file = wide(exe.as_os_str());
+    let verb = wide(std::ffi::OsStr::new("runas"));
+    let parameters = wide(std::ffi::OsStr::new(&args));
+    let mut info: SHELLEXECUTEINFOW = unsafe { zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = parameters.as_ptr();
+    info.nShow = SW_HIDE;
+    if unsafe { ShellExecuteExW(&mut info) } == 0 || info.hProcess.is_null() {
+        return Err(ConnectionError::Broker);
+    }
+    Ok(Handle(info.hProcess as isize))
+}
+fn private_pipe(name: &str, sid: &str) -> Result<NamedPipeServer> {
+    let descriptor = format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    unsafe {
+        let mut sd = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            descriptor.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        ) == 0
+        {
+            return Err(ConnectionError::Broker);
+        }
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let result = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create_with_security_attributes_raw(
+                name,
+                (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
+            );
+        LocalFree(sd);
+        result.map_err(|_| ConnectionError::Broker)
+    }
+}
+fn process_sid(process: HANDLE) -> Result<String> {
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return Err(ConnectionError::Broker);
+        }
+        let token = Handle(token as isize);
+        let mut length = 0;
+        GetTokenInformation(token.0 as HANDLE, TokenUser, null_mut(), 0, &mut length);
+        let mut bytes = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
+        if GetTokenInformation(
+            token.0 as HANDLE,
+            TokenUser,
+            bytes.as_mut_ptr().cast(),
+            length,
+            &mut length,
+        ) == 0
+        {
+            return Err(ConnectionError::Broker);
+        }
+        let user = &*bytes.as_ptr().cast::<TOKEN_USER>();
+        let mut sid = null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid) == 0 {
+            return Err(ConnectionError::Broker);
+        }
+        let mut n = 0;
+        while *sid.add(n) != 0 {
+            n += 1;
+        }
+        let result = String::from_utf16_lossy(std::slice::from_raw_parts(sid, n));
+        LocalFree(sid.cast());
+        Ok(result)
+    }
+}
+fn verify_peer(pid: u32, elevated: bool) -> Result<Handle> {
+    unsafe {
+        let h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if h.is_null() {
+            return Err(ConnectionError::Broker);
+        }
+        let process = Handle(h as isize);
+        if process_sid(h)? != process_sid(GetCurrentProcess())? {
+            return Err(ConnectionError::Broker);
+        }
+        let mut buf = vec![0; 32768];
+        let mut n = buf.len() as u32;
+        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) == 0 {
+            return Err(ConnectionError::Broker);
+        }
+        let peer = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
+        if peer.canonicalize().ok()
+            != std::env::current_exe()
+                .ok()
+                .and_then(|p| p.canonicalize().ok())
+        {
+            return Err(ConnectionError::Broker);
+        }
+        if elevated {
+            let mut token = null_mut();
+            if OpenProcessToken(h, TOKEN_QUERY, &mut token) == 0 {
+                return Err(ConnectionError::Broker);
+            }
+            let token = Handle(token as isize);
+            let mut e: TOKEN_ELEVATION = zeroed();
+            let mut n = 0;
+            if GetTokenInformation(
+                token.0 as HANDLE,
+                TokenElevation,
+                (&mut e as *mut TOKEN_ELEVATION).cast(),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut n,
+            ) == 0
+                || e.TokenIsElevated == 0
+            {
+                return Err(ConnectionError::Broker);
+            }
+        }
+        Ok(process)
+    }
+}
+async fn send<S: AsyncWriteExt + Unpin, T: Serialize>(stream: &mut S, value: &T) -> Result<()> {
+    let b =
+        zeroize::Zeroizing::new(serde_json::to_vec(value).map_err(|_| ConnectionError::Broker)?);
+    if b.len() > 16 * 1024 * 1024 {
+        return Err(ConnectionError::Broker);
+    }
+    tokio::time::timeout(DEADLINE, async {
+        stream.write_u32(b.len() as u32).await?;
+        stream.write_all(&b).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| ConnectionError::Broker)?
+    .map_err(|_| ConnectionError::Broker)
+}
+async fn receive<S: AsyncReadExt + Unpin, T: serde::de::DeserializeOwned>(
+    stream: &mut S,
+) -> Result<T> {
+    tokio::time::timeout(DEADLINE, async {
+        let n = stream
+            .read_u32()
+            .await
+            .map_err(|_| ConnectionError::Broker)?;
+        if n == 0 || n > 16 * 1024 * 1024 {
+            return Err(ConnectionError::Broker);
+        }
+        let mut b = zeroize::Zeroizing::new(vec![0; n as usize]);
+        stream
+            .read_exact(&mut b)
+            .await
+            .map_err(|_| ConnectionError::Broker)?;
+        serde_json::from_slice(&b).map_err(|_| ConnectionError::Broker)
+    })
+    .await
+    .map_err(|_| ConnectionError::Broker)?
+}
+
+pub(super) fn entry() -> Option<std::process::ExitCode> {
+    let args = std::env::args().collect::<Vec<_>>();
+    if args.get(1).map(String::as_str) != Some("--tun-broker") {
+        return None;
+    }
+    let run = || -> Result<()> {
+        if args.len() != 4 || !args[2].starts_with(PREFIX) || args[2].len() != PREFIX.len() + 32 {
+            return Err(ConnectionError::Broker);
+        }
+        let pid = args[3]
+            .parse::<u32>()
+            .map_err(|_| ConnectionError::Broker)?;
+        let parent = verify_peer(pid, false)?;
+        verify_peer(std::process::id(), true)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| ConnectionError::Broker)?;
+        runtime.block_on(serve(&args[2], pid, parent))
+    };
+    Some(if run().is_ok() {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    })
+}
+struct GlobalLock(Handle);
+impl GlobalLock {
+    fn acquire() -> Result<Self> {
+        unsafe {
+            let name = wide(std::ffi::OsStr::new(
+                "Global\\iDRUG.Connections.Rust.TUN.v1",
+            ));
+            let h = CreateMutexW(null(), 0, name.as_ptr());
+            if h.is_null() {
+                return Err(ConnectionError::Busy);
+            }
+            let handle = Handle(h as isize);
+            let r = WaitForSingleObject(h, 0);
+            if r != WAIT_OBJECT_0 && r != WAIT_ABANDONED {
+                return Err(ConnectionError::Busy);
+            }
+            Ok(Self(handle))
+        }
+    }
+}
+impl Drop for GlobalLock {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0 .0 as HANDLE);
+        }
+    }
+}
+async fn serve(name: &str, parent_pid: u32, parent: Handle) -> Result<()> {
+    let mut pipe = ClientOptions::new()
+        .open(name)
+        .map_err(|_| ConnectionError::Broker)?;
+    let mut server = 0;
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) } == 0
+        || server != parent_pid
+    {
+        return Err(ConnectionError::Broker);
+    }
+    let _lock = GlobalLock::acquire()?;
+    send(&mut pipe, &Reply { ok: true }).await?;
+    let source_bundle = CoreBundle::discover()?;
+    source_bundle.verify()?;
+    let mut active: Option<(super::bundle::WorkDir, Process)> = None;
+    let result = loop {
+        if unsafe { WaitForSingleObject(parent.0 as HANDLE, 0) } != WAIT_TIMEOUT {
+            break Err(ConnectionError::Cancelled);
+        }
+        match receive::<_, Command>(&mut pipe).await {
+            Ok(Command::Start { spec }) => {
+                let start = async {
+                    if let Some((work, mut process)) = active.take() {
+                        let _ = process.stop().await;
+                        drop(process);
+                        drop(work);
+                    }
+                    if legacy_active().await? {
+                        return Err(ConnectionError::Busy);
+                    }
+                    let document = spec.document()?;
+                    let (work, bundle, path) =
+                        super::privileged_storage::stage(&source_bundle, &document)?;
+                    let config = path.to_str().ok_or(ConnectionError::Storage)?;
+                    let exe = bundle.path("sing-box.exe");
+                    let tun = Process::spawn(&exe, &["run", "-c", config], &bundle.root)?;
+                    active = Some((work, tun));
+                    Ok(())
+                }
+                .await;
+                if send(&mut pipe, &Reply { ok: start.is_ok() }).await.is_err() {
+                    break Err(ConnectionError::Broker);
+                }
+            }
+            Ok(Command::Ping) => {
+                let ok = active
+                    .as_mut()
+                    .is_some_and(|(_, p)| p.alive().unwrap_or(false));
+                if send(&mut pipe, &Reply { ok }).await.is_err() {
+                    break Err(ConnectionError::Broker);
+                }
+            }
+            Ok(Command::Alive) => {
+                if send(&mut pipe, &Reply { ok: true }).await.is_err() {
+                    break Err(ConnectionError::Broker);
+                }
+            }
+            Ok(Command::Stop) => {
+                let result = if let Some((work, mut process)) = active.take() {
+                    let result = process.stop().await;
+                    drop(process);
+                    drop(work);
+                    result
+                } else {
+                    Ok(())
+                };
+                let _ = send(&mut pipe, &Reply { ok: result.is_ok() }).await;
+                if result.is_err() {
+                    break result;
+                }
+            }
+            Ok(Command::Shutdown) => {
+                break Ok(());
+            }
+            _ => break Err(ConnectionError::Broker),
+        }
+    };
+    let cleanup = if let Some((work, mut process)) = active.take() {
+        let r = process.stop().await;
+        drop(process);
+        drop(work);
+        r
+    } else {
+        Ok(())
+    };
+    cleanup.and(result)
+}
+
+async fn legacy_active() -> Result<bool> {
+    let (adapters, _) = super::windows_network::snapshot()?;
+    Ok(adapters.iter().any(|a| {
+        a.up && [
+            "iDRUG Connections VPN",
+            "iDRUG Connections Gaming",
+            "iDRUG Connections Amnezia",
+        ]
+        .contains(&a.name.as_str())
+    }))
+}

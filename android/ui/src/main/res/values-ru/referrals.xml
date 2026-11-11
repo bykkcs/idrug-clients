@@ -1,0 +1,32 @@
+<resources>
+    <string name="referrals_title">Рефералы</string>
+    <string name="referrals_hero_title">Зарабатывай на VPN</string>
+    <string name="referrals_tier_partner">Партнёр · 1–5 оплативших</string>
+    <string name="referrals_tier_active">Активный партнёр · 6–15 оплативших</string>
+    <string name="referrals_tier_ambassador">Амбассадор · от 16 оплативших</string>
+    <string name="referrals_paid_count">Оплатили: %1$s</string>
+    <string name="referrals_example">Если 5 друзей оплатят по %1$s ₽ за месяц, примерное начисление — %2$s.</string>
+    <string name="referrals_example_disclaimer">Это пример расчёта, не гарантия дохода. Ставка зависит от числа оплативших друзей.</string>
+    <string name="referrals_withdrawal_unavailable">Вывод начислений пока недоступен.</string>
+    <string name="referrals_balance_label">Реферальный баланс</string>
+    <string name="referrals_invited_label">Приглашено друзей</string>
+    <string name="referrals_earned_label">Начислено за всё время</string>
+    <string name="referrals_loading">Загружаем рефералов…</string>
+    <string name="referrals_refresh">Обновить рефералов</string>
+    <string name="referrals_share_error">Не удалось открыть отправку. Можно скопировать ссылку.</string>
+    <string name="referrals_support">Приглашения, друзья и начисления</string>
+    <string name="referrals_reward">Получайте %1$d%% с покупок приглашённых друзей.</string>
+    <string name="referrals_count">Приглашено: %1$d</string>
+    <string name="referrals_balance">Баланс: %1$s</string>
+    <string name="referrals_earned">Начислено: %1$s</string>
+    <string name="referrals_share">Пригласить друга</string>
+    <string name="referrals_copy">Скопировать ссылку</string>
+    <string name="referrals_copied">Скопировано</string>
+    <string name="referrals_members">Приглашённые друзья</string>
+    <string name="referrals_empty">Пока никого нет. Отправьте другу свою ссылку-приглашение.</string>
+    <string name="referrals_error">Не удалось загрузить данные. Проверьте интернет и обновите список.</string>
+    <string name="referrals_active">Подписка активна</string>
+    <string name="referrals_expired">Подписка истекла</string>
+    <string name="referrals_registered">Зарегистрирован</string>
+    <string name="referrals_recent">Показаны последние %1$d приглашённых.</string>
+</resources>

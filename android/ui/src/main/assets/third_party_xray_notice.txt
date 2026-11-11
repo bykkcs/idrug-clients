@@ -1,0 +1,10 @@
+libXray 26.9.9
+Copyright the libXray contributors. Licensed under the MIT License.
+Source and license: https://github.com/XTLS/libXray/tree/v26.9.9
+
+Xray-core 26.9.9 (upstream pre-release)
+Copyright the Xray-core contributors. Licensed under the Mozilla Public License 2.0.
+Upstream source: https://github.com/XTLS/Xray-core/tree/v26.9.9
+Modified source: native-sources-2.0.85-alpha.7-104.tar.gz
+Available on request: idrugllc@gmail.com
+License: https://www.mozilla.org/MPL/2.0/

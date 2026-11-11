@@ -1,0 +1,7 @@
+<ru-RU>
+Обновлён экран поддержки и рефералов: быстрые Material 3 FAB-действия не перекрывают содержимое и скрываются в открытых листах. Улучшена стабильность списка обращений при повторяющихся сообщениях сервера.
+</ru-RU>
+
+<en-US>
+Updated Support and Referrals with compact Material 3 FAB actions that stay out of the way and hide while sheets are open. Improved support conversation stability when the server returns duplicate messages.
+</en-US>

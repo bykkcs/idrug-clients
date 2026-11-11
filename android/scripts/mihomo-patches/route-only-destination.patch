@@ -1,0 +1,29 @@
+--- a/component/sniffer/dispatcher.go
++++ b/component/sniffer/dispatcher.go
+@@ -177,7 +177,12 @@
+ 		metadata.Host = host
+ 		metadata.DstIP = netip.Addr{}
+ 	}
+-	metadata.DNSMode = C.DNSNormal
++	// Route-only sniffing must retain DNSMapping/DNSHosts: Metadata.Pure()
++	// uses that mode to discard an ambiguous reverse-mapped Host and keep
++	// the client's original IP. RuleHost still uses the sniffed SNI.
++	if overrideDest {
++		metadata.DNSMode = C.DNSNormal
++	}
+ }
+ 
+ func (sd *Dispatcher) domainCanReplace(host string) bool {
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -567,6 +567,10 @@
+ 			}
+ 		}
+ 	}
++
++	// Match on the sniffed/reverse-mapped name, but transport a DNSMapping
++	// connection to the IP selected by the client, as the UDP path already does.
++	dialMetadata = dialMetadata.Pure()
+ 
+ 	var peekBytes []byte
+ 	var peekLen int

@@ -1,0 +1,25 @@
+iDRUG Connections Rust — native application
+
+The application contains no Electron, Chromium, Node.js or WebView runtime.
+Its separately launched networking engines remain independent programs.
+
+Xray-core 26.9.30 (idrug-hardened-b26a91d): Mozilla Public License 2.0.
+Exact upstream source: https://github.com/XTLS/Xray-core/tree/b26a91de4f3294e26a0ad0a970b81a386a41f789
+sing-box 1.14.2 (idrug-hardened-minimal): GNU General Public License v3+.
+Exact upstream source: https://github.com/SagerNet/sing-box/tree/af6e64c3b69e6132ebaee0e1a3d24e93903f6709
+Dependency locks and reproducible build instructions are supplied with the
+source release in third-party/core-source. GPL-3.0.txt and MPL-2.0.txt accompany
+this package. Complete corresponding source for these distributed builds is
+available through the support contact at https://idrug.pw, for at least three
+years from distribution, for no more than the reasonable physical delivery cost.
+
+AmneziaWG transport engine: amneziawg-go v3.1.20260828, MIT license.
+The pinned idrug-probe.exe hosts that engine and its loopback transport. Its
+source and dependency locks accompany the source release. Rust owns the client
+lifecycle, process supervision, profile storage and privileged IPC.
+
+Wintun: Copyright (C) 2018-2022 WireGuard LLC. See LICENSE-Wintun.
+Google Sans: SIL Open Font License; see GoogleSans-OFL.txt.
+Iced and Rust dependencies: see the source distribution Cargo.lock and each
+upstream package's license. iDRUG is not affiliated with or endorsed by the
+XTLS, SagerNet, Amnezia or WireGuard projects.

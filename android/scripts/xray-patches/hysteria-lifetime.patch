@@ -1,0 +1,136 @@
+--- a/transport/internet/hysteria/dialer.go
++++ b/transport/internet/hysteria/dialer.go
+@@ -27,6 +27,8 @@
+ )
+ 
+ type client struct {
++ lifetime context.Context
++ cancelLifetime context.CancelFunc
+ 	lock         chan struct{}
+ 	instance     *core.Instance
+ 	forced       bool
+@@ -66,9 +68,12 @@
+ }
+ 
+ func (c *client) dial(ctx context.Context) error {
+-	if c.forced {
++	if c.forced || c.lifetime.Err() != nil {
+ 		return errors.New("client is closed")
+ 	}
++	ctx, cancel := context.WithCancel(ctx)
++	stop := context.AfterFunc(c.lifetime, cancel)
++	defer func() { stop(); cancel() }()
+ 
+ 	switch c.status() {
+ 	case StatusActive:
+@@ -225,6 +230,13 @@
+ 		next: 1,
+ 	}
+ 	go c.udpSM.run()
++	// QUIC already signals expiration/transport errors. Release the socket on
++	// that event instead of retaining a process-wide one-second cleanup ticker.
++	context.AfterFunc(conn.Context(), func() {
++		c.lock <- struct{}{}
++		defer c.unlock()
++		if c.conn == conn { c.close() }
++	})
+ 
+ 	return nil
+ }
+@@ -278,6 +290,7 @@
+ }
+ 
+ func (c *client) clean(force bool) {
++	if force { c.cancelLifetime() }
+ 	c.lock <- struct{}{}
+ 	if force {
+ 		c.forced = true
+@@ -298,31 +311,7 @@
+ 	m map[dialerConf]*client
+ }
+ 
+-func (m *clientManager) clean() {
+-	ticker := time.NewTicker(idleCleanupInterval)
+-	for range ticker.C {
+-		m.RLock()
+-		entries := make(map[dialerConf]*client, len(m.m))
+-		for k, c := range m.m {
+-			entries[k] = c
+-		}
+-		m.RUnlock()
+-		for k, c := range entries {
+-			force := c.instance != nil && !c.instance.IsRunning()
+-			c.clean(force)
+-			if force {
+-				m.Lock()
+-				delete(m.m, k)
+-				m.Unlock()
+-			}
+-		}
+-	}
+-}
+-
+-var (
+-	manager     *clientManager
+-	initmanager sync.Once
+-)
++var manager = &clientManager{m: make(map[dialerConf]*client)}
+ 
+ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
+ 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
+@@ -333,37 +322,27 @@
+ 	datagram := DatagramFromContext(ctx)
+ 	dest.Network = net.Network_UDP
+ 
+-	initmanager.Do(func() {
+-		manager = &clientManager{
+-			m: make(map[dialerConf]*client),
+-		}
+-		go manager.clean()
+-	})
+-
+ 	dialerConfKey := dialerConf{dest, streamSettings}
+-
+-	manager.RLock()
++	manager.Lock()
++	owner := core.FromContext(ctx)
++	if owner != nil && !owner.IsRunning() {
++		manager.Unlock()
++		return nil, errors.New("retired core transport")
++	}
+ 	c := manager.m[dialerConfKey]
+-	manager.RUnlock()
+-
+ 	if c == nil {
+-		manager.Lock()
+-		c = manager.m[dialerConfKey]
+-		if c == nil {
+-			c = &client{
+-				lock:         make(chan struct{}, 1),
+-				instance:     core.FromContext(ctx),
+-				dest:         dest,
+-				config:       streamSettings.ProtocolSettings.(*Config),
+-				tlsConfig:    tlsConfig.GetTLSConfig(tls.WithDestination(dest)),
+-				socketConfig: streamSettings.SocketSettings,
+-				finalMask:    streamSettings.FinalMask,
+-				quicParams:   streamSettings.QuicParams,
+-			}
+-			manager.m[dialerConfKey] = c
+-		}
+-		manager.Unlock()
+-	}
++		lifetime, cancelLifetime := context.WithCancel(context.Background())
++		c = &client{
++			lifetime: lifetime, cancelLifetime: cancelLifetime,
++			lock: make(chan struct{}, 1), instance: owner, dest: dest,
++			config: streamSettings.ProtocolSettings.(*Config),
++			tlsConfig: tlsConfig.GetTLSConfig(tls.WithDestination(dest)),
++			socketConfig: streamSettings.SocketSettings,
++			finalMask: streamSettings.FinalMask, quicParams: streamSettings.QuicParams,
++		}
++		manager.m[dialerConfKey] = c
++	}
++	manager.Unlock()
+ 
+ 	if datagram {
+ 		return c.udp(ctx)

@@ -1,0 +1,39 @@
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -12,6 +12,7 @@
+ 	"time"
+ 
+ 	xrayNet "github.com/xtls/xray-core/common/net"
++ "github.com/xtls/xray-core/features/dns/localdns"
+ )
+ 
+ const resolverTimeout = 16 * time.Second
+@@ -22,6 +23,7 @@
+ 	resolverMu           sync.Mutex
+ 	previousResolver     *net.Resolver
+ 	previousXrayResolver *net.Resolver
++ previousPlatformResolver *net.Resolver
+ )
+ 
+ type protectSocket func(fd uintptr) bool
+@@ -33,7 +35,10 @@
+ 	if previousResolver == nil {
+ 		previousResolver = net.DefaultResolver
+ 		previousXrayResolver = xrayNet.DefaultResolver
+-	}
++        previousPlatformResolver = localdns.SetPlatformResolver(resolver)
++    } else {
++        localdns.SetPlatformResolver(resolver)
++    }
+ 	net.DefaultResolver = resolver
+ 	// Xray-core caches the standard resolver during package initialization.
+ 	xrayNet.DefaultResolver = resolver
+@@ -47,6 +52,8 @@
+ 	}
+ 	net.DefaultResolver = previousResolver
+ 	xrayNet.DefaultResolver = previousXrayResolver
++    localdns.SetPlatformResolver(previousPlatformResolver)
++    previousPlatformResolver = nil
+ 	previousResolver = nil
+ 	previousXrayResolver = nil
+ }

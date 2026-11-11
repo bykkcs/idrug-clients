@@ -1,0 +1,15 @@
+--- a/transport/internet/system_dialer.go
++++ b/transport/internet/system_dialer.go
+@@ -50,7 +50,11 @@
+ 	errors.LogDebug(ctx, "dialing to "+dest.String())
+ 
+ 	if dest.Network == net.Network_UDP {
+-		destAddr, err := net.ResolveUDPAddr("udp", dest.NetAddr())
++		// ResolveUDPAddr uses context.Background internally. A lost network
++		// must not keep the old transport generation blocked in DNS.
++		ctx, cancel := context.WithTimeout(ctx, 16*time.Second)
++		defer cancel()
++		destAddr, err := resolveUDPDestination(ctx, dest)
+ 		if err != nil {
+ 			return nil, err
+ 		}

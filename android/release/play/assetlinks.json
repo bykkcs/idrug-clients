@@ -1,0 +1,15 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "pw.idrug.connections",
+      "sha256_cert_fingerprints": [
+        "A4:8E:87:9E:42:49:DB:E2:F5:72:DD:88:ED:95:27:F0:22:24:1C:0F:38:35:80:71:FD:EE:01:68:55:CD:8D:3E",
+        "23:F0:96:98:0E:3E:87:1D:B1:BA:65:23:EF:04:C0:22:E2:D5:1F:FB:46:74:A2:E4:4D:96:68:3F:4C:51:95:B7",
+        "0F:D6:AF:73:D3:0D:02:04:68:23:E0:A4:ED:2F:66:2B:D6:7B:C8:5C:D2:71:67:A7:08:0E:E6:98:00:8D:A3:5E",
+        "37:4B:28:B5:18:26:64:A3:A8:C6:F2:E9:BB:E5:DB:63:74:22:F1:00:A9:BB:05:5E:C5:14:3A:53:3F:02:2A:6D"
+      ]
+    }
+  }
+]

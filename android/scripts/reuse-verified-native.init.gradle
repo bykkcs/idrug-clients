@@ -1,0 +1,25 @@
+// Optional website release acceleration. Never skip a missing or changed artifact.
+// Inputs are the exact native AARs shipped by the Google Play 123 snapshot.
+// Unlike `-x`, tasks still complete in the dependency graph required by AGP.
+import java.security.MessageDigest
+
+gradle.projectsEvaluated {
+    def ui = gradle.rootProject.findProject(':ui')
+    if (ui == null) return
+    def artifacts = [
+        buildPatchedXray: ['patched-xray-26.9.9/libXray-26.9.9-patched.aar',
+                          '7cab319b450d9b63dec462efa534232801f42e41eac03fef3276dc5ef239c267'],
+        buildPlayGraphics: ['play-graphics/graphics-path-1.1.0-play.aar',
+                            '897bb85c961c834c126bc201235974b359630e18e002eea98957fa0b26f43eba']
+    ]
+    artifacts.each { name, artifact ->
+        ui.tasks.named(name).configure {
+            onlyIf('rebuild unless the release-native artifact matches its pinned digest') {
+                def file = ui.layout.buildDirectory.file(artifact[0]).get().asFile
+                if (!file.isFile()) return true
+                def digest = MessageDigest.getInstance('SHA-256').digest(file.bytes).encodeHex().toString()
+                return digest != artifact[1]
+            }
+        }
+    }
+}

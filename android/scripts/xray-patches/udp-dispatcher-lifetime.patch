@@ -1,0 +1,57 @@
+--- a/transport/internet/udp/dispatcher.go
++++ b/transport/internet/udp/dispatcher.go
+@@ -5,6 +5,7 @@
+ 	goerrors "errors"
+ 	"io"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
+@@ -24,7 +25,7 @@
+ 	link   *transport.Link
+ 	timer  *signal.ActivityTimer
+ 	cancel context.CancelFunc
+-	closed bool
++	closed atomic.Bool
+ }
+ 
+ func (c *connEntry) Close() error {
+@@ -33,10 +34,9 @@
+ }
+ 
+ func (c *connEntry) terminate() {
+-	if c.closed {
+-		panic("terminate called more than once")
+-	}
+-	c.closed = true
++	if c.closed.Swap(true) {
++		return
++	}
+ 	c.cancel()
+ 	common.Interrupt(c.link.Reader)
+ 	common.Interrupt(c.link.Writer)
+@@ -77,7 +77,7 @@
+ 	}
+ 
+ 	if v.conn != nil {
+-		if v.conn.closed {
++		if v.conn.closed.Load() {
+ 			v.conn = nil
+ 		} else {
+ 			return v.conn, nil
+@@ -112,9 +112,14 @@
+ 	conn, err := v.getInboundRay(ctx, destination)
+ 	if err != nil {
+ 		errors.LogInfoInner(ctx, err, "failed to get inbound")
++		payload.Release()
+ 		return
+ 	}
+ 	outputStream := conn.link.Writer
++	if outputStream == nil {
++		payload.Release()
++		return
++	}
+ 	if outputStream != nil {
+ 		if err := outputStream.WriteMultiBuffer(buf.MultiBuffer{payload}); err != nil {
+ 			errors.LogInfoInner(ctx, err, "failed to write first UDP payload")

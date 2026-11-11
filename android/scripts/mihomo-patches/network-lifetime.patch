@@ -1,0 +1,28 @@
+--- a/component/dialer/dialer.go
++++ b/component/dialer/dialer.go
+@@ -37,7 +37,11 @@
+ 	return tcpConcurrent.Load()
+ }
+ 
+-func DialContext(ctx context.Context, network, address string, options ...Option) (net.Conn, error) {
++func DialContext(ctx context.Context, network, address string, options ...Option) (result net.Conn, resultErr error) {
++    ctx, lifetime, finish, err := beginAndroidNetwork(ctx)
++    if err != nil { return nil, err }
++    defer finish()
++    defer func(){ result, resultErr = ownAndroidConn(lifetime, result, resultErr) }()
+ 	opt := applyOptions(options...)
+ 
+ 	if opt.network == 4 || opt.network == 6 {
+@@ -76,7 +80,11 @@
+ 	}
+ }
+ 
+-func ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort, options ...Option) (net.PacketConn, error) {
++func ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort, options ...Option) (result net.PacketConn, resultErr error) {
++    ctx, lifetime, finish, err := beginAndroidNetwork(ctx)
++    if err != nil { return nil, err }
++    defer finish()
++    defer func(){ result, resultErr = ownAndroidPacket(lifetime, result, resultErr) }()
+ 	opt := applyOptions(options...)
+ 
+ 	lc, address, err := listenConfig(network, address, rAddrPort, opt)

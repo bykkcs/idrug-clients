@@ -1,0 +1,11 @@
+--- a/transport/internet/splithttp/hub.go
++++ b/transport/internet/splithttp/hub.go
+@@ -589,7 +589,7 @@
+ 	if ln.h3server != nil {
+ 		return ln.h3server.Close()
+ 	} else if ln.listener != nil {
+-		return ln.listener.Close()
++		return ln.server.Close()
+ 	}
+ 	return errors.New("listener does not have an HTTP/3 server or a net.listener")
+ }

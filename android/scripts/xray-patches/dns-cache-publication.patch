@@ -1,0 +1,30 @@
+--- a/app/dns/cache_controller.go
++++ b/app/dns/cache_controller.go
+@@ -254,6 +254,7 @@
+ 	if c.lifetime.Err() != nil { return }
+ 	rtt := time.Since(req.start)
+ 
++	publish := func() {
+ 	switch req.reqType {
+ 	case dnsmessage.TypeA:
+ 		c.pub.Publish(req.domain+"4", rep)
+@@ -261,7 +262,10 @@
+ 		c.pub.Publish(req.domain+"6", rep)
+ 	}
+ 
++	}
++
+ 	if c.disableCache {
++		publish()
+ 		errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt)
+ 		return
+ 	}
+@@ -303,6 +307,8 @@
+ 
+ 	c.ips[req.domain] = newRec
+ 	c.Unlock()
++	// A subscriber may immediately query again. Commit before signalling it.
++	publish()
+ 
+ 	if pubRecord != nil {
+ 		_, ttl, err := pubRecord.getIPs()

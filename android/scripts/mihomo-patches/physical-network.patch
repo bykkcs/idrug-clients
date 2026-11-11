@@ -1,0 +1,101 @@
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"context"
++ "github.com/metacubex/mihomo/common/idrugpath"
+ 	"encoding/json"
+ 	"fmt"
+ 	"net"
+@@ -164,9 +165,16 @@
+ // URLTest get the delay for the specified URL
+ // implements C.Proxy
+ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
++ epoch,_,available:=idrugpath.Physical.Snapshot()
++ if !available {return 0,context.Canceled}
++ ctx,cancel:=context.WithCancel(ctx)
++ stop:=context.AfterFunc(epoch,cancel)
++ defer func(){stop();cancel()}()
++
+ 	var satisfied bool
+ 
+ 	defer func() {
++ idrugpath.Physical.Commit(epoch,func(){
+ 		alive := err == nil
+ 		record := C.DelayHistory{Time: time.Now()}
+ 		if alive {
+@@ -197,6 +205,7 @@
+ 			state.history.Pop()
+ 		}
+ 
++ })
+ 	}()
+ 
+ 	unifiedDelay := UnifiedDelay.Load()
+--- a/adapter/provider/healthcheck.go
++++ b/adapter/provider/healthcheck.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"context"
++ "github.com/metacubex/mihomo/common/idrugpath"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -38,27 +39,15 @@
+ 	expectedStatus utils.IntRanges[uint16]
+ 	lastTouch      atomic.TypedValue[time.Time]
+ 	singleDo       *singledo.Single[struct{}]
++ networkMu sync.Mutex
++ networkEpoch context.Context
+ 	timeout        time.Duration
+ }
+ 
+ func (hc *HealthCheck) process() {
+-	ticker := time.NewTicker(hc.interval)
+-	go hc.check()
+-	for {
+-		select {
+-		case <-ticker.C:
+-			lastTouch := hc.lastTouch.Load()
+-			since := time.Since(lastTouch)
+-			if !hc.lazy || since < hc.interval {
+-				hc.check()
+-			} else {
+-				log.Debugln("Skip once health check because we are lazy")
+-			}
+-		case <-hc.ctx.Done():
+-			ticker.Stop()
+-			return
+-		}
+-	}
++ idrugpath.Physical.RunHealthChecks(hc.ctx, hc.interval, func() bool {
++  return !hc.lazy || time.Since(hc.lastTouch.Load()) < hc.interval
++ }, hc.check)
+ }
+ 
+ func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+@@ -121,11 +110,21 @@
+ }
+ 
+ func (hc *HealthCheck) check() {
++ hc.networkMu.Lock()
++ epoch,_,available:=idrugpath.Physical.Snapshot()
++ if !available { hc.networkMu.Unlock(); return }
++ if epoch != hc.networkEpoch {
++  hc.networkEpoch = epoch
++  // Keep old in-flight work isolated instead of resetting its shared cache.
++  hc.singleDo = singledo.NewSingle[struct{}](time.Second)
++ }
++ single := hc.singleDo
++ hc.networkMu.Unlock()
+ 	if len(hc.proxies) == 0 {
+ 		return
+ 	}
+ 
+-	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
++	_, _, _ = single.Do(func() (struct{}, error) {
+ 		id := utils.NewUUIDV4().String()
+ 		log.Debugln("Start New Health Checking {%s}", id)
+ 		b := new(errgroup.Group)

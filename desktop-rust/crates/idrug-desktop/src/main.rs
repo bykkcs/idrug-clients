@@ -11,7 +11,7 @@ use idrug_runtime::{
     connection::{
         self,
         plan::{SplitMode, WebsiteMode},
-        NetworkPolicy, Phase, Status,
+        HealthState, NetworkPolicy, Phase, Status,
     },
     http::Method,
     library::{Entry, SourceSummary},
@@ -19,6 +19,19 @@ use idrug_runtime::{
 use material::Material;
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
+
+fn has_active_tunnel(status: &Status) -> bool {
+    status.phase == Phase::Connected
+        || (status.phase == Phase::Verifying && status.health.last_success_unix_ms.is_some())
+}
+
+fn has_quality_warning(status: &Status) -> bool {
+    has_active_tunnel(status)
+        && matches!(
+            status.health.state,
+            HealthState::Degraded | HealthState::Checking | HealthState::Stale
+        )
+}
 
 // Complex shaping retains the bundled family for Cyrillic and mixed-script labels.
 fn text<'a>(content: impl iced::widget::text::IntoFragment<'a>) -> iced::widget::Text<'a> {
@@ -122,11 +135,13 @@ pub fn sanitize_error(raw: &str) -> String {
         || lower.contains("hwid_limit")
     {
         "Лимит устройств подписки исчерпан. Отключите старые устройства в разделе «Аккаунт».".into()
-    } else if lower.contains("выберите профиль") || lower.contains("добавьте подписку") {
+    } else if lower.contains("выберите профиль") || lower.contains("добавьте подписку")
+    {
         "Добавьте подписку или войдите через idrug.pw".into()
     } else if lower.contains("отключите vpn перед") {
         "Отключите VPN перед проверкой задержки".into()
-    } else if lower.contains("сеанс входа истёк") || lower.contains("сессия истекла") {
+    } else if lower.contains("сеанс входа истёк") || lower.contains("сессия истекла")
+    {
         "Сессия входа истекла. Попробуйте войти снова.".into()
     } else if lower.contains("список приложений") {
         raw.trim().to_string()
@@ -190,9 +205,13 @@ impl UiOperation {
                 background: true, ..
             } => None,
             Self::Command { action, .. } => match action {
-                Action::Refresh => Some(("Список подключений обновлён".into(), NoticeTone::Success)),
+                Action::Refresh => {
+                    Some(("Список подключений обновлён".into(), NoticeTone::Success))
+                }
                 Action::Logout => Some(("Вы вышли из аккаунта".into(), NoticeTone::Info)),
-                Action::DeleteDevice(_) => Some(("Устройство отвязано".into(), NoticeTone::Success)),
+                Action::DeleteDevice(_) => {
+                    Some(("Устройство отвязано".into(), NoticeTone::Success))
+                }
                 Action::RemoveSource(_) => Some(("Источник удалён".into(), NoticeTone::Success)),
                 Action::Disconnect => Some(("VPN отключён".into(), NoticeTone::Info)),
                 Action::Gaming => {
@@ -205,9 +224,9 @@ impl UiOperation {
                         Some(("Игровое подключение выключено".into(), NoticeTone::Info))
                     }
                 }
-                Action::Pay(..) | Action::Diagnostic => {
-                    value["result"].as_str().map(|s| (s.to_owned(), NoticeTone::Success))
-                }
+                Action::Pay(..) | Action::Diagnostic => value["result"]
+                    .as_str()
+                    .map(|s| (s.to_owned(), NoticeTone::Success)),
                 _ => None,
             },
         }
@@ -429,6 +448,7 @@ impl Desktop {
                         "settings" => Page::Settings,
                         "apps" => Page::Apps,
                         "account" => Page::Account,
+                        "family" => Page::Family,
                         "support" => Page::Support,
                         "gaming" => Page::Gaming,
                         _ => Page::Connections,
@@ -732,9 +752,21 @@ impl Desktop {
             }
             Message::ConnectionStatus(status) => {
                 if status.generation >= self.status.generation {
-                    if self.status.generation != status.generation
-                        || self.status.phase != status.phase
-                    {
+                    // A background quality check keeps ownership of the same
+                    // tunnel. Preserve its last observed IP; only a real new
+                    // lifecycle/attempt invalidates asynchronous address results.
+                    let new_lifecycle = self.status.generation != status.generation
+                        || self.status.attempt != status.attempt
+                        || (self.status.phase != status.phase
+                            && matches!(
+                                status.phase,
+                                Phase::Idle
+                                    | Phase::Stopping
+                                    | Phase::Recovering
+                                    | Phase::Failed
+                                    | Phase::Preparing
+                            ));
+                    if new_lifecycle {
                         self.ip_epoch = self.ip_epoch.wrapping_add(1);
                         self.public_ip = None;
                         self.ip_checked = None;
@@ -1472,7 +1504,7 @@ impl Desktop {
                 return window::latest().then(|id| match id {
                     Some(id) => window::set_mode(id, window::Mode::Hidden),
                     None => Task::none(),
-                })
+                });
             }
             Message::Close | Message::Quit => {
                 self.power_task = None;
@@ -1533,6 +1565,18 @@ impl Desktop {
                         "recovering" => Phase::Recovering,
                         _ => Phase::Idle,
                     };
+                }
+                // Synthetic visual states only: this branch never loads an account
+                // or starts a VPN and is used for isolated release screenshots.
+                if let Some(health) = args.windows(2).find(|v| v[0] == "--fixture-health") {
+                    self.status.health.state = match health[1].as_str() {
+                        "degraded" => HealthState::Degraded,
+                        "checking" => HealthState::Checking,
+                        "stale" => HealthState::Stale,
+                        _ => HealthState::Healthy,
+                    };
+                    self.status.health.last_success_unix_ms = Some(1);
+                    self.public_ip = Some("203.0.113.10".into());
                 }
                 if let Some(modal) = args.windows(2).find(|v| v[0] == "--fixture-modal") {
                     self.importing = modal[1] == "import";
@@ -1963,13 +2007,13 @@ async fn ping_endpoint(host: &str, port: u16) -> Option<u64> {
     let started = std::time::Instant::now();
     match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&target)).await {
         Ok(Ok(_stream)) => {
-            let ms = started.elapsed().as_millis().max(1).min(9999) as u64;
+            let ms = started.elapsed().as_millis().clamp(1, 9999) as u64;
             Some(ms)
         }
         Ok(Err(err)) => {
             // TCP RST from remote server means packet reached host and returned 1 RTT
             if err.kind() == std::io::ErrorKind::ConnectionRefused {
-                let ms = started.elapsed().as_millis().max(1).min(9999) as u64;
+                let ms = started.elapsed().as_millis().clamp(1, 9999) as u64;
                 Some(ms)
             } else {
                 None
@@ -2060,6 +2104,45 @@ mod ui_state_tests {
         assert_eq!(s.status.phase, Phase::Idle);
         assert!(s.notice.is_empty());
     }
+    #[test]
+    fn transient_health_change_preserves_ip_but_real_lifecycle_clears_it() {
+        let mut s = desktop();
+        s.status.generation = 7;
+        s.status.phase = Phase::Connected;
+        s.status.health.last_success_unix_ms = Some(100);
+        s.public_ip = Some("203.0.113.5".into());
+        s.ip_epoch = 9;
+        let mut quality = s.status.clone();
+        quality.health.state = HealthState::Degraded;
+        let _ = s.update(Message::ConnectionStatus(quality.clone()));
+        assert_eq!(s.public_ip.as_deref(), Some("203.0.113.5"));
+        assert_eq!(s.ip_epoch, 9);
+        assert!(has_quality_warning(&s.status));
+        quality.phase = Phase::Verifying;
+        quality.health.state = HealthState::Checking;
+        let _ = s.update(Message::ConnectionStatus(quality.clone()));
+        assert_eq!(s.public_ip.as_deref(), Some("203.0.113.5"));
+        assert!(has_active_tunnel(&s.status));
+        quality.phase = Phase::Stopping;
+        let _ = s.update(Message::ConnectionStatus(quality));
+        assert!(s.public_ip.is_none());
+        assert_eq!(s.ip_epoch, 10);
+        assert!(!has_active_tunnel(&s.status));
+    }
+
+    #[test]
+    fn fresh_start_is_not_presented_as_an_existing_tunnel() {
+        let mut status = Status {
+            phase: Phase::Verifying,
+            ..Status::default()
+        };
+        assert!(!has_active_tunnel(&status));
+        status.health.last_success_unix_ms = Some(100);
+        assert!(has_active_tunnel(&status));
+        status.phase = Phase::Recovering;
+        assert!(!has_active_tunnel(&status));
+    }
+
     #[test]
     fn old_ip_response_cannot_replace_new_connection_address() {
         let mut s = desktop();

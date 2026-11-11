@@ -32,3 +32,6 @@ local.properties
 *.Zone.Identifier
 .DS_Store
 Thumbs.db
+
+# User-local toolchain symlinks are never source artifacts
+/desktop-rust/toolchains

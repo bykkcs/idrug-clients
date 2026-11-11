@@ -349,9 +349,7 @@ struct GlobalLock(Handle);
 impl GlobalLock {
     fn acquire() -> Result<Self> {
         unsafe {
-            let name = wide(std::ffi::OsStr::new(
-                "Global\\iDRUG.Connections.TUN.v1",
-            ));
+            let name = wide(std::ffi::OsStr::new("Global\\iDRUG.Connections.TUN.v1"));
             let h = CreateMutexW(null(), 0, name.as_ptr());
             if h.is_null() {
                 return Err(ConnectionError::Busy);

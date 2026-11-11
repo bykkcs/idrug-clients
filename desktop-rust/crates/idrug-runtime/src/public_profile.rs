@@ -73,7 +73,8 @@ pub fn public_profile(raw: &Value) -> Value {
             if n == 0 {
                 continue;
             }
-            let p = v.as_u64()
+            let p = v
+                .as_u64()
                 .or_else(|| v.as_f64().map(|f| f as u64))
                 .or_else(|| v.as_str().and_then(|s| s.parse().ok()));
             if let Some(p) = p {

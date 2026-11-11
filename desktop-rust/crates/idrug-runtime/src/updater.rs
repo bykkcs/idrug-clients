@@ -52,8 +52,10 @@ impl Update {
     fn validate(&self) -> Result<(), UpdateError> {
         version(&self.version)?;
         let url = url::Url::parse(&self.url).map_err(|_| UpdateError::Invalid)?;
-        if !matches!(self.product.as_str(), "iDRUG Connections" | "iDRUG Connections Rust")
-            || self.channel != "stable"
+        if !matches!(
+            self.product.as_str(),
+            "iDRUG Connections" | "iDRUG Connections Rust"
+        ) || self.channel != "stable"
             || self.size == 0
             || self.size > 256 * 1024 * 1024
             || self.sha256.len() != 64
@@ -65,11 +67,7 @@ impl Update {
             || url.password().is_some()
             || url.query().is_some()
             || url.fragment().is_some()
-            || (url.path()
-                != format!(
-                    "/downloads/windows/iDRUG-Setup-{}.exe",
-                    self.version
-                )
+            || (url.path() != format!("/downloads/windows/iDRUG-Setup-{}.exe", self.version)
                 && url.path()
                     != format!(
                         "/downloads/windows-rust/iDRUG-Rust-Setup-{}.exe",

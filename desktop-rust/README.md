@@ -1,4 +1,4 @@
-# iDRUG Connections Rust 0.1.5
+# iDRUG Connections Rust 0.1.6
 
 Нативный Windows VPN-клиент на Rust/Iced, без Electron/Chromium/WebView.
 Тестовая сборка; полная готовность заменить старый Electron ещё не подтверждена.

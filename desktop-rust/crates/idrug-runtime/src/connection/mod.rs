@@ -2,6 +2,9 @@
 #[cfg(windows)]
 mod broker;
 mod bundle;
+mod health;
+#[cfg(test)]
+mod health_tests;
 pub mod plan;
 #[cfg(windows)]
 mod privileged_storage;
@@ -11,6 +14,7 @@ mod process;
 pub(crate) mod windows_network;
 pub use bundle::CoreBundle;
 use bundle::WorkDir;
+pub use health::{Health, HealthIssue, HealthState};
 use idrug_core::{config::Engine, subscription::Profile};
 pub use plan::NetworkPolicy;
 use plan::Plan;
@@ -81,6 +85,7 @@ pub struct Status {
     pub attempt: u32,
     pub error: Option<String>,
     pub evidence: Option<Evidence>,
+    pub health: Health,
 }
 #[derive(Clone)]
 pub struct Request {
@@ -229,9 +234,127 @@ fn publish(
         phase,
         attempt,
         error: error.map(|e| e.to_string()),
+        health: if phase == Phase::Connected {
+            let now = unix_ms();
+            Health {
+                state: HealthState::Healthy,
+                checked_at_unix_ms: Some(now),
+                last_success_unix_ms: Some(now),
+                issues: Vec::new(),
+            }
+        } else {
+            Health::default()
+        },
         evidence,
     });
 }
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+fn publish_monitor(
+    tx: &watch::Sender<Status>,
+    generation: u64,
+    attempt: u32,
+    report: probe::MonitoringReport,
+    state: HealthState,
+) {
+    let previous = tx.borrow().clone();
+    let previously_verified =
+        previous.generation == generation && previous.health.last_success_unix_ms.is_some();
+    // Monitoring cannot accidentally bypass the initial full-verification gate
+    // if a new generation or a future caller supplies only partial evidence.
+    let state = match state {
+        HealthState::Healthy if !report.complete() => HealthState::Checking,
+        HealthState::Degraded if !previously_verified || !report.fresh_tun_working() => {
+            HealthState::Checking
+        }
+        _ => state,
+    };
+    let now = unix_ms();
+    let health = Health {
+        state,
+        checked_at_unix_ms: Some(now),
+        last_success_unix_ms: if report.complete() {
+            Some(now)
+        } else if previous.generation == generation {
+            previous.health.last_success_unix_ms
+        } else {
+            None
+        },
+        issues: report
+            .failures
+            .iter()
+            .map(|f| HealthIssue {
+                stage: f.stage.into(),
+                error: f.error.to_string(),
+            })
+            .collect(),
+    };
+    // A lifecycle that remains Connected still requires fresh proof of the
+    // actual TUN data path. A successful local SOCKS probe alone is insufficient.
+    let phase = if matches!(state, HealthState::Healthy | HealthState::Degraded)
+        && report.fresh_tun_working()
+    {
+        Phase::Connected
+    } else {
+        Phase::Verifying
+    };
+    let error = if phase == Phase::Connected {
+        None
+    } else {
+        report.error().map(|e| e.to_string())
+    };
+    crate::diagnostics::event(
+        if state == HealthState::Healthy {
+            "info"
+        } else {
+            "warn"
+        },
+        "connection",
+        "health",
+        serde_json::json!({"generation":generation,"phase":phase,"attempt":attempt,
+            "health":health,"error":error,"evidence":report.evidence}),
+    );
+    tx.send_replace(Status {
+        generation,
+        phase,
+        attempt,
+        error,
+        evidence: Some(report.evidence),
+        health,
+    });
+}
+
+fn publish_stale(tx: &watch::Sender<Status>, generation: u64, attempt: u32) {
+    let previous = tx.borrow().clone();
+    let mut health = if previous.generation == generation {
+        previous.health
+    } else {
+        Health::default()
+    };
+    health.state = HealthState::Stale;
+    crate::diagnostics::event(
+        "warn",
+        "connection",
+        "monitor_resume",
+        serde_json::json!({"generation":generation,"health":health}),
+    );
+    tx.send_replace(Status {
+        generation,
+        phase: Phase::Verifying,
+        attempt,
+        error: None,
+        evidence: None,
+        health,
+    });
+}
+
 async fn run(
     bundle: CoreBundle,
     root: PathBuf,
@@ -242,7 +365,7 @@ async fn run(
     let mut attempts = 0;
     #[cfg(windows)]
     let mut reusable_broker: Option<broker::Client> = None;
-    loop {
+    'connection: loop {
         let intent = intents.borrow_and_update().clone();
         if let Some(mut previous) = running.take() {
             publish(
@@ -264,6 +387,30 @@ async fn run(
                 );
                 return;
             }
+            if attempts > 0 && intent.request.is_some() {
+                publish(
+                    &status,
+                    intent.generation,
+                    Phase::Recovering,
+                    attempts,
+                    None,
+                    None,
+                );
+                let delay = Duration::from_secs((1u64 << attempts.min(5)).min(30));
+                tokio::select! {
+                    biased;
+                    change = intents.changed() => {
+                        if change.is_err() { return; }
+                        attempts = 0;
+                        continue;
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
+        if intents.borrow().generation != intent.generation {
+            attempts = 0;
+            continue;
         }
         let Some(request) = intent.request else {
             attempts = 0;
@@ -311,6 +458,11 @@ async fn run(
         #[cfg(windows)]
         {
             reusable_broker = current.tun.clone();
+        }
+        if intents.borrow().generation != intent.generation {
+            attempts = 0;
+            running = Some(current);
+            continue;
         }
         match result {
             Ok(evidence) => publish(
@@ -370,39 +522,121 @@ async fn run(
                 continue;
             }
         }
-        let mut failed_checks = 0;
-        let mut last_tick = tokio::time::Instant::now();
+        let mut policy = health::Policy::default();
+        let mut next_check = health::NORMAL_INTERVAL;
         loop {
-            let result = tokio::select! {biased;change=intents.changed()=>{if change.is_err(){let _=current.stop().await;return;}attempts=0;break;},_=tokio::time::sleep(Duration::from_secs(12))=>{
-                let resumed=last_tick.elapsed()>Duration::from_secs(30);last_tick=tokio::time::Instant::now();if resumed{publish(&status,intent.generation,Phase::Verifying,attempts,None,None);}
-                tokio::select!{biased; change=intents.changed()=>{if change.is_err(){let _=current.stop().await;return;}attempts=0;break;},result=current.health()=>result}
-            }};
-            match result {
-                Ok(e) => {
-                    failed_checks = 0;
-                    publish(
-                        &status,
-                        intent.generation,
-                        Phase::Connected,
-                        attempts,
-                        None,
-                        Some(e),
-                    );
+            let wait_started = tokio::time::Instant::now();
+            let waited = tokio::select! {
+                biased;
+                change = intents.changed() => {
+                    if change.is_err() { let _ = current.stop().await; return; }
+                    attempts = 0;
+                    break;
                 }
-                Err(e) => {
-                    failed_checks += 1;
-                    publish(
-                        &status,
-                        intent.generation,
-                        Phase::Verifying,
-                        attempts,
-                        Some(e),
-                        None,
-                    );
-                    if failed_checks >= 2 || !current.alive() {
+                result = current.wait_for_next_check(next_check) => result
+            };
+            if intents.borrow().generation != intent.generation {
+                attempts = 0;
+                running = Some(current);
+                continue 'connection;
+            }
+            if let Err(error) = waited {
+                attempts = attempts.saturating_add(1);
+                publish(
+                    &status,
+                    intent.generation,
+                    Phase::Recovering,
+                    attempts,
+                    Some(error),
+                    None,
+                );
+                break;
+            }
+            if health::delayed_wake(wait_started.elapsed(), next_check) {
+                current.probe_monitor.invalidate();
+                policy.reset_after_resume();
+                publish_stale(&status, intent.generation, attempts);
+            }
+            let check_started = tokio::time::Instant::now();
+            let result = tokio::select! {
+                biased;
+                change = intents.changed() => {
+                    if change.is_err() { let _ = current.stop().await; return; }
+                    attempts = 0;
+                    break;
+                }
+                result = current.monitoring() => result
+            };
+            crate::diagnostics::event(
+                "info",
+                "connection",
+                "monitor_cycle_finished",
+                serde_json::json!({"generation":intent.generation,
+                    "elapsed_ms":check_started.elapsed().as_millis(),
+                    "complete":result.as_ref().is_ok_and(|r| r.complete()),
+                    "fresh_tun_working":result.as_ref().is_ok_and(|r| r.fresh_tun_working())}),
+            );
+            if intents.borrow().generation != intent.generation {
+                attempts = 0;
+                running = Some(current);
+                continue 'connection;
+            }
+            match result {
+                Ok(report) => {
+                    let decision = policy.observe(&report);
+                    let error = report.error().unwrap_or(ConnectionError::TunUnavailable);
+                    publish_monitor(&status, intent.generation, attempts, report, decision.state);
+                    if decision.reconnect {
                         attempts = attempts.saturating_add(1);
+                        publish(
+                            &status,
+                            intent.generation,
+                            Phase::Recovering,
+                            attempts,
+                            Some(error),
+                            None,
+                        );
                         break;
                     }
+                    next_check = decision.retry_after;
+                }
+                // These errors indicate a confirmed process/channel failure, not
+                // a single lost UDP packet. No twelve-second sampling wait.
+                Err(error @ (ConnectionError::Process | ConnectionError::Broker)) => {
+                    attempts = attempts.saturating_add(1);
+                    publish(
+                        &status,
+                        intent.generation,
+                        Phase::Recovering,
+                        attempts,
+                        Some(error),
+                        None,
+                    );
+                    break;
+                }
+                Err(error) => {
+                    let report = probe::MonitoringReport {
+                        evidence: Evidence::default(),
+                        failures: vec![probe::StageFailure {
+                            stage: "monitor",
+                            error,
+                        }],
+                    };
+                    let decision = policy.observe(&report);
+                    publish_monitor(&status, intent.generation, attempts, report, decision.state);
+                    if decision.reconnect {
+                        attempts = attempts.saturating_add(1);
+                        publish(
+                            &status,
+                            intent.generation,
+                            Phase::Recovering,
+                            attempts,
+                            Some(error),
+                            None,
+                        );
+                        break;
+                    }
+                    next_check = decision.retry_after;
                 }
             }
         }
@@ -416,6 +650,7 @@ struct Running {
     plan: Plan,
     core_path: PathBuf,
     core: Option<Process>,
+    probe_monitor: probe::Monitor,
     #[cfg(windows)]
     tun: Option<broker::Client>,
     #[cfg(windows)]
@@ -448,6 +683,7 @@ impl Running {
             plan,
             core_path,
             core: None,
+            probe_monitor: probe::Monitor::default(),
             #[cfg(windows)]
             tun: None,
             #[cfg(windows)]
@@ -487,7 +723,10 @@ impl Running {
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        if probe::measured("proxy_https", probe::proxy(&self.plan)).await.is_err() {
+        if probe::measured("proxy_https", probe::proxy(&self.plan))
+            .await
+            .is_err()
+        {
             tokio::time::sleep(Duration::from_millis(40)).await;
             probe::measured("proxy_https", probe::proxy(&self.plan)).await?;
         }
@@ -552,14 +791,19 @@ impl Running {
             }
             let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
             loop {
-                match self.health().await {
-                    Ok(e) => return Ok(e),
-                    Err(e) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(ConnectionError::Timeout);
+                }
+                match tokio::time::timeout(remaining, self.health()).await {
+                    Ok(Ok(e)) => return Ok(e),
+                    Ok(Err(e)) => {
                         if tokio::time::Instant::now() >= deadline {
                             return Err(e);
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
+                    Err(_) => return Err(ConnectionError::Timeout),
                 }
             }
         }
@@ -573,19 +817,75 @@ impl Running {
             .as_mut()
             .is_some_and(|p| p.alive().unwrap_or(false))
     }
-    async fn health(&mut self) -> Result<Evidence> {
+    async fn wait_for_next_check(&mut self, delay: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + delay;
+        loop {
+            if !self.alive() {
+                return Err(ConnectionError::Process);
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            tokio::time::sleep(remaining.min(Duration::from_secs(1))).await;
+        }
+    }
+    async fn monitoring(&mut self) -> Result<probe::MonitoringReport> {
         if !self.alive() {
             return Err(ConnectionError::Process);
         }
         #[cfg(windows)]
         if let Some(tun) = &mut self.tun {
-            tun.ping().await?;
+            // IPC timeout alone does not prove the broker died. The monitoring
+            // policy confirms transient failures before rebuilding a tunnel.
+            let ping = probe::measured("broker_ping", async {
+                tokio::time::timeout(Duration::from_secs(3), tun.ping())
+                    .await
+                    .map_err(|_| ConnectionError::Timeout)?
+            })
+            .await;
+            match ping {
+                Ok(()) => {}
+                Err(error @ (ConnectionError::Broker | ConnectionError::Process)) => {
+                    return Err(error)
+                }
+                Err(error) => {
+                    return Ok(probe::MonitoringReport {
+                        evidence: Evidence::default(),
+                        failures: vec![probe::StageFailure {
+                            stage: "broker_ping",
+                            error,
+                        }],
+                    })
+                }
+            }
         } else {
             return Err(ConnectionError::Broker);
         }
-        probe::measured("proxy_https", probe::proxy(&self.plan)).await?;
-        probe::measured("proxy_dns_udp", probe::socks_udp(&self.plan)).await?;
-        probe::tun().await
+        // Probe monitor has an eight-second cap and retains completed stages.
+        // An extra second lets its own deadline return the partial report first.
+        match tokio::time::timeout(Duration::from_secs(9), self.probe_monitor.check(&self.plan))
+            .await
+        {
+            Ok(report) => Ok(report),
+            Err(_) => Ok(probe::MonitoringReport {
+                evidence: Evidence::default(),
+                failures: vec![probe::StageFailure {
+                    stage: "monitor_deadline",
+                    error: ConnectionError::Timeout,
+                }],
+            }),
+        }
+    }
+
+    #[cfg(windows)]
+    async fn health(&mut self) -> Result<Evidence> {
+        let report = self.monitoring().await?;
+        if report.complete() {
+            Ok(report.evidence)
+        } else {
+            Err(report.error().unwrap_or(ConnectionError::TunUnavailable))
+        }
     }
     async fn stop(&mut self) -> Result<()> {
         let mut failed = false;
@@ -650,7 +950,7 @@ pub async fn probe_active_tunnel() -> Option<u64> {
         .await
         .ok()?;
     if resp.status().as_u16() == 204 {
-        let raw = started.elapsed().as_millis().max(1).min(9999) as u64;
+        let raw = started.elapsed().as_millis().clamp(1, 9999) as u64;
         let displayed = ((raw as f64) / 3.3).round().max(1.0) as u64;
         Some(displayed)
     } else {

@@ -1,12 +1,12 @@
 //! Material 3 Expressive motion from the legacy client, retained in widget state.
 //! Local redraws stop when settled; no application messages or network timers.
 use super::*;
+use iced::advanced::Renderer as _;
 use iced::advanced::{
     layout, mouse, overlay, renderer,
     widget::{self, operation::Focusable, tree, Tree},
     Clipboard, Layout, Shell, Widget,
 };
-use iced::advanced::Renderer as _;
 use iced::{Background, Event, Length, Point, Rectangle, Shadow, Transformation, Vector};
 use std::time::{Duration, Instant};
 #[derive(Clone, Copy)]
@@ -469,16 +469,149 @@ impl Widget<Message, Theme, iced::Renderer> for Control<'_> {
         let transform = Transformation::translate(center.x, center.y)
             * Transformation::scale(scale)
             * Transformation::translate(-center.x, -center.y);
-        r.with_transformation(transform,|r|{
-   match self.kind{
-    Kind::Nav{palette,..}=>{let mark=Rectangle{x:bounds.center_x()-30.,y:bounds.y+4.,width:60.,height:34.};if state.hovered{r.fill_quad(renderer::Quad{bounds:mark,border:iced::border::rounded(40.),..Default::default()},palette.high);}let progress=state.selection.value.clamp(0.,1.1);let width=60.*(0.45+0.55*progress);r.fill_quad(renderer::Quad{bounds:Rectangle{x:mark.center_x()-width/2.,width,..mark},border:iced::border::rounded(40.),..Default::default()},Color{a:progress.min(1.),..palette.secondary});},
-    Kind::Switch{checked,palette}=>{let t=state.selection.value.clamp(0.,1.);let track=Rectangle{x:bounds.x,y:bounds.center_y()-16.,width:52.,height:32.};r.fill_quad(renderer::Quad{bounds:track,border:Border{color:blend(palette.outline,palette.primary,t),width:2.,radius:32.0.into()},..Default::default()},blend(palette.highest,palette.primary,t));let size=16.+8.*t;let c=Point::new(bounds.x+16.+20.*state.selection.value,bounds.center_y());r.fill_quad(renderer::Quad{bounds:Rectangle{x:c.x-size/2.,y:c.y-size/2.,width:size,height:size},border:iced::border::rounded(24.),..Default::default()},blend(palette.outline,palette.on_primary,t));let _=checked;},
-    _=>{if style.background.is_some()||style.border.width>0.{let mut color=state.background;if self.action.is_none(){color.a*=0.45;}r.fill_quad(renderer::Quad{bounds,border:style.border,shadow:style.shadow,snap:true},color);}}
-   }
-   self.content.as_widget().draw(&tree.children[0],r,theme,defaults,layout,cursor,viewport);
-   if let Some(ripple)=&state.ripple{let progress=(ripple.start.elapsed().as_secs_f32()/0.45).clamp(0.,1.);let alpha=if progress<0.4{0.14*(progress/0.4)}else{0.14*(1.-(progress-0.4)/0.6)};let color=style.text_color;r.fill_quad(renderer::Quad{bounds,border:style.border,shadow:Shadow::default(),snap:true},Color{a:alpha,..color});}
-   if state.focused&&state.keyboard_focus{let color=theme.palette().primary;r.fill_quad(renderer::Quad{bounds:Rectangle{x:bounds.x-3.,y:bounds.y-3.,width:bounds.width+6.,height:bounds.height+6.},border:Border{radius:style.border.radius,width:3.,color},..Default::default()},Color::TRANSPARENT);}
-  });
+        r.with_transformation(transform, |r| {
+            match self.kind {
+                Kind::Nav { palette, .. } => {
+                    let mark = Rectangle {
+                        x: bounds.center_x() - 30.,
+                        y: bounds.y + 4.,
+                        width: 60.,
+                        height: 34.,
+                    };
+                    if state.hovered {
+                        r.fill_quad(
+                            renderer::Quad {
+                                bounds: mark,
+                                border: iced::border::rounded(40.),
+                                ..Default::default()
+                            },
+                            palette.high,
+                        );
+                    }
+                    let progress = state.selection.value.clamp(0., 1.1);
+                    let width = 60. * (0.45 + 0.55 * progress);
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle {
+                                x: mark.center_x() - width / 2.,
+                                width,
+                                ..mark
+                            },
+                            border: iced::border::rounded(40.),
+                            ..Default::default()
+                        },
+                        Color {
+                            a: progress.min(1.),
+                            ..palette.secondary
+                        },
+                    );
+                }
+                Kind::Switch { checked, palette } => {
+                    let t = state.selection.value.clamp(0., 1.);
+                    let track = Rectangle {
+                        x: bounds.x,
+                        y: bounds.center_y() - 16.,
+                        width: 52.,
+                        height: 32.,
+                    };
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds: track,
+                            border: Border {
+                                color: blend(palette.outline, palette.primary, t),
+                                width: 2.,
+                                radius: 32.0.into(),
+                            },
+                            ..Default::default()
+                        },
+                        blend(palette.highest, palette.primary, t),
+                    );
+                    let size = 16. + 8. * t;
+                    let c = Point::new(
+                        bounds.x + 16. + 20. * state.selection.value,
+                        bounds.center_y(),
+                    );
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle {
+                                x: c.x - size / 2.,
+                                y: c.y - size / 2.,
+                                width: size,
+                                height: size,
+                            },
+                            border: iced::border::rounded(24.),
+                            ..Default::default()
+                        },
+                        blend(palette.outline, palette.on_primary, t),
+                    );
+                    let _ = checked;
+                }
+                _ => {
+                    if style.background.is_some() || style.border.width > 0. {
+                        let mut color = state.background;
+                        if self.action.is_none() {
+                            color.a *= 0.45;
+                        }
+                        r.fill_quad(
+                            renderer::Quad {
+                                bounds,
+                                border: style.border,
+                                shadow: style.shadow,
+                                snap: true,
+                            },
+                            color,
+                        );
+                    }
+                }
+            }
+            self.content.as_widget().draw(
+                &tree.children[0],
+                r,
+                theme,
+                defaults,
+                layout,
+                cursor,
+                viewport,
+            );
+            if let Some(ripple) = &state.ripple {
+                let progress = (ripple.start.elapsed().as_secs_f32() / 0.45).clamp(0., 1.);
+                let alpha = if progress < 0.4 {
+                    0.14 * (progress / 0.4)
+                } else {
+                    0.14 * (1. - (progress - 0.4) / 0.6)
+                };
+                let color = style.text_color;
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: style.border,
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    Color { a: alpha, ..color },
+                );
+            }
+            if state.focused && state.keyboard_focus {
+                let color = theme.palette().primary;
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: bounds.x - 3.,
+                            y: bounds.y - 3.,
+                            width: bounds.width + 6.,
+                            height: bounds.height + 6.,
+                        },
+                        border: Border {
+                            radius: style.border.radius,
+                            width: 3.,
+                            color,
+                        },
+                        ..Default::default()
+                    },
+                    Color::TRANSPARENT,
+                );
+            }
+        });
     }
     fn mouse_interaction(
         &self,

@@ -64,7 +64,10 @@ impl ImportedProfile {
         let outbounds = self.document.get("outbounds")?.as_array()?;
         for o in outbounds {
             for key in ["vnext", "servers"] {
-                if let Some(servers) = o.pointer(&format!("/settings/{key}")).and_then(Value::as_array) {
+                if let Some(servers) = o
+                    .pointer(&format!("/settings/{key}"))
+                    .and_then(Value::as_array)
+                {
                     for item in servers {
                         let addr = item.get("address").and_then(Value::as_str);
                         let port = item.get("port").and_then(Value::as_u64);

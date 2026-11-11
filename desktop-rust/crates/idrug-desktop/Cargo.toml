@@ -13,3 +13,7 @@ iced = { version = "=0.14.0", default-features = false, features = ["wgpu", "sys
 serde_json.workspace = true
 tokio = { version = "1.48.0", features = ["fs", "rt"] }
 png = "0.18"
+
+# Enable the local GUI test backend only on Linux; Windows keeps its native backend.
+[target.'cfg(target_os = "linux")'.dependencies]
+iced = { version = "=0.14.0", default-features = false, features = ["x11"] }

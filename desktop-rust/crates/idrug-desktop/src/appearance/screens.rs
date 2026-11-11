@@ -1498,14 +1498,14 @@ impl Desktop {
 
         if show_topics {
             // MODE 1: Topic Selection & New Message (Material 3 Expressive)
-            let mut top_bar = row![
-                column![
-                    text("С чем помочь?").size(20).font(semibold()),
-                    text("Выберите тему и напишите, что случилось.").size(13).color(m.muted)
-                ]
-                .spacing(3)
-                .width(Fill)
+            let mut top_bar = row![column![
+                text("С чем помочь?").size(20).font(semibold()),
+                text("Выберите тему и напишите, что случилось.")
+                    .size(13)
+                    .color(m.muted)
             ]
+            .spacing(3)
+            .width(Fill)]
             .align_y(alignment::Vertical::Center);
 
             if has_ticket {
@@ -1533,7 +1533,9 @@ impl Desktop {
                     icon_box,
                     column![
                         text(cat.title).size(14).font(semibold()),
-                        text(cat.hint).size(12).color(if active { m.text } else { m.muted })
+                        text(cat.hint)
+                            .size(12)
+                            .color(if active { m.text } else { m.muted })
                     ]
                     .spacing(2)
                     .width(Fill),
@@ -1623,7 +1625,11 @@ impl Desktop {
                     row![
                         icons::icon(
                             if is_closed { "clock" } else { "check" },
-                            if is_closed { m.muted } else { Color::from_rgb8(52, 168, 83) },
+                            if is_closed {
+                                m.muted
+                            } else {
+                                Color::from_rgb8(52, 168, 83)
+                            },
                             12.,
                         ),
                         text(if is_closed {
@@ -1669,16 +1675,25 @@ impl Desktop {
             if let Some(items) = ticket["messages"].as_array() {
                 for item in items {
                     let outgoing = matches!(item["sender"].as_str(), Some("client" | "user"));
-                    let time_str = format_support_timestamp(item["created_at"].as_str().unwrap_or(""));
+                    let time_str =
+                        format_support_timestamp(item["created_at"].as_str().unwrap_or(""));
                     let bubble = container(
                         column![
                             text(format!(
                                 "{} · {}",
-                                if outgoing { "Вы" } else { "Поддержка" },
+                                if outgoing {
+                                    "Вы"
+                                } else {
+                                    "Поддержка"
+                                },
                                 time_str
                             ))
                             .size(11)
-                            .color(if outgoing { m.on_secondary } else { m.muted }),
+                            .color(if outgoing {
+                                m.on_secondary
+                            } else {
+                                m.muted
+                            }),
                             text(field(item, &["body"], "")).size(14).line_height(1.45)
                         ]
                         .spacing(5),
@@ -1687,13 +1702,11 @@ impl Desktop {
                     .padding([12, 16])
                     .style(move |_| m.panel(if outgoing { m.secondary } else { m.high }, 18.));
 
-                    messages = messages.push(
-                        container(bubble).width(Fill).align_x(if outgoing {
-                            alignment::Horizontal::Right
-                        } else {
-                            alignment::Horizontal::Left
-                        }),
-                    );
+                    messages = messages.push(container(bubble).width(Fill).align_x(if outgoing {
+                        alignment::Horizontal::Right
+                    } else {
+                        alignment::Horizontal::Left
+                    }));
                 }
             }
             if ticket["messages"].as_array().is_none_or(|v| v.is_empty()) {

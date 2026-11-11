@@ -298,7 +298,11 @@ impl Desktop {
         let m = Material::new(self.light);
         let (bg, fg, icon_name) = match self.notice_tone {
             crate::NoticeTone::Success => (m.primary, m.on_primary, "check"),
-            crate::NoticeTone::Error => (m.error, if self.light { Color::WHITE } else { m.surface }, "info"),
+            crate::NoticeTone::Error => (
+                m.error,
+                if self.light { Color::WHITE } else { m.surface },
+                "info",
+            ),
             crate::NoticeTone::Info => (m.container, m.text, "info"),
         };
         let style = m.text_button();
@@ -384,18 +388,27 @@ impl Desktop {
         ]
         .spacing(8)
         .align_y(alignment::Vertical::Center);
-        let connected = self.status.phase == Phase::Connected;
-        let is_gaming = self.gaming_requested && !matches!(self.status.phase, Phase::Idle | Phase::Failed);
-        let dot_color = if connected {
+        let connected = has_active_tunnel(&self.status);
+        let quality_warning = has_quality_warning(&self.status);
+        let is_gaming =
+            self.gaming_requested && !matches!(self.status.phase, Phase::Idle | Phase::Failed);
+        let dot_color = if quality_warning {
+            Color::from_rgb8(251, 188, 4)
+        } else if connected {
             m.primary
-        } else if matches!(self.status.phase, Phase::Preparing | Phase::Verifying | Phase::Recovering) {
+        } else if matches!(
+            self.status.phase,
+            Phase::Preparing | Phase::Verifying | Phase::Recovering
+        ) {
             Color::from_rgb8(251, 188, 4)
         } else if self.status.phase == Phase::Failed {
             m.error
         } else {
             m.outline
         };
-        let label = if is_gaming {
+        let label = if quality_warning {
+            self.status.health.summary().unwrap_or("Проверяем связь")
+        } else if is_gaming {
             if connected {
                 "Для игр · Москва · Активен"
             } else {
@@ -412,9 +425,10 @@ impl Desktop {
             }
         };
         let status = row![
-            container(space().width(7).height(7))
-                .style(move |_| m.panel(dot_color, 4.)),
-            text(label).size(12).color(if connected { m.text } else { m.muted })
+            container(space().width(7).height(7)).style(move |_| m.panel(dot_color, 4.)),
+            text(label)
+                .size(12)
+                .color(if connected { m.text } else { m.muted })
         ]
         .spacing(8)
         .align_y(alignment::Vertical::Center);
@@ -616,6 +630,11 @@ impl Desktop {
         icon_override: Option<&'static str>,
     ) -> Element<'static, Message> {
         let m = Material::new(self.light);
+        let phase = if phase == Phase::Verifying && has_active_tunnel(&self.status) {
+            Phase::Connected
+        } else {
+            phase
+        };
         let connected = phase == Phase::Connected;
         let busy = matches!(
             phase,
@@ -647,9 +666,7 @@ impl Desktop {
             power_glyph(foreground, phase, self.motion_frame).into()
         };
         let content = column![
-            container(glyph)
-                .center_x(48)
-                .center_y(48),
+            container(glyph).center_x(48).center_y(48),
             text(label)
                 .font(semibold())
                 .size(16)
@@ -697,7 +714,13 @@ impl Desktop {
         );
         let selected = self.entries.iter().find(|e| e.selected);
         let has_entries = !self.entries.is_empty();
-        let connected = phase == Phase::Connected;
+        let background_check = phase == Phase::Verifying && has_active_tunnel(&self.status);
+        let connected = phase == Phase::Connected || background_check;
+        let quality_message = if connected {
+            self.status.health.summary()
+        } else {
+            None
+        };
         let hero_color = if connected {
             m.on_primary_container
         } else {
@@ -716,7 +739,9 @@ impl Desktop {
                     "VLESS"
                 } else if e.protocol.eq_ignore_ascii_case("trojan") {
                     "Trojan"
-                } else if e.protocol.eq_ignore_ascii_case("shadowsocks") || e.protocol.eq_ignore_ascii_case("ss") {
+                } else if e.protocol.eq_ignore_ascii_case("shadowsocks")
+                    || e.protocol.eq_ignore_ascii_case("ss")
+                {
                     "Shadowsocks"
                 } else if !e.protocol.is_empty() {
                     e.protocol.as_str()
@@ -728,10 +753,17 @@ impl Desktop {
         let is_gaming = self.gaming_requested;
         let (badge_color, badge_text) = if !has_entries {
             (m.primary, "iDRUG · Быстрый старт".to_string())
+        } else if quality_message.is_some() {
+            (
+                Color::from_rgb8(251, 188, 4),
+                format!("{proto_name} · Проверяем качество"),
+            )
         } else if is_gaming {
             match phase {
                 Phase::Connected => (m.primary, "Для игр · Подключено".to_string()),
-                Phase::Preparing | Phase::Verifying | Phase::Recovering => (m.primary, "Для игр · Подключение".to_string()),
+                Phase::Preparing | Phase::Verifying | Phase::Recovering => {
+                    (m.primary, "Для игр · Подключение".to_string())
+                }
                 Phase::Stopping => (m.outline, "Для игр · Отключение".to_string()),
                 Phase::Failed => (m.error, "Для игр · Ошибка".to_string()),
                 Phase::Idle => (m.outline, "Для игр · Москва".to_string()),
@@ -739,14 +771,26 @@ impl Desktop {
         } else {
             match phase {
                 Phase::Connected => (m.primary, format!("{proto_name} · Подключено")),
-                Phase::Preparing | Phase::Verifying | Phase::Recovering => (m.primary, format!("{proto_name} · Подключение")),
+                Phase::Preparing | Phase::Verifying | Phase::Recovering => {
+                    (m.primary, format!("{proto_name} · Подключение"))
+                }
                 Phase::Stopping => (m.outline, format!("{proto_name} · Отключение")),
                 Phase::Failed => (m.error, format!("{proto_name} · Ошибка")),
                 Phase::Idle => (m.outline, proto_name.to_string()),
             }
         };
         let (title, description) = if !has_entries {
-            ("Добро пожаловать в iDRUG", "Войдите через сайт или добавьте подписку, чтобы начать пользоваться быстрым VPN.")
+            (
+                "Добро пожаловать в iDRUG",
+                "Войдите через сайт или добавьте подписку, чтобы начать пользоваться быстрым VPN.",
+            )
+        } else if background_check {
+            (
+                "Проверяем соединение",
+                quality_message.unwrap_or("Проверяем передачу данных через туннель"),
+            )
+        } else if let Some(message) = quality_message {
+            ("VPN включён", message)
         } else {
             match phase {
                 Phase::Idle => ("VPN выключен", "Интернет работает напрямую"),
@@ -787,9 +831,7 @@ impl Desktop {
             space().height(16),
             row![
                 icons::icon(if !has_entries { "link" } else { "globe" }, hero_color, 18.),
-                text(location_text)
-                    .font(semibold())
-                    .size(13)
+                text(location_text).font(semibold()).size(13)
             ]
             .spacing(8)
             .align_y(alignment::Vertical::Center)
@@ -871,7 +913,14 @@ impl Desktop {
                 hero.push(
                     column![
                         row![
-                            text("IP-адрес").size(13).color(m.muted).width(Fill),
+                            text(if has_quality_warning(&self.status) {
+                                "IP (последний подтверждённый)"
+                            } else {
+                                "IP-адрес"
+                            })
+                            .size(13)
+                            .color(m.muted)
+                            .width(Fill),
                             text(self.public_ip.as_deref().unwrap_or(
                                 if self.ip_pending.is_some() {
                                     "Определяем…"
@@ -948,7 +997,11 @@ impl Desktop {
                     } else {
                         "Проверить задержку"
                     },
-                    Some(if self.measuring_latency { "refresh" } else { "gauge" }),
+                    Some(if self.measuring_latency {
+                        "refresh"
+                    } else {
+                        "gauge"
+                    }),
                     Message::Action(Action::MeasureLatency),
                     false
                 ),
@@ -1067,14 +1120,22 @@ impl Desktop {
             self.material_quick(
                 "apps",
                 "Весь компьютер",
-                if vpn_active { "Активен" } else { "Настроить приложения" },
+                if vpn_active {
+                    "Активен"
+                } else {
+                    "Настроить приложения"
+                },
                 Page::Apps,
                 vpn_active,
             ),
             self.material_quick(
                 "game",
                 "Для игр · Москва",
-                if gaming_active { "Включено · Активен" } else { "Отдельное подключение" },
+                if gaming_active {
+                    "Включено · Активен"
+                } else {
+                    "Отдельное подключение"
+                },
                 Page::Gaming,
                 gaming_active,
             )
@@ -1137,21 +1198,37 @@ impl Desktop {
         let (ping_dot_color, ping_text_color) = if self.measuring_latency && latency.is_none() {
             (
                 m.primary,
-                if entry.selected { m.on_secondary } else { m.primary },
+                if entry.selected {
+                    m.on_secondary
+                } else {
+                    m.primary
+                },
             )
         } else {
             match latency {
                 Some(ms) if ms < 100 => (
                     Color::from_rgb8(52, 168, 83),
-                    if entry.selected { m.on_secondary } else { Color::from_rgb8(46, 125, 50) },
+                    if entry.selected {
+                        m.on_secondary
+                    } else {
+                        Color::from_rgb8(46, 125, 50)
+                    },
                 ),
                 Some(ms) if ms < 200 => (
                     Color::from_rgb8(251, 188, 4),
-                    if entry.selected { m.on_secondary } else { Color::from_rgb8(245, 124, 0) },
+                    if entry.selected {
+                        m.on_secondary
+                    } else {
+                        Color::from_rgb8(245, 124, 0)
+                    },
                 ),
                 Some(_) => (
                     m.error,
-                    if entry.selected { m.on_secondary } else { m.error },
+                    if entry.selected {
+                        m.on_secondary
+                    } else {
+                        m.error
+                    },
                 ),
                 None => (m.outline, m.muted),
             }
@@ -1176,7 +1253,8 @@ impl Desktop {
             .push(space().width(Fill))
             .push(
                 row![
-                    container(space().width(6).height(6)).style(move |_| m.panel(ping_dot_color, 3.)),
+                    container(space().width(6).height(6))
+                        .style(move |_| m.panel(ping_dot_color, 3.)),
                     text(label).size(12).color(ping_text_color)
                 ]
                 .spacing(5)
@@ -1274,12 +1352,9 @@ impl Desktop {
         button(
             row![
                 icons::icon(glyph, if active { m.primary } else { m.muted }, 20.),
-                column![
-                    text(title).font(semibold()).size(14),
-                    sub_content
-                ]
-                .spacing(2)
-                .width(Fill),
+                column![text(title).font(semibold()).size(14), sub_content]
+                    .spacing(2)
+                    .width(Fill),
                 icons::icon("arrow", m.muted, 18.)
             ]
             .spacing(14)

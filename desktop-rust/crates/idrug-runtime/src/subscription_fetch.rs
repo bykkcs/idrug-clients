@@ -94,7 +94,12 @@ pub async fn fetch(url: &str, headers: BTreeMap<String, String>) -> Result<Vec<u
         if !response.status().is_success() {
             let headers = response.headers();
             let mut is_device_limit = false;
-            for h in ["x-error-code", "x-problem-code", "x-status", "x-idrug-error"] {
+            for h in [
+                "x-error-code",
+                "x-problem-code",
+                "x-status",
+                "x-idrug-error",
+            ] {
                 if let Some(val) = headers.get(h).and_then(|v| v.to_str().ok()) {
                     let val_lower = val.to_lowercase();
                     if val_lower.contains("device_limit")

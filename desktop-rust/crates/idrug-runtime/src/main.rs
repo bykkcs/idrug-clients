@@ -3,6 +3,10 @@ use serde_json::json;
 use std::{collections::BTreeMap, process::ExitCode, sync::Arc};
 
 fn main() -> ExitCode {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("idrug-runtime {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if let Some(code) = idrug_runtime::connection::broker_entry() {
         return code;
     }
@@ -103,7 +107,7 @@ fn self_test() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
             return Err("Encrypted store roundtrip failed".into());
         }
         Ok(
-            json!({"platform":std::env::consts::OS,"dpapi_roundtrip":true,"encrypted_store_roundtrip":true,
+            json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"dpapi_roundtrip":true,"encrypted_store_roundtrip":true,
             "atomic_replace":true,"tun_started":false,"system_service_changed":false}),
         )
     })();

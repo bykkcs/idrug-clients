@@ -181,7 +181,7 @@ mod native {
         let (sender, receiver) = mpsc::channel();
         let (ready, wait) = mpsc::sync_channel(1);
         std::thread::spawn(move || unsafe {
-            let class = text("iDRUG.Rust.NativeTray.v1");
+            let class = text("iDRUG.NativeTray.v1");
             let instance = GetModuleHandleW(null());
             let mut wc: WNDCLASSW = zeroed();
             wc.hInstance = instance;

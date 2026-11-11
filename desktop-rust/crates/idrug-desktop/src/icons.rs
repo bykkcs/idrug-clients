@@ -53,6 +53,8 @@ pub fn with_stroke(name: &str, color: Color, size: f32, stroke: f32) -> svg::Svg
         "phone" => "<rect width=\"14\" height=\"20\" x=\"5\" y=\"2\" rx=\"2\" ry=\"2\"/><path d=\"M12 18h.01\"/>",
         "link" => "<path d=\"M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71\"/><path d=\"M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71\"/>",
         "info" => "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M12 16v-4\"/><path d=\"M12 8h.01\"/>",
+        "help" => "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3\"/><path d=\"M12 17h.01\"/>",
+        "message" => "<path d=\"m3 21 1.9-5.7a8.5 8.5 0 1 1 3.8 3.8z\"/>",
         _ => "<circle cx='12' cy='12' r='9'/>",
     };
     let svg=format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#{:02x}{:02x}{:02x}' stroke-width='{stroke}' stroke-linecap='round' stroke-linejoin='round'>{path}</svg>",

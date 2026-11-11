@@ -25,7 +25,7 @@ fn main() -> ExitCode {
         Some("--proxy-check-gaming") => proxy_check_gaming(),
         Some("--account-contract") => account_contract(),
         _ => {
-            eprintln!("iDRUG Rust: --self-test | --migration-check | --account-check | --diagnostics | --validate FILE | --proxy-check FILE | --proxy-check-saved | --connect FILE");
+            eprintln!("iDRUG: --self-test | --migration-check | --account-check | --diagnostics | --validate FILE | --proxy-check FILE | --proxy-check-saved | --connect FILE");
             return ExitCode::FAILURE;
         }
     };

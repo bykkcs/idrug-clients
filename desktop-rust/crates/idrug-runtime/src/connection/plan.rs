@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeSet, net::IpAddr};
 use zeroize::Zeroizing;
 
-pub const TUN_NAME: &str = "iDRUG Rust VPN";
+pub const TUN_NAME: &str = "iDRUG VPN";
 pub const TUN_V4: &str = "198.18.0.1";
 const MAIN: &str = "idrug-main";
 const PROBE: &str = "idrug-probe";
@@ -565,6 +565,8 @@ impl TunSpec {
         // DNS/UDP and TUN health checks from the client itself use the probe
         // inbound, preventing a Smart DIRECT rule from falsely passing them.
         rules.push(json!({"source_ip_cidr":[format!("{TUN_V4}/32")],"process_name":["idrug-runtime.exe","idrug-desktop.exe","idrug-broker.exe"],"action":"route","outbound":"health"}));
+        // Direct route for desktop application (ping checks, subscriptions, UI traffic bypass TUN)
+        rules.push(json!({"process_name":["idrug-desktop.exe"],"action":"route","outbound":"direct"}));
         rules.push(json!({"port":53,"action":"hijack-dns"}));
         rules.push(json!({"network":"udp","ip_cidr":["198.18.0.2/32"],"port":[1900,5351],"action":"reject","method":"drop"}));
         if self.policy.allow_lan {

@@ -15,7 +15,7 @@ const FEED: &str = "https://idrug.pw/downloads/windows-rust/latest.json";
 const KEY: &[u8] = include_bytes!("../../../resources/update-public-key.bin");
 #[derive(Debug, Error)]
 pub enum UpdateError {
-    #[error("Канал обновлений Rust ещё не опубликован")]
+    #[error("Канал обновлений ещё не опубликован")]
     Unpublished,
     #[error("Не удалось проверить подпись обновления")]
     Signature,
@@ -52,7 +52,7 @@ impl Update {
     fn validate(&self) -> Result<(), UpdateError> {
         version(&self.version)?;
         let url = url::Url::parse(&self.url).map_err(|_| UpdateError::Invalid)?;
-        if self.product != "iDRUG Connections Rust"
+        if !matches!(self.product.as_str(), "iDRUG Connections" | "iDRUG Connections Rust")
             || self.channel != "stable"
             || self.size == 0
             || self.size > 256 * 1024 * 1024
@@ -65,11 +65,16 @@ impl Update {
             || url.password().is_some()
             || url.query().is_some()
             || url.fragment().is_some()
-            || url.path()
+            || (url.path()
                 != format!(
-                    "/downloads/windows-rust/iDRUG-Rust-Setup-{}.exe",
+                    "/downloads/windows/iDRUG-Setup-{}.exe",
                     self.version
                 )
+                && url.path()
+                    != format!(
+                        "/downloads/windows-rust/iDRUG-Rust-Setup-{}.exe",
+                        self.version
+                    ))
         {
             return Err(UpdateError::Invalid);
         }
@@ -165,14 +170,14 @@ pub async fn download(update: Update, root: &Path) -> Result<Download, UpdateErr
     tokio::fs::create_dir_all(root)
         .await
         .map_err(|_| UpdateError::Storage)?;
-    let path = root.join(format!("iDRUG-Rust-Setup-{}.exe", update.version));
+    let path = root.join(format!("iDRUG-Setup-{}.exe", update.version));
     if path.exists() {
         if verify_file(&path, &update).await.is_ok() {
             return Ok(Download { update, path });
         }
         return Err(UpdateError::Integrity);
     }
-    let temporary = root.join(format!("iDRUG-Rust-Setup-{}.partial", update.version));
+    let temporary = root.join(format!("iDRUG-Setup-{}.partial", update.version));
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
         .https_only(true)
@@ -284,7 +289,7 @@ mod tests {
         let random = ring::rand::SystemRandom::new();
         let key = ring::signature::Ed25519KeyPair::generate_pkcs8(&random).unwrap();
         let key = ring::signature::Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
-        let payload=serde_json::to_vec(&serde_json::json!({"version":"0.2.0","url":"https://idrug.pw/downloads/windows-rust/iDRUG-Rust-Setup-0.2.0.exe","sha256":"a".repeat(64),"size":100,"product":"iDRUG Connections Rust","channel":"stable"})).unwrap();
+        let payload=serde_json::to_vec(&serde_json::json!({"version":"0.2.0","url":"https://idrug.pw/downloads/windows/iDRUG-Setup-0.2.0.exe","sha256":"a".repeat(64),"size":100,"product":"iDRUG Connections","channel":"stable"})).unwrap();
         let envelope=serde_json::to_vec(&serde_json::json!({"payload":STANDARD.encode(&payload),"signature":STANDARD.encode(key.sign(&payload).as_ref())})).unwrap();
         (envelope, key.public_key().as_ref().to_vec())
     }

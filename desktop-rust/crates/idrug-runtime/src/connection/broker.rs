@@ -20,7 +20,7 @@ use windows_sys::Win32::{
     UI::{Shell::*, WindowsAndMessaging::SW_HIDE},
 };
 const DEADLINE: Duration = Duration::from_secs(25);
-const PREFIX: &str = r"\\.\pipe\iDRUG.Rust.TUN.";
+const PREFIX: &str = r"\\.\pipe\iDRUG.TUN.";
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 enum Command {
@@ -350,7 +350,7 @@ impl GlobalLock {
     fn acquire() -> Result<Self> {
         unsafe {
             let name = wide(std::ffi::OsStr::new(
-                "Global\\iDRUG.Connections.Rust.TUN.v1",
+                "Global\\iDRUG.Connections.TUN.v1",
             ));
             let h = CreateMutexW(null(), 0, name.as_ptr());
             if h.is_null() {

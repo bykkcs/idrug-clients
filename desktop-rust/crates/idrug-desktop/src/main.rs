@@ -93,7 +93,7 @@ enum Action {
     LeaveFamily,
     Referrals,
     SupportRead,
-    SupportSend(String),
+    SupportSend(String, String),
     SupportClose,
     Promo(u32, String),
     Pay(u32, String),
@@ -171,7 +171,7 @@ impl UiOperation {
                 | Action::RemoveFamily(_)
                 | Action::LeaveFamily => Some("family"),
                 Action::Referrals => Some("referrals"),
-                Action::SupportRead | Action::SupportSend(_) | Action::SupportClose => {
+                Action::SupportRead | Action::SupportSend(..) | Action::SupportClose => {
                     Some("support")
                 }
                 Action::RunningApps => Some("apps"),
@@ -233,6 +233,9 @@ enum Message {
     CloseImport,
     Edit(text_editor::Action),
     SupportEdit(text_editor::Action),
+    SelectSupportTopic(String),
+    SupportNewTicket,
+    SupportBackToTopics,
     Paste,
     Pasted(Option<String>),
     Import,
@@ -338,6 +341,9 @@ struct Desktop {
     animate_fixture: bool,
     latencies: std::collections::BTreeMap<String, u64>,
     pub(crate) measuring_latency: bool,
+    pub(crate) support_topic: String,
+    pub(crate) support_topic_selected: bool,
+    last_support_poll: std::time::Instant,
     renderer_info_requested: bool,
     viewport: Size,
     window_id: Option<window::Id>,
@@ -462,7 +468,7 @@ impl Desktop {
                 member_id: String::new(),
                 message: String::new(),
                 promo: String::new(),
-                duration: "1".into(),
+                duration: "30".into(),
                 apps: String::new(),
                 split_profiles: vec![],
                 selected_split: None,
@@ -488,6 +494,9 @@ impl Desktop {
                 card_menu: None,
                 latencies: std::collections::BTreeMap::new(),
                 measuring_latency: false,
+                support_topic: "connection".into(),
+                support_topic_selected: false,
+                last_support_poll: std::time::Instant::now(),
                 visual_fixture: args.iter().any(|v| v == "--visual-fixture"),
                 animate_fixture: args.iter().any(|v| v == "--animate-fixture"),
                 renderer_info_requested: false,
@@ -734,6 +743,7 @@ impl Desktop {
                 }
             }
             Message::RendererInfo(info) => {
+                trim_working_set();
                 if let Some(path) = &self.capture {
                     let report =
                         json!({"backend":info.graphics_backend,"adapter":info.graphics_adapter});
@@ -862,6 +872,14 @@ impl Desktop {
                     self.last_update_check = std::time::Instant::now();
                     return self.update(Message::Background(Action::CheckUpdate));
                 }
+                if self.page == Page::Support
+                    && self.app.is_some()
+                    && !self.busy
+                    && self.last_support_poll.elapsed() >= Duration::from_secs(4)
+                {
+                    self.last_support_poll = std::time::Instant::now();
+                    return self.update(Message::Background(Action::SupportRead));
+                }
                 if let Some(event) = self.tray_events.as_ref().and_then(|rx| rx.try_recv().ok()) {
                     return self.update(match event {
                         idrug_runtime::tray::Event::Show => Message::Show,
@@ -901,8 +919,6 @@ impl Desktop {
                 let action = match page {
                     Page::Apps => Some(Action::RunningApps),
                     Page::Account if self.authenticated => Some(Action::AccountData),
-                    Page::Family if self.authenticated => Some(Action::Family),
-
                     Page::Support => Some(Action::SupportRead),
                     _ => None,
                 };
@@ -953,6 +969,15 @@ impl Desktop {
             Message::SupportEdit(action) => {
                 self.support_editor.perform(action);
                 self.message = self.support_editor.text();
+            }
+            Message::SelectSupportTopic(topic) => {
+                self.support_topic = topic;
+            }
+            Message::SupportNewTicket => {
+                self.support_topic_selected = true;
+            }
+            Message::SupportBackToTopics => {
+                self.support_topic_selected = false;
             }
             Message::Paste => return iced::clipboard::read().map(Message::Pasted),
             Message::Pasted(Some(v)) => self.editor = text_editor::Content::with_text(&v),
@@ -1139,13 +1164,14 @@ impl Desktop {
                                     && matches!(
                                         operation,
                                         UiOperation::Command {
-                                            action: Action::SupportSend(_),
+                                            action: Action::SupportSend(..),
                                             ..
                                         }
                                     )
                                 {
                                     self.message.clear();
                                     self.support_editor = text_editor::Content::new();
+                                    self.support_topic_selected = false;
                                 }
                             }
                         }
@@ -1442,6 +1468,7 @@ impl Desktop {
                 self.modal_started = std::time::Instant::now();
             }
             Message::Close if self.close_to_tray && self.tray.is_some() => {
+                trim_working_set();
                 return window::latest().then(|id| match id {
                     Some(id) => window::set_mode(id, window::Mode::Hidden),
                     None => Task::none(),
@@ -1602,31 +1629,27 @@ async fn execute(
             Some("family")
         }
         Action::Referrals => Some("referrals"),
-        Action::SupportRead | Action::SupportSend(_) | Action::SupportClose => Some("support"),
+        Action::SupportRead | Action::SupportSend(..) | Action::SupportClose => Some("support"),
         Action::RunningApps => Some("apps"),
         _ => None,
     };
     let result = match action {
         MeasureLatency => {
-            if !matches!(app.connection.status().phase, Phase::Idle | Phase::Failed) {
-                return Err("Отключите VPN перед измерением задержки".into());
-            }
-            let mut values = serde_json::Map::new();
-            for entry in app.library.entries().map_err(|e| e.to_string())? {
-                let profile = app.library.profile(&entry.id).map_err(|e| e.to_string())?;
-                if let Ok(ms) = connection::latency_profile(
-                    connection::CoreBundle::discover().map_err(|e| e.to_string())?,
-                    app.root.join("latency-tests"),
-                    connection::Request {
-                        profile,
-                        policy: NetworkPolicy::default(),
-                    },
-                )
-                .await
-                {
-                    values.insert(entry.id, json!(ms));
+            let entries = app.library.entries().map_err(|e| e.to_string())?;
+            let mut targets = Vec::new();
+            for entry in entries {
+                if let Ok(profile) = app.library.profile(&entry.id) {
+                    targets.push((entry.id, profile));
                 }
             }
+            let active_id = if matches!(app.connection.status().phase, Phase::Connected) {
+                app.library.selected().ok().flatten()
+            } else {
+                None
+            };
+            let root = app.root.clone();
+            let bundle = connection::CoreBundle::discover().ok();
+            let values = measure_latencies_concurrent(targets, active_id, root, bundle).await;
             json!({"latencies":values,"result":"Проверка задержки завершена"})
         }
         Gaming => {
@@ -1757,9 +1780,9 @@ async fn execute(
                 .map_err(|e| e.to_string())?,
         )
         .map_err(|_| "Некорректный диалог")?,
-        SupportSend(message) => serde_json::to_value(
+        SupportSend(message, topic) => serde_json::to_value(
             app.support
-                .send(&message, "connection")
+                .send(&message, &topic)
                 .await
                 .map_err(|e| e.to_string())?,
         )
@@ -1806,7 +1829,7 @@ async fn execute(
             } else {
                 "current"
             };
-            json!({"update":{"phase":phase,"message":version.map(|v|format!("Доступно обновление {v}")).unwrap_or_else(||"Установлена актуальная версия Rust".into())}})
+            json!({"update":{"phase":phase,"message":version.map(|v|format!("Доступно обновление {v}")).unwrap_or_else(||"Установлена актуальная версия".into())}})
         }
         DownloadUpdate => {
             let version = app
@@ -1857,6 +1880,103 @@ fn save_capture(
     writer.write_image_data(&s.rgba)?;
     writer.finish()?;
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn trim_working_set() {
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetProcessWorkingSetSize(
+            hProcess: *mut std::ffi::c_void,
+            dwMinimumWorkingSetSize: usize,
+            dwMaximumWorkingSetSize: usize,
+        ) -> i32;
+    }
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn trim_working_set() {}
+
+async fn measure_latencies_concurrent(
+    targets: Vec<(String, idrug_core::subscription::Profile)>,
+    active_id: Option<String>,
+    root: std::path::PathBuf,
+    bundle: Option<connection::CoreBundle>,
+) -> serde_json::Map<String, serde_json::Value> {
+    use tokio::task::JoinSet;
+    let mut set = JoinSet::new();
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+
+    for (id, profile) in targets {
+        let permit = semaphore.clone();
+        let root = root.clone();
+        let bundle = bundle.clone();
+        let is_active = active_id.as_deref() == Some(&id);
+        set.spawn(async move {
+            let _guard = permit.acquire_owned().await;
+            // 1. If this is the active connected profile, probe through the active tunnel
+            if is_active {
+                if let Some(ms) = idrug_runtime::connection::probe_active_tunnel().await {
+                    return (id, Some(ms));
+                }
+            }
+            // 2. Real tunnel probe via core bundle (matching Android & Electron)
+            if let Some(b) = bundle {
+                let test_dir = root.join("latency-tests").join(&id);
+                let request = connection::Request {
+                    profile: profile.clone(),
+                    policy: NetworkPolicy::default(),
+                };
+                if let Ok(Ok(ms)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(3500),
+                    connection::latency_profile(b, test_dir, request),
+                )
+                .await
+                {
+                    return (id, Some(ms));
+                }
+            }
+            // 3. Fallback: direct TCP connect for VLESS if core probe failed
+            if let Some((host, port)) = profile.primary_endpoint() {
+                if let Some(ms) = ping_endpoint(&host, port).await {
+                    return (id, Some(ms));
+                }
+            }
+            (id, None)
+        });
+    }
+
+    let mut map = serde_json::Map::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok((id, Some(ms))) = res {
+            map.insert(id, json!(ms));
+        }
+    }
+    map
+}
+
+async fn ping_endpoint(host: &str, port: u16) -> Option<u64> {
+    let timeout = std::time::Duration::from_millis(1500);
+    let target = format!("{}:{}", host, port);
+    let started = std::time::Instant::now();
+    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&target)).await {
+        Ok(Ok(_stream)) => {
+            let ms = started.elapsed().as_millis().max(1).min(9999) as u64;
+            Some(ms)
+        }
+        Ok(Err(err)) => {
+            // TCP RST from remote server means packet reached host and returned 1 RTT
+            if err.kind() == std::io::ErrorKind::ConnectionRefused {
+                let ms = started.elapsed().as_millis().max(1).min(9999) as u64;
+                Some(ms)
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    }
 }
 
 #[cfg(test)]

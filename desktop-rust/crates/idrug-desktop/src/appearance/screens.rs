@@ -8,23 +8,14 @@ impl Desktop {
             Page::Apps => self.apps_material(),
             Page::Gaming => self.gaming_material(),
             Page::Account => self.account_material(),
-            Page::Family => column![
-                self.page_head(
-                    "Семья",
-                    "Общий доступ к подписке",
-                    Some(("Обновить", "refresh", Message::Action(Action::Family)))
-                ),
-                self.family_panel()
-            ]
-            .spacing(24)
-            .into(),
+            Page::Family => self.account_material(),
             Page::Support => self.support_material(),
             Page::Connections => self.connections_material(),
         };
         let keys: &[&str] = match self.page {
             Page::Settings => &["update"],
-            Page::Account => &["account", "devices", "referrals", "family"],
-            Page::Family => &["family"],
+            Page::Account => &["account", "devices", "referrals"],
+            Page::Family => &["account", "devices", "referrals"],
             Page::Support => &["support"],
             Page::Apps => &["apps"],
             _ => &[],
@@ -296,7 +287,7 @@ impl Desktop {
             text(
                 update["message"]
                     .as_str()
-                    .unwrap_or("Отдельный канал нативного Rust-клиента")
+                    .unwrap_or("Официальный канал обновлений")
             )
             .size(12)
             .color(m.muted),
@@ -1025,15 +1016,27 @@ impl Desktop {
         let mut plans = vec![];
         if let Some(prices) = profile["prices"].as_object() {
             for (days, price) in prices {
-                if let (Ok(days), Some(price)) = (days.parse::<u32>(), price.as_u64()) {
+                let parsed_price = price.as_u64().or_else(|| price.as_f64().map(|f| f as u64));
+                if let (Ok(days), Some(price)) = (days.parse::<u32>(), parsed_price) {
                     plans.push((days, price));
                 }
             }
         }
+        if plans.is_empty() {
+            plans = vec![(30, 199), (90, 499), (180, 899), (365, 1490)];
+        }
         plans.sort_by_key(|p| p.0);
+
+        let current_days = self.duration.parse::<u32>().ok();
+        let selected_days = if plans.iter().any(|(d, _)| Some(*d) == current_days) {
+            self.duration.clone()
+        } else {
+            plans[0].0.to_string()
+        };
+
         let mut cards = row![].spacing(8);
         for (days, price) in &plans {
-            let active = self.duration == days.to_string();
+            let active = selected_days == days.to_string();
             let label = profile["durations"][days.to_string()]
                 .as_str()
                 .map(str::to_owned)
@@ -1071,108 +1074,92 @@ impl Desktop {
             cards
         ]
         .spacing(16);
-        if plans.is_empty() {
-            renewal = renewal.push(
-                text("Тарифы временно недоступны. Обновите подписку.")
-                    .size(14)
-                    .color(m.muted),
-            );
+        let quote = &self.promo_quote;
+        let applied = quote["duration"].as_u64() == selected_days.parse::<u64>().ok()
+            && quote["code"].as_str() == Some(self.promo.trim().to_uppercase().as_str());
+        let price = if applied {
+            quote["final_price_rub"].as_u64()
         } else {
-            let quote = &self.promo_quote;
-            let applied = quote["duration"].as_u64() == self.duration.parse::<u64>().ok()
-                && quote["code"].as_str() == Some(self.promo.trim().to_uppercase().as_str());
-            let price = if applied {
-                quote["final_price_rub"].as_u64()
-            } else {
-                plans
-                    .iter()
-                    .find(|(d, _)| d.to_string() == self.duration)
-                    .map(|(_, p)| *p)
-            };
-            renewal = renewal.push(
-                column![
-                    text("Промокод").size(12).font(semibold()),
-                    row![
-                        text_input("Введите код", &self.promo)
-                            .on_input(|v| Message::Field("promo", v))
-                            .padding(14)
-                            .width(300),
-                        self.material_button(
-                            "Применить",
-                            Some("check"),
-                            Message::Action(Action::Promo(
-                                self.duration.parse().unwrap_or(0),
-                                self.promo.clone()
-                            )),
-                            false
-                        )
-                    ]
-                    .spacing(8)
-                ]
-                .spacing(8),
-            );
-            if applied {
-                renewal = renewal.push(
-                    text(format!(
-                        "Промокод применён · скидка {} ₽ · +{} дней",
-                        quote["discount_rub"], quote["bonus_days"]
-                    ))
-                    .size(12)
-                    .color(m.primary),
-                );
-            }
-            let mut pay = button(
+            plans
+                .iter()
+                .find(|(d, _)| d.to_string() == selected_days)
+                .map(|(_, p)| *p)
+        };
+        renewal = renewal.push(
+            column![
+                text("Промокод").size(12).font(semibold()),
                 row![
-                    text(format!(
-                        "Продлить за {} ₽",
-                        price.map(|n| n.to_string()).unwrap_or_else(|| "—".into())
-                    ))
-                    .font(semibold())
-                    .size(14),
-                    icons::icon("external", m.on_primary, 18.)
+                    text_input("Введите код", &self.promo)
+                        .on_input(|v| Message::Field("promo", v))
+                        .padding(14)
+                        .width(300),
+                    self.material_button(
+                        "Применить",
+                        Some("check"),
+                        Message::Action(Action::Promo(
+                            selected_days.parse().unwrap_or(30),
+                            self.promo.clone()
+                        )),
+                        false
+                    )
                 ]
-                .spacing(10),
-            )
-            .padding([12, 20])
-            .height(48)
-            .style(m.button(true, false));
-            if price.is_some() && !self.busy && (self.promo.trim().is_empty() || applied) {
-                pay = pay.on_press(Message::Action(Action::Pay(
-                    self.duration.parse().unwrap_or(0),
-                    if applied {
-                        self.promo.clone()
-                    } else {
-                        String::new()
-                    },
-                )));
-            }
+                .spacing(8)
+            ]
+            .spacing(8),
+        );
+        if applied {
             renewal = renewal.push(
-                row![
-                    icons::icon("credit", m.primary, 24.),
-                    column![
-                        text("Оплата на сайте").size(14).font(semibold()),
-                        text("Продолжить в браузере").size(12).color(m.muted)
-                    ]
-                    .spacing(3)
-                    .width(Fill),
-                    pay
-                ]
-                .spacing(14)
-                .align_y(alignment::Vertical::Center),
+                text(format!(
+                    "Промокод применён · скидка {} ₽ · +{} дней",
+                    quote["discount_rub"], quote["bonus_days"]
+                ))
+                .size(12)
+                .color(m.primary),
             );
         }
+        let price_val = price.unwrap_or(plans[0].1);
+        let mut pay = button(
+            row![
+                text(format!("Продлить за {price_val} ₽"))
+                    .font(semibold())
+                    .size(14),
+                icons::icon("external", m.on_primary, 18.)
+            ]
+            .spacing(10),
+        )
+        .padding([12, 20])
+        .height(48)
+        .style(m.button(true, false));
+        if !self.busy {
+            pay = pay.on_press(Message::Action(Action::Pay(
+                selected_days.parse().unwrap_or(30),
+                if applied {
+                    self.promo.clone()
+                } else {
+                    String::new()
+                },
+            )));
+        }
+        renewal = renewal.push(
+            row![
+                icons::icon("credit", m.primary, 24.),
+                column![
+                    text("Оплата на сайте").size(14).font(semibold()),
+                    text("Продолжить в браузере").size(12).color(m.muted)
+                ]
+                .spacing(3)
+                .width(Fill),
+                pay
+            ]
+            .spacing(14)
+            .align_y(alignment::Vertical::Center),
+        );
         column![
             head,
             hero,
             self.devices_panel(),
             self.referrals_panel(),
             self.panel(renewal),
-            self.material_button(
-                "Семейный доступ",
-                Some("users"),
-                Message::Navigate(Page::Family),
-                false
-            )
         ]
         .spacing(20)
         .into()
@@ -1370,6 +1357,7 @@ impl Desktop {
         }
         self.panel(body)
     }
+    #[allow(dead_code)]
     fn family_panel(&self) -> Element<'_, Message> {
         let m = Material::new(self.light);
         let raw = self.resources.get("family").unwrap_or(&Value::Null);
@@ -1504,113 +1492,357 @@ impl Desktop {
     fn support_material(&self) -> Element<'_, Message> {
         let m = Material::new(self.light);
         let ticket = self.resources.get("support").unwrap_or(&Value::Null);
-        let header = row![
-            text(if ticket.is_null() {
-                "Новое обращение".into()
-            } else {
-                format!("Обращение #{}", ticket["id"])
-            })
-            .size(14)
-            .font(semibold())
-            .width(Fill),
-            self.material_button(
-                "Завершить",
-                None,
-                Message::Action(Action::SupportClose),
-                false
-            )
-        ]
-        .spacing(12)
-        .padding([18, 22])
-        .align_y(alignment::Vertical::Center);
-        let mut messages = column![].spacing(12).padding([20, 22]).width(Fill);
-        if let Some(items) = ticket["messages"].as_array() {
-            for item in items {
-                let outgoing = matches!(item["sender"].as_str(), Some("client" | "user"));
-                let bubble = container(
-                    column![
-                        text(format!(
-                            "{} · {}",
-                            if outgoing {
-                                "Вы"
-                            } else {
-                                "Поддержка"
-                            },
-                            field(item, &["created_at"], "")
-                        ))
-                        .size(11)
-                        .color(m.muted),
-                        text(field(item, &["body"], "")).size(14).line_height(1.45)
-                    ]
-                    .spacing(6),
-                )
-                .max_width(580)
-                .padding([12, 16])
-                .style(move |_| m.panel(if outgoing { m.secondary } else { m.high }, 18.));
-                messages = messages.push(container(bubble).width(Fill).align_x(if outgoing {
-                    alignment::Horizontal::Right
-                } else {
-                    alignment::Horizontal::Left
-                }));
+        let has_ticket = ticket.is_object() && ticket["id"].as_u64().is_some();
+        let is_closed = ticket["status"].as_str() == Some("closed");
+        let show_topics = !has_ticket || self.support_topic_selected;
+
+        if show_topics {
+            // MODE 1: Topic Selection & New Message (Material 3 Expressive)
+            let mut top_bar = row![
+                column![
+                    text("С чем помочь?").size(20).font(semibold()),
+                    text("Выберите тему и напишите, что случилось.").size(13).color(m.muted)
+                ]
+                .spacing(3)
+                .width(Fill)
+            ]
+            .align_y(alignment::Vertical::Center);
+
+            if has_ticket {
+                top_bar = top_bar.push(self.material_button(
+                    "К открытому диалогу",
+                    Some("back"),
+                    Message::SupportBackToTopics,
+                    false,
+                ));
             }
-        }
-        if ticket["messages"].as_array().is_none_or(|v| v.is_empty()) {
-            messages = messages.push(
-                container(
-                    text("Напишите нам — ответ появится здесь.")
+
+            let mut categories_col = column![].spacing(8).width(Fill);
+            for cat in SUPPORT_CATEGORIES {
+                let active = self.support_topic == cat.id;
+                let icon_box = container(icons::icon(
+                    cat.icon,
+                    if active { m.on_primary } else { m.primary },
+                    20.,
+                ))
+                .center_x(40)
+                .center_y(40)
+                .style(move |_| m.panel(if active { m.primary } else { m.surface }, 20.));
+
+                let card_content = row![
+                    icon_box,
+                    column![
+                        text(cat.title).size(14).font(semibold()),
+                        text(cat.hint).size(12).color(if active { m.text } else { m.muted })
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    container(if active {
+                        icons::icon("check", m.primary, 18.)
+                    } else {
+                        icons::icon("arrow", m.muted, 16.)
+                    })
+                    .padding([0, 8])
+                ]
+                .spacing(14)
+                .align_y(alignment::Vertical::Center);
+
+                let card = button(card_content)
+                    .width(Fill)
+                    .padding([12, 16])
+                    .on_press(Message::SelectSupportTopic(cat.id.into()))
+                    .style(m.button(false, active));
+
+                categories_col = categories_col.push(card);
+            }
+
+            let compose_box = container(
+                column![
+                    text("Опишите проблему").size(13).font(semibold()),
+                    text_editor(&self.support_editor)
+                        .placeholder("Опишите, что произошло. Ответим здесь…")
+                        .on_action(Message::SupportEdit)
+                        .padding([12, 14])
+                        .height(96)
+                        .font(FACE)
                         .size(14)
-                        .color(m.muted),
-                )
-                .center_x(Fill)
-                .center_y(200),
-            );
-        }
-        let compose = column![
-            text("Сообщение").size(12).font(semibold()),
-            row![
-                text_editor(&self.support_editor)
-                    .placeholder("Опишите проблему…")
-                    .on_action(Message::SupportEdit)
-                    .padding([12, 14])
-                    .height(72)
-                    .font(FACE)
-                    .size(14)
-                    .style(move |theme, status| {
-                        let mut style = editor_style(theme, status);
-                        style.background = m.surface.into();
-                        style.border.radius = 18.0.into();
-                        style
-                    }),
+                        .style(move |theme, status| {
+                            let mut style = editor_style(theme, status);
+                            style.background = m.surface.into();
+                            style.border.radius = 16.0.into();
+                            style
+                        }),
+                    row![
+                        text("К сообщению прикрепятся технические данные устройства. Пароли и данные карты не отправляйте.")
+                            .size(11)
+                            .color(m.muted)
+                            .width(Fill),
+                        self.material_button(
+                            "Отправить",
+                            Some("send"),
+                            Message::Action(Action::SupportSend(
+                                self.message.clone(),
+                                self.support_topic.clone(),
+                            )),
+                            !self.message.trim().is_empty() && !self.busy,
+                        )
+                    ]
+                    .spacing(12)
+                    .align_y(alignment::Vertical::Center)
+                ]
+                .spacing(12),
+            )
+            .width(Fill)
+            .padding(18)
+            .style(move |_| m.panel(m.container, 24.));
+
+            column![
+                self.page_head(
+                    "Поддержка",
+                    "",
+                    Some(("Обновить", "refresh", Message::Action(Action::SupportRead))),
+                ),
+                container(column![top_bar, categories_col, compose_box].spacing(16))
+                    .width(Fill)
+                    .padding(20)
+                    .style(move |_| m.panel(m.container, 28.))
+            ]
+            .spacing(20)
+            .into()
+        } else {
+            // MODE 2: Active Chat / Conversation (Material 3 Expressive)
+            let cat_id = ticket["category"].as_str().unwrap_or("connection");
+            let cat_title = category_name(cat_id);
+
+            let header = row![
+                self.material_button("← Темы", None, Message::SupportNewTicket, false),
+                column![
+                    text(format!("Обращение #{} · {}", ticket["id"], cat_title))
+                        .size(15)
+                        .font(semibold()),
+                    row![
+                        icons::icon(
+                            if is_closed { "clock" } else { "check" },
+                            if is_closed { m.muted } else { Color::from_rgb8(52, 168, 83) },
+                            12.,
+                        ),
+                        text(if is_closed {
+                            "Решено · Переписка сохранена в архиве"
+                        } else {
+                            "Диалог открыт · Поддержка ответит здесь"
+                        })
+                        .size(12)
+                        .color(m.muted)
+                    ]
+                    .spacing(6)
+                    .align_y(alignment::Vertical::Center)
+                ]
+                .spacing(2)
+                .width(Fill),
                 self.material_button(
-                    "Отправить",
-                    Some("send"),
-                    Message::Action(Action::SupportSend(self.message.clone())),
-                    true
-                )
+                    "Обновить",
+                    Some("refresh"),
+                    Message::Action(Action::SupportRead),
+                    false,
+                ),
+                if !is_closed {
+                    self.material_button(
+                        "Завершить",
+                        Some("check"),
+                        Message::Action(Action::SupportClose),
+                        false,
+                    )
+                } else {
+                    self.material_button(
+                        "Новый диалог",
+                        Some("plus"),
+                        Message::SupportNewTicket,
+                        true,
+                    )
+                }
             ]
             .spacing(10)
-        ]
-        .spacing(10)
-        .padding([14, 22]);
-        column![
-            self.page_head(
-                "Поддержка",
-                "",
-                Some(("Обновить", "refresh", Message::Action(Action::SupportRead)))
-            ),
-            container(column![
-                header,
-                self.divider(),
-                scrollable(messages).height(300),
-                self.divider(),
-                compose
-            ])
-            .width(Fill)
-            .style(move |_| m.panel(m.container, 32.))
-        ]
-        .spacing(24)
-        .into()
+            .padding([14, 20])
+            .align_y(alignment::Vertical::Center);
+
+            let mut messages = column![].spacing(12).padding([18, 22]).width(Fill);
+            if let Some(items) = ticket["messages"].as_array() {
+                for item in items {
+                    let outgoing = matches!(item["sender"].as_str(), Some("client" | "user"));
+                    let time_str = format_support_timestamp(item["created_at"].as_str().unwrap_or(""));
+                    let bubble = container(
+                        column![
+                            text(format!(
+                                "{} · {}",
+                                if outgoing { "Вы" } else { "Поддержка" },
+                                time_str
+                            ))
+                            .size(11)
+                            .color(if outgoing { m.on_secondary } else { m.muted }),
+                            text(field(item, &["body"], "")).size(14).line_height(1.45)
+                        ]
+                        .spacing(5),
+                    )
+                    .max_width(560)
+                    .padding([12, 16])
+                    .style(move |_| m.panel(if outgoing { m.secondary } else { m.high }, 18.));
+
+                    messages = messages.push(
+                        container(bubble).width(Fill).align_x(if outgoing {
+                            alignment::Horizontal::Right
+                        } else {
+                            alignment::Horizontal::Left
+                        }),
+                    );
+                }
+            }
+            if ticket["messages"].as_array().is_none_or(|v| v.is_empty()) {
+                messages = messages.push(
+                    container(
+                        text("Диалог создан. Опишите проблему — ответ появится здесь.")
+                            .size(14)
+                            .color(m.muted),
+                    )
+                    .center_x(Fill)
+                    .center_y(180),
+                );
+            }
+
+            let bottom_section: Element<'_, Message> = if is_closed {
+                container(
+                    row![
+                        icons::icon("check", Color::from_rgb8(52, 168, 83), 20.),
+                        text("Обращение решено. Если у вас появился новый вопрос, начните новый диалог.")
+                            .size(13)
+                            .color(m.muted)
+                            .width(Fill),
+                        self.material_button(
+                            "Начать новый диалог",
+                            Some("plus"),
+                            Message::SupportNewTicket,
+                            true,
+                        )
+                    ]
+                    .spacing(12)
+                    .align_y(alignment::Vertical::Center),
+                )
+                .width(Fill)
+                .padding([16, 22])
+                .into()
+            } else {
+                container(
+                    row![
+                        text_editor(&self.support_editor)
+                            .placeholder("Сообщение…")
+                            .on_action(Message::SupportEdit)
+                            .padding([10, 14])
+                            .height(60)
+                            .font(FACE)
+                            .size(14)
+                            .style(move |theme, status| {
+                                let mut style = editor_style(theme, status);
+                                style.background = m.surface.into();
+                                style.border.radius = 16.0.into();
+                                style
+                            }),
+                        self.material_button(
+                            "Отправить",
+                            Some("send"),
+                            Message::Action(Action::SupportSend(
+                                self.message.clone(),
+                                cat_id.to_string(),
+                            )),
+                            !self.message.trim().is_empty() && !self.busy,
+                        )
+                    ]
+                    .spacing(10)
+                    .align_y(alignment::Vertical::Center),
+                )
+                .width(Fill)
+                .padding([12, 20])
+                .into()
+            };
+
+            column![
+                self.page_head(
+                    "Поддержка",
+                    "",
+                    Some(("Обновить", "refresh", Message::Action(Action::SupportRead))),
+                ),
+                container(column![
+                    header,
+                    self.divider(),
+                    scrollable(messages).height(320),
+                    self.divider(),
+                    bottom_section
+                ])
+                .width(Fill)
+                .style(move |_| m.panel(m.container, 28.))
+            ]
+            .spacing(20)
+            .into()
+        }
     }
+}
+
+struct SupportCategoryMeta {
+    id: &'static str,
+    title: &'static str,
+    hint: &'static str,
+    icon: &'static str,
+}
+
+const SUPPORT_CATEGORIES: [SupportCategoryMeta; 5] = [
+    SupportCategoryMeta {
+        id: "connection",
+        title: "Подключение",
+        hint: "VPN не подключается или нет интернета",
+        icon: "link",
+    },
+    SupportCategoryMeta {
+        id: "payment",
+        title: "Оплата",
+        hint: "Платёж, тариф или срок подписки",
+        icon: "credit",
+    },
+    SupportCategoryMeta {
+        id: "devices",
+        title: "Устройства",
+        hint: "Лимит, новое или старое устройство",
+        icon: "monitor",
+    },
+    SupportCategoryMeta {
+        id: "account",
+        title: "Аккаунт",
+        hint: "Вход, профиль или доступ",
+        icon: "user",
+    },
+    SupportCategoryMeta {
+        id: "other",
+        title: "Другое",
+        hint: "Любой другой вопрос",
+        icon: "help",
+    },
+];
+
+fn category_name(id: &str) -> &'static str {
+    match id {
+        "connection" => "Подключение",
+        "payment" => "Оплата",
+        "devices" => "Устройства",
+        "account" => "Аккаунт",
+        _ => "Другое",
+    }
+}
+
+fn format_support_timestamp(raw: &str) -> String {
+    if raw.len() >= 16 {
+        let parts: Vec<&str> = raw[..16].split('T').collect();
+        if parts.len() == 2 {
+            return format!("{} · {}", parts[0], parts[1]);
+        }
+    }
+    raw.chars().take(19).collect()
 }
 fn mode_name(mode: &SplitMode) -> &'static str {
     match mode {

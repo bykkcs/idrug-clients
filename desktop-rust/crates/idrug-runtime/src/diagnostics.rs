@@ -313,7 +313,7 @@ pub async fn export(app: &crate::application::Application) -> Result<PathBuf, St
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let path = folder.join(format!("iDRUG-Rust-Diagnostics-{time}.zip"));
+    let path = folder.join(format!("iDRUG-Diagnostics-{time}.zip"));
     let bytes = zip_store(entries)?;
     tokio::fs::write(&path, bytes)
         .await

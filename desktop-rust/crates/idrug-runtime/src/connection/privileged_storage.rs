@@ -146,7 +146,7 @@ pub(super) fn stage(
         CoTaskMemFree(path.cast());
         result
     };
-    let root = program_data.join("iDRUG Connections Rust");
+    let root = program_data.join("iDRUG Connections");
     create(&root)?;
     let cores_dir = root.join("cores");
     create(&cores_dir)?;

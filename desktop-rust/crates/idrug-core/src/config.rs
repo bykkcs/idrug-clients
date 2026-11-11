@@ -59,6 +59,33 @@ impl ImportedProfile {
     pub fn backend_document(&self) -> &Value {
         &self.document
     }
+
+    pub fn primary_endpoint(&self) -> Option<(String, u16)> {
+        let outbounds = self.document.get("outbounds")?.as_array()?;
+        for o in outbounds {
+            for key in ["vnext", "servers"] {
+                if let Some(servers) = o.pointer(&format!("/settings/{key}")).and_then(Value::as_array) {
+                    for item in servers {
+                        let addr = item.get("address").and_then(Value::as_str);
+                        let port = item.get("port").and_then(Value::as_u64);
+                        if let (Some(a), Some(p)) = (addr, port) {
+                            if !a.is_empty() && p > 0 && p <= 65535 {
+                                return Some((a.to_string(), p as u16));
+                            }
+                        }
+                    }
+                }
+            }
+            let server = o.get("server").and_then(Value::as_str);
+            let port = o.get("server_port").and_then(Value::as_u64);
+            if let (Some(s), Some(p)) = (server, port) {
+                if !s.is_empty() && p > 0 && p <= 65535 {
+                    return Some((s.to_string(), p as u16));
+                }
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

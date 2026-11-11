@@ -545,7 +545,7 @@ impl Desktop {
         .padding([4, 0])
         .on_press(Message::Navigate(Page::Account))
         .style(m.text_button());
-        let active = matches!(self.page, Page::Account | Page::Family);
+        let active = matches!(self.page, Page::Account);
         let style = m.text_button();
         let account = expressive::control(
             account,

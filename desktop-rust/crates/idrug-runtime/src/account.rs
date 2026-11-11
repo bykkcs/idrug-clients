@@ -299,7 +299,7 @@ impl Account {
             ("X-Device-OS".into(), "Windows".into()),
             (
                 "User-Agent".into(),
-                "iDrugConnections/0.1 (Windows Native Rust)".into(),
+                "iDrugConnections/0.1 (Windows PC)".into(),
             ),
             ("X-iDrug-Capabilities".into(), "full-profiles-v1".into()),
             ("X-Ver-OS".into(), "10/11".into()),

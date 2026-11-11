@@ -73,11 +73,10 @@ pub fn public_profile(raw: &Value) -> Value {
             if n == 0 {
                 continue;
             }
-            if let Some(p) = v
-                .as_f64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                .filter(|p| p.is_finite() && *p >= 0.0)
-            {
+            let p = v.as_u64()
+                .or_else(|| v.as_f64().map(|f| f as u64))
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()));
+            if let Some(p) = p {
                 prices.insert(n.to_string(), json!(p));
             }
         }

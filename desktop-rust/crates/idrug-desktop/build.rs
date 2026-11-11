@@ -30,9 +30,9 @@ BEGIN
   BLOCK "040904B0"
   BEGIN
    VALUE "CompanyName", "iDRUG\0"
-   VALUE "FileDescription", "iDRUG Connections Rust\0"
+   VALUE "FileDescription", "iDRUG Connections\0"
    VALUE "FileVersion", "{version}\0"
-   VALUE "ProductName", "iDRUG Connections Rust\0"
+   VALUE "ProductName", "iDRUG Connections\0"
    VALUE "ProductVersion", "{version}\0"
   END
  END

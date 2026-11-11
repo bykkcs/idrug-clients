@@ -47,6 +47,14 @@ pub enum Profile {
     Json(ImportedProfile),
     Awg(AwgProfile),
 }
+impl Profile {
+    pub fn primary_endpoint(&self) -> Option<(String, u16)> {
+        match self {
+            Profile::Awg(awg) => Some((awg.host.clone(), awg.port)),
+            Profile::Json(json) => json.primary_endpoint(),
+        }
+    }
+}
 #[derive(Debug)]
 pub struct Batch {
     pub profiles: Vec<Profile>,

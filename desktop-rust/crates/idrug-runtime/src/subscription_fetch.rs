@@ -80,7 +80,7 @@ pub async fn fetch(url: &str, headers: BTreeMap<String, String>) -> Result<Vec<u
                     .map(|a| SocketAddr::new(a.ip(), port))
                     .collect::<Vec<_>>(),
             )
-            .user_agent("iDRUG Connections PC/2.0.2 (Rust; Windows PC)")
+            .user_agent("iDRUG Connections PC/2.0.2 (Windows PC)")
             .build()
             .map_err(|_| HttpError::Network)?;
         let mut request = client.get(url.clone());

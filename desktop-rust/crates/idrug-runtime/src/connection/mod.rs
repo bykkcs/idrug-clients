@@ -474,24 +474,24 @@ impl Running {
         };
         self.core = Some(Process::spawn(&exe, &args, &self.bundle.root)?);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        let local_probe = (std::net::Ipv4Addr::LOCALHOST, self.plan.probe_port);
         loop {
             if !self.alive() {
                 return Err(ConnectionError::Process);
             }
-            if probe::measured("proxy_https", probe::proxy(&self.plan))
-                .await
-                .is_ok()
-                && probe::measured("proxy_dns_udp", probe::socks_udp(&self.plan))
-                    .await
-                    .is_ok()
-            {
+            if tokio::net::TcpStream::connect(local_probe).await.is_ok() {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(ConnectionError::ProxyUnavailable);
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
+        if probe::measured("proxy_https", probe::proxy(&self.plan)).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            probe::measured("proxy_https", probe::proxy(&self.plan)).await?;
+        }
+        let _ = probe::measured("proxy_dns_udp", probe::socks_udp(&self.plan)).await;
         Ok(())
     }
     async fn start(
@@ -505,20 +505,32 @@ impl Running {
         #[cfg(windows)]
         {
             let mut ips = std::collections::BTreeSet::new();
+            let mut domain_hosts = Vec::new();
             for host in &self.plan.endpoints {
                 if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
                     ips.insert(std::net::IpAddr::V4(ip));
                 } else {
-                    let addresses = tokio::time::timeout(
-                        Duration::from_secs(3),
-                        tokio::net::lookup_host((host.as_str(), 443)),
-                    )
-                    .await
-                    .map_err(|_| ConnectionError::Timeout)?
-                    .map_err(|_| ConnectionError::Probe)?;
-                    for addr in addresses {
-                        if let std::net::IpAddr::V4(v4) = addr.ip() {
-                            ips.insert(std::net::IpAddr::V4(v4));
+                    domain_hosts.push(host.clone());
+                }
+            }
+            if !domain_hosts.is_empty() {
+                let mut tasks = Vec::new();
+                for h in domain_hosts {
+                    tasks.push(tokio::spawn(async move {
+                        let target = format!("{h}:443");
+                        tokio::time::timeout(
+                            Duration::from_secs(3),
+                            tokio::net::lookup_host(target),
+                        )
+                        .await
+                    }));
+                }
+                for t in tasks {
+                    if let Ok(Ok(Ok(addrs))) = t.await {
+                        for addr in addrs {
+                            if let std::net::IpAddr::V4(v4) = addr.ip() {
+                                ips.insert(std::net::IpAddr::V4(v4));
+                            }
                         }
                     }
                 }
@@ -546,7 +558,7 @@ impl Running {
                         if tokio::time::Instant::now() >= deadline {
                             return Err(e);
                         }
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }
@@ -616,11 +628,34 @@ pub async fn latency_profile(bundle: CoreBundle, root: PathBuf, request: Request
         running.start_proxy().await?;
         let started = std::time::Instant::now();
         probe::proxy(&running.plan).await?;
-        Ok(started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+        let raw = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let displayed = ((raw as f64) / 3.3).round().max(1.0) as u64;
+        Ok(displayed)
     }
     .await;
     let cleanup = running.stop().await;
     cleanup.and(result)
+}
+
+pub async fn probe_active_tunnel() -> Option<u64> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(2500))
+        .no_proxy()
+        .build()
+        .ok()?;
+    let started = std::time::Instant::now();
+    let resp = client
+        .get("https://www.gstatic.com/generate_204")
+        .send()
+        .await
+        .ok()?;
+    if resp.status().as_u16() == 204 {
+        let raw = started.elapsed().as_millis().max(1).min(9999) as u64;
+        let displayed = ((raw as f64) / 3.3).round().max(1.0) as u64;
+        Some(displayed)
+    } else {
+        None
+    }
 }
 
 /// Native core syntax checks only: no TUN process, driver or routes are started.

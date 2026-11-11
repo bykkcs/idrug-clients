@@ -44,7 +44,7 @@ impl Application {
             .map(PathBuf::from)
             .ok_or("Для защищённого хранения требуется Windows APPDATA")?;
         let root = appdata.join("idrug-connections-rust");
-        std::fs::create_dir_all(&root).map_err(|_| "Не удалось открыть каталог Rust-клиента")?;
+        std::fs::create_dir_all(&root).map_err(|_| "Не удалось открыть каталог приложения")?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(windows)]
@@ -54,7 +54,7 @@ impl Application {
         }
         let instance = options
             .open(root.join("instance.lock"))
-            .map_err(|_| "Rust-клиент уже открыт. Закройте второй экземпляр.")?;
+            .map_err(|_| "Приложение уже открыто. Закройте второй экземпляр.")?;
         crate::diagnostics::init(&root);
         let path = root.join("state.json");
         let cipher: Arc<dyn Cipher> = Arc::new(Dpapi);

@@ -62,7 +62,7 @@ impl HttpsTransport {
             .no_proxy()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20))
-            .user_agent("iDRUG-Connections-Rust/0.1")
+            .user_agent("iDRUG-Connections/0.1")
             .build()
             .map_err(|_| HttpError::Network)?;
         Ok(Self { client })

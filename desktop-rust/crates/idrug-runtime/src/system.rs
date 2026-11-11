@@ -72,7 +72,7 @@ pub fn set_startup(enabled: bool) -> Result<(), ApiError> {
             .encode_utf16()
             .chain(Some(0))
             .collect::<Vec<_>>();
-        let name = "iDRUG Connections Rust"
+        let name = "iDRUG Connections"
             .encode_utf16()
             .chain(Some(0))
             .collect::<Vec<_>>();

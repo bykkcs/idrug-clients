@@ -8,7 +8,7 @@ Exact upstream source: https://github.com/XTLS/Xray-core/tree/b26a91de4f3294e26a
 sing-box 1.14.2 (idrug-hardened-minimal): GNU General Public License v3+.
 Exact upstream source: https://github.com/SagerNet/sing-box/tree/af6e64c3b69e6132ebaee0e1a3d24e93903f6709
 Dependency locks and reproducible build instructions are supplied with the
-source release in desktop-rust/engine-build (engine-build/ inside this client source directory). GPL-3.0.txt and MPL-2.0.txt accompany
+source release in apps/windows/engine-build (engine-build/ inside this client source directory). GPL-3.0.txt and MPL-2.0.txt accompany
 this package. Complete corresponding source for these distributed builds is
 available through the support contact at https://idrug.pw, for at least three
 years from distribution, for no more than the reasonable physical delivery cost.

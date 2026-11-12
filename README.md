@@ -1,24 +1,45 @@
-# iDRUG Clients
+# iDRUG Connections
 
-Private source repository of the maintained Android and native Rust clients.
+Нативные VPN-клиенты iDRUG для Android, Windows и macOS в одном приватном репозитории.
+Общий продукт, отдельные платформенные приложения и единые правила разработки.
 
-| Directory | Client | Imported version |
-|---|---|---|
-| `android/` | Kotlin / Jetpack Compose | 2.0.94, versionCode 136 |
-| `desktop-rust/` | Rust / Iced, Windows 10/11 | 0.1.5 |
+| Приложение | Технологии | Исходники | Сборка | Выпуск |
+|---|---|---|---|---|
+| Android | Kotlin · Jetpack Compose | [apps/android](apps/android) | [Инструкция](apps/android/docs/BUILD.md) | [Проверки](apps/android/docs/RELEASE.md) |
+| Windows | Rust · Iced | [apps/windows](apps/windows) | [Инструкция](apps/windows/docs/BUILD.md) | [Проверки](apps/windows/docs/RELEASE.md) |
+| macOS | Swift · SwiftUI | [apps/macos](apps/macos) | [Инструкция](apps/macos/docs/BUILD.md) | [Проверки](apps/macos/docs/RELEASE.md) |
 
-Current working sources imported on 2026-11-11, including uncommitted changes. Original directories are preserved; historical Git mirrors are backed up separately. This repository starts with a clean source import to avoid importing old caches and credentials.
+## Начало работы
 
-## Android
+1. Выберите платформу и прочитайте её README и инструкцию сборки.
+2. Подготовьте локальный SDK и конфигурацию. Ключи подписи и токены в Git не добавляйте.
+3. Выполняйте команды из каталога соответствующего приложения.
 
-Read `android/README-PLAY.md` and `android/AGENTS.md`. Install the declared JDK/SDK/NDK. Set SDK paths locally and supply `ui/google-services.json` using the checked-in example. Signing credentials come from local environment/Gradle properties and are excluded. The required AmneziaWG AAR and Gradle wrapper JAR are included; native patches/build inputs are in `android/scripts/`.
+Версии берутся из файлов проектов, а не из этой таблицы. Публикация исходников не означает
+проверенный релиз: платформенные и VPN-проверки фиксируются отдельно.
 
-## Native Rust client
+## Организация
 
-Read `desktop-rust/README.md`, `CONTEXT.md` and `packaging/RUNNING.md`. Runtime contains no Electron, Chromium, Node.js or WebView. Preserve the owner-controlled real VPN testing restriction.
+```text
+apps/
+  android/                 Android-приложение
+  windows/                 Windows-приложение
+  macos/                   macOS-приложение
+  manifest.json            Каталог приложений
+docs/                     Общие правила и карта переноса
+tools/                    Проверки структуры
+.github/                  Шаблон pull request и CI
+```
 
-Compiled cores and local Windows toolchains are excluded. Existing reproducible engine builder, dependency locks, probe source and manifest are preserved in `desktop-rust/engine-build/`. That existing builder uses Node.js only at build time. For packaging, provide pinned binaries using `tools/package-windows.py --cores-dir ...` and the documented Windows packaging toolchain. Original machine-specific defaults remain unchanged during this source import.
+[Стандарт репозитория](docs/REPOSITORY.md) · [Разработка](CONTRIBUTING.md) ·
+[Безопасность](SECURITY.md) · [Карта старых путей](docs/MIGRATION.md)
 
-## Validation and exclusions
+## Проверка структуры
 
-Source hashes are compared with originals; Git integrity and staged whitespace are checked. A redacted Gitleaks scan is reviewed: known matches are synthetic test credentials/settings-key comparisons. This import is not a new Android/Windows build or VPN test. Private keys, Firebase deployment configuration, personal diagnostic reports, caches and compiled releases are excluded. Preserve third-party license notices; privacy does not change upstream licenses.
+```sh
+python3 tools/check-repository.py
+```
+
+Проверка не запускает VPN, не меняет сеть и не требует ключей.
+Лицензии платформ и сторонних компонентов сохранены рядом с исходниками;
+приватность репозитория не отменяет их условия.

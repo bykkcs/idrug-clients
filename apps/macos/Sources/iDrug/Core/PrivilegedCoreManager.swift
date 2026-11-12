@@ -32,7 +32,7 @@ public final class PrivilegedCoreManager: @unchecked Sendable {
             Bundle.main.resourceURL?.appendingPathComponent("cores/sing-box").path,
             Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/cores/sing-box").path,
             FileManager.default.currentDirectoryPath + "/Sources/iDrug/Resources/cores/sing-box",
-            FileManager.default.currentDirectoryPath + "/idrug-clients/idrug-macos/Sources/iDrug/Resources/cores/sing-box",
+            FileManager.default.currentDirectoryPath + "/idrug-clients/apps/macos/Sources/iDrug/Resources/cores/sing-box",
             "/tmp/singbox_build/sing-box",
             "/opt/homebrew/bin/sing-box",
             "/usr/local/bin/sing-box"

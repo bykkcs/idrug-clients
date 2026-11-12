@@ -1,5 +1,9 @@
 # iDRUG Connections for macOS
 
+> Сохранённый обзор до стандартизации репозитория. Актуальные инструкции —
+> в [README.md](README.md), [docs/BUILD.md](docs/BUILD.md) и [docs/RELEASE.md](docs/RELEASE.md).
+> Старые версии, пути и заявления о готовности требуют отдельной проверки.
+
 Нативный клиент **iDRUG Connections** для macOS (13.0+), полностью воссоздающий функционал, архитектуру, криптографическую логику и Material 3 интерфейс оригинального клиента `desktop-rust` (Windows).
 
 ---

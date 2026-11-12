@@ -34,4 +34,9 @@ local.properties
 Thumbs.db
 
 # User-local toolchain symlinks are never source artifacts
-/desktop-rust/toolchains
+/apps/windows/toolchains
+
+# Local macOS artifacts
+**/.build/
+**/.swiftpm/
+**/DerivedData/

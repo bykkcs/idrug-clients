@@ -1,5 +1,19 @@
 import Foundation
 
+public struct GeneratedConfigResult: @unchecked Sendable {
+    public let config: [String: Any]
+    public let primaryTag: String
+    public let substitutionNotice: String?
+    public let activeEndpoint: String?
+    
+    public init(config: [String: Any], primaryTag: String, substitutionNotice: String? = nil, activeEndpoint: String? = nil) {
+        self.config = config
+        self.primaryTag = primaryTag
+        self.substitutionNotice = substitutionNotice
+        self.activeEndpoint = activeEndpoint
+    }
+}
+
 public enum ConfigGenerator {
     public static func generateSingBoxConfig(
         profile: Profile,
@@ -7,8 +21,20 @@ public enum ConfigGenerator {
         port: UInt16 = 10808,
         libraryProfiles: [Profile]? = nil
     ) -> [String: Any]? {
+        return generateSingBoxConfigResult(profile: profile, policy: policy, port: port, libraryProfiles: libraryProfiles)?.config
+    }
+    
+    public static func generateSingBoxConfigResult(
+        profile: Profile,
+        policy: NetworkPolicy? = nil,
+        port: UInt16 = 10808,
+        libraryProfiles: [Profile]? = nil
+    ) -> GeneratedConfigResult? {
         var outbounds: [[String: Any]] = []
+        var endpoints: [[String: Any]] = []
         var primaryProxyTag: String = "proxy"
+        var substitutionNotice: String? = nil
+        var activeEndpoint: String? = nil
         
         let libProfiles = libraryProfiles ?? ProfileLibrary.shared.allProfiles()
         
@@ -40,6 +66,8 @@ public enum ConfigGenerator {
                 outbounds.append(urlTestOb)
                 outbounds.append(contentsOf: tcpObs)
                 primaryProxyTag = "auto-entry"
+                activeEndpoint = "auto-entry (\(tags.count) Reality нод)"
+                substitutionNotice = "Автобалансировщик sing-box urltest: пинг замеряется каждые 30с по нодам: \(tags.joined(separator: ", "))"
             }
         }
         
@@ -59,8 +87,14 @@ public enum ConfigGenerator {
                             let country = Presentation.countryCode(for: imp.summary.name)
                             let host = imp.primaryEndpoint()?.host ?? ""
                             if let appleOb = findMatchingAppleTcpRealityOutbound(country: country, host: host, from: libProfiles) {
+                                let appleTag = appleOb["tag"] as? String ?? "Apple Reality"
                                 outbounds.append(appleOb)
+                                primaryProxyTag = appleTag
+                                activeEndpoint = appleTag
+                                substitutionNotice = "Транспорт XHTTP не поддерживается sing-box на macOS. Подключение прозрачно переведено на совместимый Apple Reality endpoint: \(appleTag)"
                                 continue
+                            } else {
+                                substitutionNotice = "Внимание: Профиль использует транспорт XHTTP, который не поддерживается sing-box на macOS и может быть сброшен бэкендом."
                             }
                         }
                         
@@ -70,7 +104,14 @@ public enum ConfigGenerator {
                         }
                     }
                 }
+                
+                if activeEndpoint == nil {
+                    activeEndpoint = imp.summary.name
+                }
+                primaryProxyTag = outbounds.first(where: { ($0["tag"] as? String) != "direct" })?["tag"] as? String ?? "proxy"
+                
             case .awg(let awg):
+                // Parse AWG ini parameters and obfuscation settings (MAC-07)
                 var fields: [String: String] = [:]
                 for line in awg.ini.components(separatedBy: .newlines) {
                     let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -85,26 +126,37 @@ public enum ConfigGenerator {
                 let peerKey = fields["PublicKey"] ?? ""
                 let addr = fields["Address"] ?? "10.0.0.2/32"
                 
-                let wgOutbound: [String: Any] = [
+                let hasAwgObfuscation = fields["Jc"] != nil || fields["H1"] != nil || fields["S1"] != nil
+                if hasAwgObfuscation {
+                    substitutionNotice = "Внимание: Профиль содержит параметры обфускации AmneziaWG (Jc=\(fields["Jc"] ?? "0"), H1=\(fields["H1"] ?? "0")). Стандартный WireGuard endpoint sing-box 1.14 может блокироваться цензурой без нативного AmneziaWG ядра."
+                }
+                
+                // Sing-box 1.14+ compliant endpoints configuration (MAC-07 fix: WireGuard moved from outbounds to endpoints)
+                let wgEndpoint: [String: Any] = [
                     "type": "wireguard",
                     "tag": "proxy",
-                    "server": awg.host,
-                    "server_port": Int(awg.port),
-                    "local_address": [addr],
+                    "address": [addr],
                     "private_key": privateKey,
-                    "peer_public_key": peerKey
+                    "peers": [
+                        [
+                            "address": awg.host,
+                            "port": Int(awg.port),
+                            "public_key": peerKey,
+                            "allowed_ips": ["0.0.0.0/0"]
+                        ]
+                    ]
                 ]
-                outbounds.append(wgOutbound)
+                endpoints.append(wgEndpoint)
+                primaryProxyTag = "proxy"
+                activeEndpoint = awg.name
             }
-            
-            primaryProxyTag = outbounds.first(where: { ($0["tag"] as? String) != "direct" })?["tag"] as? String ?? "proxy"
         }
         
         if !outbounds.contains(where: { ($0["tag"] as? String) == "direct" }) {
             outbounds.append(["type": "direct", "tag": "direct"])
         }
         
-        guard !outbounds.isEmpty else { return nil }
+        guard !outbounds.isEmpty || !endpoints.isEmpty else { return nil }
         
         // Build routing rules and DNS rules
         let effectivePolicy = policy ?? NetworkPolicy()
@@ -162,7 +214,6 @@ public enum ConfigGenerator {
         switch effectivePolicy.splitMode {
         case .only:
             // "VPN только для выбранных приложений"
-            // Route selected apps through VPN, all other apps through direct
             if !cleanApps.isEmpty {
                 routeRules.append([
                     "process_name": cleanApps,
@@ -179,7 +230,6 @@ public enum ConfigGenerator {
             
         case .exclude:
             // "Кроме выбранных приложений"
-            // Route selected apps directly, all other apps through VPN
             if !cleanApps.isEmpty {
                 routeRules.append([
                     "process_name": cleanApps,
@@ -200,7 +250,7 @@ public enum ConfigGenerator {
             dnsFinal = "dns-remote"
         }
         
-        let config: [String: Any] = [
+        var config: [String: Any] = [
             "log": [
                 "level": "warn"
             ],
@@ -247,7 +297,16 @@ public enum ConfigGenerator {
             ]
         ]
         
-        return config
+        if !endpoints.isEmpty {
+            config["endpoints"] = endpoints
+        }
+        
+        return GeneratedConfigResult(
+            config: config,
+            primaryTag: primaryProxyTag,
+            substitutionNotice: substitutionNotice,
+            activeEndpoint: activeEndpoint
+        )
     }
     
     // MARK: - Outbound Conversion Helpers
@@ -258,7 +317,7 @@ public enum ConfigGenerator {
         // Sing-box format outbound
         if let type = ob["type"] as? String {
             // Skip legacy special outbounds in sing-box 1.14+
-            if type == "block" || type == "dns" { return nil }
+            if type == "block" || type == "dns" || type == "wireguard" { return nil }
             return ob
         }
         

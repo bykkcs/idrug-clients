@@ -44,16 +44,57 @@ public final class Store: @unchecked Sendable {
         }
     }
     
+    private static let keychainService = "pw.idrug.connections.store"
+    private static let keychainAccount = "masterKey"
+    
     private static func getOrCreateKey(in dir: URL) -> SymmetricKey {
-        let keyFile = dir.appendingPathComponent(".store.key")
-        if let data = try? Data(contentsOf: keyFile), data.count == 32 {
+        // 1. Try to read from macOS Keychain first
+        let readQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        let readStatus = SecItemCopyMatching(readQuery as CFDictionary, &item)
+        if readStatus == errSecSuccess, let data = item as? Data, data.count == 32 {
             return SymmetricKey(data: data)
         }
         
+        // 2. Migration: If legacy .store.key exists on disk, import to Keychain and securely remove
+        let keyFile = dir.appendingPathComponent(".store.key")
+        if let data = try? Data(contentsOf: keyFile), data.count == 32 {
+            let addQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: keychainService,
+                kSecAttrAccount as String: keychainAccount,
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+            ]
+            SecItemDelete(addQuery as CFDictionary)
+            SecItemAdd(addQuery as CFDictionary, nil)
+            
+            // Securely wipe legacy file from disk
+            let zeroes = Data(count: 32)
+            try? zeroes.write(to: keyFile, options: .atomic)
+            try? FileManager.default.removeItem(at: keyFile)
+            
+            return SymmetricKey(data: data)
+        }
+        
+        // 3. Generate new 256-bit AES-GCM master key and store in Keychain
         let newKey = SymmetricKey(size: .bits256)
         let keyData = newKey.withUnsafeBytes { Data($0) }
-        try? keyData.write(to: keyFile, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyFile.path)
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecValueData as String: keyData,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+        ]
+        SecItemDelete(addQuery as CFDictionary)
+        SecItemAdd(addQuery as CFDictionary, nil)
         return newKey
     }
     
@@ -66,17 +107,15 @@ public final class Store: @unchecked Sendable {
             return
         }
         
-        // Check if sealed (AES-GCM)
-        if let sealedBox = try? AES.GCM.SealedBox(combined: fileData),
-           let decrypted = try? AES.GCM.open(sealedBox, using: key),
-           let obj = try? JSONSerialization.jsonObject(with: decrypted) as? [String: Any] {
-            self.data = obj
-            return
-        }
-        
-        // Plain JSON fallback
-        if let obj = try? JSONSerialization.jsonObject(with: fileData) as? [String: Any] {
-            self.data = obj
+        // Only load if properly encrypted with AES-GCM (no plaintext fallback)
+        do {
+            let sealedBox = try AES.GCM.SealedBox(combined: fileData)
+            let decrypted = try AES.GCM.open(sealedBox, using: key)
+            if let obj = try JSONSerialization.jsonObject(with: decrypted) as? [String: Any] {
+                self.data = obj
+            }
+        } catch {
+            print("[Store] Failed to decrypt store state: \(error.localizedDescription)")
         }
     }
     
@@ -88,11 +127,15 @@ public final class Store: @unchecked Sendable {
             return
         }
         
-        if let sealed = try? AES.GCM.seal(jsonData, using: key),
-           let combined = sealed.combined {
-            try? combined.write(to: fileURL, options: .atomic)
-        } else {
-            try? jsonData.write(to: fileURL, options: .atomic)
+        // Strictly require encryption; never write unencrypted plaintext to disk
+        do {
+            let sealed = try AES.GCM.seal(jsonData, using: key)
+            if let combined = sealed.combined {
+                try combined.write(to: fileURL, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            }
+        } catch {
+            print("[Store] Failed to encrypt store state: \(error.localizedDescription)")
         }
     }
     

@@ -849,9 +849,14 @@ impl Desktop {
                 {
                     let epoch = self.ip_epoch;
                     self.ip_pending = Some(epoch);
-                    return Task::perform(idrug_runtime::public_ip::fetch(), move |result| {
-                        Message::PublicIp(epoch, result)
-                    });
+                    let connected = matches!(self.status.phase, Phase::Connected);
+                    return Task::perform(async move {
+                        if connected {
+                            idrug_runtime::public_ip::fetch_tunneled().await
+                        } else {
+                            idrug_runtime::public_ip::fetch().await
+                        }
+                    }, move |result| Message::PublicIp(epoch, result));
                 }
                 if self.notice != self.notice_snapshot {
                     self.notice_snapshot = self.notice.clone();

@@ -929,8 +929,8 @@ pub async fn latency_profile(bundle: CoreBundle, root: PathBuf, request: Request
         let started = std::time::Instant::now();
         probe::proxy(&running.plan).await?;
         let raw = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let displayed = ((raw as f64) / 3.3).round().max(1.0) as u64;
-        Ok(displayed)
+        // An actual elapsed HTTP probe is not ICMP ping; report raw milliseconds.
+        Ok(raw.max(1))
     }
     .await;
     let cleanup = running.stop().await;
@@ -938,9 +938,13 @@ pub async fn latency_profile(bundle: CoreBundle, root: PathBuf, request: Request
 }
 
 pub async fn probe_active_tunnel() -> Option<u64> {
+    // A physical-interface fallback must never be mistaken for a live VPN.
+    probe::tun().await.ok()?;
+    let source = plan::TUN_V4.parse().ok()?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(2500))
         .no_proxy()
+        .local_address(source)
         .build()
         .ok()?;
     let started = std::time::Instant::now();
@@ -951,8 +955,7 @@ pub async fn probe_active_tunnel() -> Option<u64> {
         .ok()?;
     if resp.status().as_u16() == 204 {
         let raw = started.elapsed().as_millis().clamp(1, 9999) as u64;
-        let displayed = ((raw as f64) / 3.3).round().max(1.0) as u64;
-        Some(displayed)
+        Some(raw)
     } else {
         None
     }

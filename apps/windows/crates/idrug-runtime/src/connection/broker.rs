@@ -428,10 +428,22 @@ async fn serve(name: &str, parent_pid: u32, parent: Handle) -> Result<()> {
     {
         return Err(ConnectionError::Broker);
     }
-    let _lock = GlobalLock::acquire()?;
+    let lock = GlobalLock::acquire();
+    if let Err(error) = &lock {
+        let _ = send(&mut pipe, &Reply::from_result(&Err(*error))).await;
+    }
+    let _lock = lock?;
+    // Verify privileged binaries before acknowledging broker readiness.
+    // Previously a missing core surfaced as a misleading UAC/IPC failure.
+    let bundle = CoreBundle::discover().and_then(|bundle| {
+        bundle.verify()?;
+        Ok(bundle)
+    });
+    if let Err(error) = &bundle {
+        let _ = send(&mut pipe, &Reply::from_result(&Err(*error))).await;
+    }
+    let source_bundle = bundle?;
     send(&mut pipe, &Reply::success()).await?;
-    let source_bundle = CoreBundle::discover()?;
-    source_bundle.verify()?;
     let mut active: Option<(super::bundle::WorkDir, Process)> = None;
     let result = loop {
         if unsafe { WaitForSingleObject(parent.0 as HANDLE, 0) } != WAIT_TIMEOUT {

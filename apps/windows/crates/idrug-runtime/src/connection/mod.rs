@@ -31,7 +31,8 @@ use thiserror::Error;
 use tokio::sync::watch;
 
 type Result<T> = std::result::Result<T, ConnectionError>;
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConnectionError {
     #[error("Некорректная или неподдерживаемая конфигурация")]
     Config,
@@ -445,16 +446,47 @@ async fn run(
                 None,
                 None,
             );
+            // Keep the same verified elevated broker across AWG/VLESS switches
+            // and data-path recovery. Stop its TUN first, then replace the core.
+            #[cfg(windows)]
+            if intent.request.is_some() && previous.pending_broker.is_none() {
+                if let Some(mut candidate) = previous.tun.take() {
+                    match candidate.stop().await {
+                        Ok(()) => reusable_broker = Some(candidate),
+                        Err(_) => {
+                            previous.tun = Some(candidate);
+                        }
+                    }
+                }
+            }
             if let Err(e) = previous.stop().await {
                 crate::diagnostics::event(
-                    "warn",
+                    "error",
                     "connection",
                     "previous_stop_failed",
                     serde_json::json!({"error": e.to_string()}),
                 );
+                #[cfg(windows)]
+                {
+                    reusable_broker = None;
+                }
+                // Fail closed on uncertain cleanup; do not overlap TUN owners.
+                publish(
+                    &status,
+                    intent.generation,
+                    Phase::Failed,
+                    attempts,
+                    Some(ConnectionError::Cleanup),
+                    None,
+                );
+                if intents.changed().await.is_err() {
+                    return;
+                }
+                attempts = 0;
+                continue;
             }
             #[cfg(windows)]
-            {
+            if intent.request.is_none() {
                 reusable_broker = None;
             }
             if attempts > 0 && intent.request.is_some() {
@@ -521,15 +553,21 @@ async fn run(
         };
         #[cfg(windows)]
         {
-            current.tun = reusable_broker.clone();
+            current.tun = reusable_broker.take();
         }
         let result = tokio::select! {
             biased;
             change = intents.changed() => {
-                let _ = current.stop().await;
-                #[cfg(windows)]
-                {
-                    reusable_broker = None;
+                if current.stop().await.is_err() {
+                    publish(
+                        &status,
+                        intents.borrow().generation,
+                        Phase::Failed,
+                        attempts,
+                        Some(ConnectionError::Cleanup),
+                        None,
+                    );
+                    return;
                 }
                 if change.is_err() { return; }
                 attempts = 0;
@@ -537,14 +575,6 @@ async fn run(
             },
             result = current.start(&status, intent.generation, attempts) => result
         };
-        #[cfg(windows)]
-        {
-            if result.is_ok() {
-                reusable_broker = current.tun.clone();
-            } else {
-                reusable_broker = None;
-            }
-        }
         if intents.borrow().generation != intent.generation {
             attempts = 0;
             running = Some(current);
@@ -562,7 +592,7 @@ async fn run(
             Err(error) => {
                 if let Err(cleanup_err) = current.stop().await {
                     crate::diagnostics::event(
-                        "warn",
+                        "error",
                         "connection",
                         "cleanup_after_start_failed",
                         serde_json::json!({
@@ -570,8 +600,23 @@ async fn run(
                             "original_error": error.to_string()
                         }),
                     );
+                    publish(
+                        &status,
+                        intent.generation,
+                        Phase::Failed,
+                        attempts,
+                        Some(ConnectionError::Cleanup),
+                        None,
+                    );
+                    if intents.changed().await.is_err() {
+                        return;
+                    }
+                    attempts = 0;
+                    continue;
                 }
-                // Integrity/policy/UAC/TUN failures require explicit user action.
+                // Do not repeat cancelled UAC, bad imports or integrity failures.
+                // Transient TUN/verification timeouts are safe to retry after
+                // confirmed cleanup, with exponential backoff.
                 if matches!(
                     error,
                     ConnectionError::Integrity
@@ -580,8 +625,7 @@ async fn run(
                         | ConnectionError::Broker
                         | ConnectionError::WindowsRequired
                         | ConnectionError::Busy
-                        | ConnectionError::TunUnavailable
-                        | ConnectionError::Timeout
+                        | ConnectionError::Cleanup
                 ) {
                     publish(
                         &status,
@@ -899,7 +943,7 @@ impl Running {
                         if tokio::time::Instant::now() >= deadline {
                             return Err(e);
                         }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        tokio::time::sleep(Duration::from_millis(350)).await;
                     }
                     Err(_) => return Err(ConnectionError::Timeout),
                 }
@@ -996,7 +1040,7 @@ impl Running {
         }
         #[cfg(windows)]
         if let Some(mut tun) = self.tun.take() {
-            let _ = tun.stop().await;
+            failed |= tun.stop().await.is_err();
         }
         if let Some(mut core) = self.core.take() {
             failed |= core.stop().await.is_err();

@@ -1519,16 +1519,19 @@ impl Desktop {
                 self.import_task = None;
                 if let Some(app) = self.app.clone() {
                     return Task::perform(
-                        async move { app.connection.disconnect().await.map_err(|e| e.to_string()) },
-                        Message::Closed,
+                        async move {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(1500),
+                                app.connection.disconnect(),
+                            )
+                            .await;
+                        },
+                        |_| Message::Closed(Ok(())),
                     );
                 }
                 return iced::exit();
             }
-            Message::Closed(Ok(())) => return iced::exit(),
-            Message::Closed(Err(e)) => {
-                self.notify_error(&format!("Не удалось подтвердить отключение: {e}"));
-            }
+            Message::Closed(_) => return iced::exit(),
             Message::VisualReady => {
                 if self.animate_fixture {
                     self.status.phase = Phase::Verifying;

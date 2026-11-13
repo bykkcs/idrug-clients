@@ -445,16 +445,17 @@ async fn run(
                 None,
                 None,
             );
-            if previous.stop().await.is_err() {
-                publish(
-                    &status,
-                    intent.generation,
-                    Phase::Failed,
-                    attempts,
-                    Some(ConnectionError::Cleanup),
-                    None,
+            if let Err(e) = previous.stop().await {
+                crate::diagnostics::event(
+                    "warn",
+                    "connection",
+                    "previous_stop_failed",
+                    serde_json::json!({"error": e.to_string()}),
                 );
-                return;
+            }
+            #[cfg(windows)]
+            {
+                reusable_broker = None;
             }
             if attempts > 0 && intent.request.is_some() {
                 publish(
@@ -522,11 +523,27 @@ async fn run(
         {
             current.tun = reusable_broker.clone();
         }
-        let result = tokio::select! { biased; change=intents.changed()=>{if current.stop().await.is_err(){publish(&status,intents.borrow().generation,Phase::Failed,attempts,Some(ConnectionError::Cleanup),None);return;}
-        if change.is_err(){return;}attempts=0;continue;}, result=current.start(&status,intent.generation,attempts)=>result};
+        let result = tokio::select! {
+            biased;
+            change = intents.changed() => {
+                let _ = current.stop().await;
+                #[cfg(windows)]
+                {
+                    reusable_broker = None;
+                }
+                if change.is_err() { return; }
+                attempts = 0;
+                continue;
+            },
+            result = current.start(&status, intent.generation, attempts) => result
+        };
         #[cfg(windows)]
         {
-            reusable_broker = current.tun.clone();
+            if result.is_ok() {
+                reusable_broker = current.tun.clone();
+            } else {
+                reusable_broker = None;
+            }
         }
         if intents.borrow().generation != intent.generation {
             attempts = 0;
@@ -543,18 +560,18 @@ async fn run(
                 Some(evidence),
             ),
             Err(error) => {
-                if current.stop().await.is_err() {
-                    publish(
-                        &status,
-                        intent.generation,
-                        Phase::Failed,
-                        attempts,
-                        Some(ConnectionError::Cleanup),
-                        None,
+                if let Err(cleanup_err) = current.stop().await {
+                    crate::diagnostics::event(
+                        "warn",
+                        "connection",
+                        "cleanup_after_start_failed",
+                        serde_json::json!({
+                            "cleanup_error": cleanup_err.to_string(),
+                            "original_error": error.to_string()
+                        }),
                     );
-                    return;
                 }
-                // Integrity/policy/UAC failures require explicit user action.
+                // Integrity/policy/UAC/TUN failures require explicit user action.
                 if matches!(
                     error,
                     ConnectionError::Integrity
@@ -563,6 +580,8 @@ async fn run(
                         | ConnectionError::Broker
                         | ConnectionError::WindowsRequired
                         | ConnectionError::Busy
+                        | ConnectionError::TunUnavailable
+                        | ConnectionError::Timeout
                 ) {
                     publish(
                         &status,
@@ -849,9 +868,15 @@ impl Running {
             }
             let spec = self.plan.tun_spec(ips.into_iter().collect());
             self.active_spec = Some(spec.clone());
+            let mut configured = false;
             if let Some(client) = &mut self.tun {
-                client.configure(spec).await?;
-            } else {
+                if client.ping().await.is_ok() && client.configure(spec.clone()).await.is_ok() {
+                    configured = true;
+                } else {
+                    self.tun = None;
+                }
+            }
+            if !configured {
                 self.pending_broker = Some(tokio::spawn(broker::Client::start(spec)));
                 let result = self
                     .pending_broker
@@ -862,7 +887,7 @@ impl Running {
                 self.pending_broker = None;
                 self.tun = Some(result?);
             }
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
             loop {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
@@ -971,7 +996,7 @@ impl Running {
         }
         #[cfg(windows)]
         if let Some(mut tun) = self.tun.take() {
-            failed |= tun.stop().await.is_err();
+            let _ = tun.stop().await;
         }
         if let Some(mut core) = self.core.take() {
             failed |= core.stop().await.is_err();

@@ -1,20 +1,9 @@
 use super::{ConnectionError, Result};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     io::Read,
     path::{Path, PathBuf},
-    sync::RwLock,
-    time::SystemTime,
 };
-
-#[derive(Clone, Copy)]
-struct CachedMetadata {
-    len: u64,
-    modified: SystemTime,
-}
-
-static VERIFIED_CACHE: RwLock<Option<HashMap<PathBuf, CachedMetadata>>> = RwLock::new(None);
 
 #[derive(Clone, Debug)]
 pub struct CoreBundle {
@@ -69,20 +58,8 @@ fn verify_file(path: &Path, expected: &str) -> Result<()> {
     {
         return Err(ConnectionError::Integrity);
     }
-    let metadata = std::fs::metadata(path).map_err(|_| ConnectionError::Integrity)?;
-    let len = metadata.len();
-    let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-
-    if let Ok(guard) = VERIFIED_CACHE.read() {
-        if let Some(cache) = guard.as_ref() {
-            if let Some(cached) = cache.get(path) {
-                if cached.len == len && cached.modified == modified {
-                    return Ok(());
-                }
-            }
-        }
-    }
-
+    // The bundle is an executable trust boundary. Matching size and mtime do
+    // not prove unchanged bytes, even after an earlier successful verification.
     let mut file = std::fs::File::open(path).map_err(|_| ConnectionError::Integrity)?;
     let mut hash = Sha256::new();
     let mut buf = [0; 65536];
@@ -98,11 +75,32 @@ fn verify_file(path: &Path, expected: &str) -> Result<()> {
     if format!("{:x}", hash.finalize()) != expected {
         return Err(ConnectionError::Integrity);
     }
-    if let Ok(mut guard) = VERIFIED_CACHE.write() {
-        let cache = guard.get_or_insert_with(HashMap::new);
-        cache.insert(path.to_path_buf(), CachedMetadata { len, modified });
-    }
     Ok(())
+}
+
+/// Check that the exact bytes match, regardless of file size or timestamps.
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn same_size_modified_executable_does_not_pass() {
+        let root = std::env::temp_dir().join(format!("idrug-core-integrity-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("core.bin");
+        std::fs::write(&path, b"original").unwrap();
+        let expected = format!("{:x}", Sha256::digest(b"original"));
+        assert!(verify_file(&path, &expected).is_ok());
+        // Same byte length: metadata-based caches incorrectly accepted this.
+        let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+        file.write_all(b"tampered").unwrap();
+        file.sync_all().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 8);
+        assert!(verify_file(&path, &expected).is_err());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&root);
+    }
 }
 
 pub(crate) struct WorkDir {

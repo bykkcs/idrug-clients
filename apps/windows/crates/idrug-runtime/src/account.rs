@@ -290,9 +290,7 @@ impl Account {
     pub(crate) fn read_device_headers(
         store: &Arc<std::sync::Mutex<crate::store::Store>>,
     ) -> Result<BTreeMap<String, String>, ApiError> {
-        let s = store
-            .lock()
-            .map_err(|_| ApiError::IdentityUnavailable)?;
+        let s = store.lock().map_err(|_| ApiError::IdentityUnavailable)?;
         let id = s
             .get("deviceId")
             .and_then(|v| v.as_str().map(str::to_owned))

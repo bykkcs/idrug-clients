@@ -161,6 +161,22 @@ fn routes() -> Result<Vec<Route>> {
         })
         .collect())
 }
+/// Observe readiness independently of the routing policy. This is the prerequisite
+/// for acknowledging an elevated TUN start; traffic checks remain separate.
+pub(crate) fn tun_ready() -> Result<bool> {
+    let (adapters, _) = snapshot()?;
+    Ok(tun_ready_snapshot(&adapters))
+}
+
+fn tun_ready_snapshot(adapters: &[Adapter]) -> bool {
+    let Ok(ip) = TUN_V4.parse::<IpAddr>() else {
+        return false;
+    };
+    adapters
+        .iter()
+        .any(|a| a.name == TUN_NAME && a.up && a.addresses.contains(&ip))
+}
+
 pub(crate) fn verify() -> Result<(bool, bool)> {
     let (adapters, _) = snapshot()?;
     verify_snapshot(&adapters, best_interface)
@@ -243,6 +259,21 @@ mod tests {
         );
         assert!(verify_snapshot(&adapters, |_| Ok(7)).is_err());
     }
+    #[test]
+    fn readiness_requires_live_named_adapter_and_expected_address() {
+        let a = adapter();
+        assert!(tun_ready_snapshot(&[a.clone()]));
+        let mut down = a.clone();
+        down.up = false;
+        assert!(!tun_ready_snapshot(&[down]));
+        let mut wrong = a.clone();
+        wrong.addresses.clear();
+        assert!(!tun_ready_snapshot(&[wrong]));
+        let mut other = a;
+        other.name = "Foreign VPN".into();
+        assert!(!tun_ready_snapshot(&[other]));
+    }
+
     #[test]
     fn matching_route_does_not_hide_wrong_or_inactive_adapter() {
         let mut a = adapter();

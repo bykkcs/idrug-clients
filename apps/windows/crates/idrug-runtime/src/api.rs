@@ -27,6 +27,11 @@ pub enum ApiError {
     Transport(#[from] HttpError),
 }
 
+struct RawOptions<'a> {
+    limit: usize,
+    extra_headers: Option<&'a BTreeMap<String, String>>,
+}
+
 #[derive(Clone)]
 pub struct Api {
     pub(crate) session: Session,
@@ -55,8 +60,7 @@ impl Api {
         body: Option<Vec<u8>>,
         content_type: &str,
         identity: &Identity,
-        limit: usize,
-        extra_headers: Option<&BTreeMap<String, String>>,
+        options: RawOptions<'_>,
     ) -> Result<Response, HttpError> {
         if !path.starts_with('/') || path.starts_with("//") {
             return Err(HttpError::InvalidUrl);
@@ -75,7 +79,7 @@ impl Api {
                 headers.insert(k.clone(), v.clone());
             }
         }
-        if let Some(extra) = extra_headers {
+        if let Some(extra) = options.extra_headers {
             for (k, v) in extra.iter() {
                 headers.insert(k.clone(), v.clone());
             }
@@ -90,7 +94,7 @@ impl Api {
                 headers,
                 body,
                 timeout: Duration::from_secs(20),
-                limit,
+                limit: options.limit,
             })
             .await
     }
@@ -156,8 +160,10 @@ impl Api {
                     body.clone(),
                     content_type,
                     &identity,
-                    MAX_RESPONSE,
-                    extra_headers,
+                    RawOptions {
+                        limit: MAX_RESPONSE,
+                        extra_headers,
+                    },
                 )
                 .await;
             if !self.session.current(&identity) {
@@ -205,8 +211,10 @@ impl Api {
                     None,
                     "",
                     identity,
-                    64 * 1024,
-                    None,
+                    RawOptions {
+                        limit: 64 * 1024,
+                        extra_headers: None,
+                    },
                 )
                 .await;
             if !self.session.current(identity) {
@@ -338,8 +346,10 @@ impl Api {
                 None,
                 "",
                 &identity,
-                MAX_RESPONSE,
-                None,
+                RawOptions {
+                    limit: MAX_RESPONSE,
+                    extra_headers: None,
+                },
             )
             .await?;
         if self.session.epoch() != expected_epoch {
@@ -410,8 +420,10 @@ impl Api {
                 None,
                 "",
                 &identity,
-                MAX_RESPONSE,
-                None,
+                RawOptions {
+                    limit: MAX_RESPONSE,
+                    extra_headers: None,
+                },
             )
             .await
         {

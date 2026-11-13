@@ -323,22 +323,7 @@ impl Account {
                 let accepted=tokio::select!{result=listener.accept()=>result,_=tokio::time::sleep(Duration::from_millis(500))=>continue};
                 let (mut socket,_)=accepted.map_err(|_|ApiError::IdentityUnavailable)?;
                 let request = tokio::time::timeout(Duration::from_secs(4), async {
-                    let mut bytes = vec![];
-                    let mut b = [0; 2048];
-                    while bytes.len() <= 32768 {
-                        let n = socket
-                            .read(&mut b)
-                            .await
-                            .map_err(|_| ApiError::InvalidResponse)?;
-                        if n == 0 {
-                            break;
-                        }
-                        bytes.extend_from_slice(&b[..n]);
-                        if bytes.ends_with(b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    Ok::<_, ApiError>(bytes)
+                    read_callback(&mut socket).await
                 })
                 .await;
                 let grant = request
@@ -365,5 +350,52 @@ impl Account {
         })
         .await
         .map_err(|_| ApiError::IdentityUnavailable)?
+    }
+}
+
+async fn read_callback<R: tokio::io::AsyncRead + Unpin>(
+    socket: &mut R,
+) -> Result<Vec<u8>, ApiError> {
+    const LIMIT: usize = 32768;
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 2048];
+    while bytes.len() < LIMIT {
+        let remaining = (LIMIT - bytes.len()).min(buffer.len());
+        let count = socket
+            .read(&mut buffer[..remaining])
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+        if bytes.ends_with(b"\r\n\r\n") {
+            return Ok(bytes);
+        }
+    }
+    Err(ApiError::InvalidResponse)
+}
+#[cfg(test)]
+mod callback_read_tests {
+    use super::*;
+    #[tokio::test]
+    async fn oversized_unterminated_callback_is_rejected_at_limit() {
+        let payload = vec![b'x'; 40000];
+        let mut input = payload.as_slice();
+        assert!(matches!(
+            read_callback(&mut input).await,
+            Err(ApiError::InvalidResponse)
+        ));
+        assert_eq!(input.len(), 40000 - 32768);
+    }
+    #[tokio::test]
+    async fn complete_callback_at_limit_is_accepted_and_eof_is_rejected() {
+        let mut payload = vec![b'x'; 32764];
+        payload.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(
+            read_callback(&mut payload.as_slice()).await.unwrap().len(),
+            32768
+        );
+        assert!(read_callback(&mut &b"GET /auth"[..]).await.is_err());
     }
 }

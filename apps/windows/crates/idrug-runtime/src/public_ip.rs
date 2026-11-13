@@ -1,40 +1,30 @@
-//! Public egress address through the current OS route, never a configured server address.
+//! IP observed by ipify, not a configured server address or universal split-route exit.
 use std::{net::IpAddr, time::Duration};
 
+pub(crate) const IPIFY_HOST: &str = "api.ipify.org";
+const IPIFY_URL: &str = "https://api.ipify.org?format=json";
+const MAX_BODY: usize = 1024;
+
+/// Disconnected-state IP through the current OS route.
 pub async fn fetch() -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|_| "Не удалось определить IP")?;
-    let mut response = client
-        .get("https://api.ipify.org?format=json")
-        .send()
-        .await
-        .map_err(|_| "Не удалось определить IP")?
-        .error_for_status()
-        .map_err(|_| "Не удалось определить IP")?;
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "Не удалось определить IP")?
-    {
-        if body.len() + chunk.len() > 1024 {
-            return Err("Некорректный ответ ipify".into());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    parse(&body).ok_or_else(|| "Некорректный ответ ipify".into())
+    fetch_from(None).await
 }
-/// The connected-state IP probe is source-bound to the iDRUG TUN.
-/// It must fail instead of falling back to the physical interface.
+
+/// Connected-state IP, source-bound to the IPv4 TUN. There is no unbound retry.
+/// TunSpec routes this TLS/SNI destination through the ordinary profile inbound,
+/// not the special health inbound. Explicit imported DIRECT rules still apply.
+/// With split routing, other applications/destinations can observe a different IP.
 pub async fn fetch_tunneled() -> Result<String, String> {
+    crate::connection::require_tun_route()
+        .await
+        .map_err(|_| "Маршрут VPN недоступен")?;
     let source: IpAddr = crate::connection::plan::TUN_V4
         .parse()
         .map_err(|_| "Некорректный адрес TUN")?;
+    fetch_from(Some(source)).await
+}
+
+async fn fetch_from(source: Option<IpAddr>) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .https_only(true)
         .no_proxy()
@@ -42,44 +32,45 @@ pub async fn fetch_tunneled() -> Result<String, String> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
-        .map_err(|_| "Не удалось проверить IP через VPN")?;
+        .map_err(|_| "Не удалось определить IP")?;
     let mut response = client
-        .get("https://1.1.1.1/cdn-cgi/trace")
+        .get(IPIFY_URL)
         .send()
         .await
-        .map_err(|_| "VPN не передаёт HTTPS-трафик")?
+        .map_err(|_| "Не удалось проверить IP через ipify")?
         .error_for_status()
-        .map_err(|_| "VPN не передаёт HTTPS-трафик")?;
+        .map_err(|_| "Сервис ipify недоступен")?;
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "Ошибка проверки IP через VPN")? {
-        if body.len().saturating_add(chunk.len()) > 4096 {
-            return Err("Некорректный ответ проверки VPN".into());
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Не удалось определить IP")?
+    {
+        if chunk.len() > MAX_BODY.saturating_sub(body.len()) {
+            return Err("Некорректный ответ ipify".into());
         }
         body.extend_from_slice(&chunk);
     }
-    parse_trace(&body).ok_or_else(|| "Некорректный ответ проверки VPN".into())
+    parse(&body).ok_or_else(|| "Некорректный ответ ipify".into())
 }
-fn parse_trace(body: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(body).ok()?;
-    let mut ips = text.lines().filter_map(|line| line.strip_prefix("ip="));
-    let parsed = ips.next()?.parse::<IpAddr>().ok()?.to_string();
-    if ips.next().is_some() { return None; }
-    Some(parsed)
-}
+
 fn parse(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     Some(value["ip"].as_str()?.parse::<IpAddr>().ok()?.to_string())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn parses_source_bound_trace_strictly() {
-        assert_eq!(parse_trace(b"fl=eu\nip=203.0.113.7\n").as_deref(), Some("203.0.113.7"));
-        assert_eq!(parse_trace(b"ip=2001:db8::1\n").as_deref(), Some("2001:db8::1"));
-        assert!(parse_trace(b"ip=invalid\n").is_none());
-        assert!(parse_trace(b"ip=203.0.113.7\nip=203.0.113.8\n").is_none());
+    fn endpoint_matches_the_narrow_tun_route() {
+        let url = url::Url::parse(IPIFY_URL).unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.host_str(), Some(IPIFY_HOST));
+        assert_eq!(url.port_or_known_default(), Some(443));
     }
+
     #[test]
     fn accepts_only_an_ip_address() {
         assert_eq!(
@@ -92,5 +83,6 @@ mod tests {
         );
         assert!(parse(br#"{"ip":"<html>error</html>"}"#).is_none());
         assert!(parse(br#"{"error":"rate limited"}"#).is_none());
+        assert!(parse(b"ip=203.0.113.7\n").is_none());
     }
 }

@@ -1,0 +1,29 @@
+name: Rust client checks
+on:
+  push:
+    branches: [main]
+    paths: ['apps/windows/**', '.github/workflows/rust.yml']
+  pull_request:
+    paths: ['apps/windows/**', '.github/workflows/rust.yml']
+permissions:
+  contents: read
+concurrency:
+  group: rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  offline-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: apps/windows
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Prepare Rust tooling
+        run: rustup component add rustfmt clippy
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Lint all targets
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Offline fixture and unit tests (no VPN)
+        run: cargo test --workspace --locked

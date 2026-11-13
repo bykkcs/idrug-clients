@@ -226,9 +226,8 @@ pub(crate) async fn socks_udp(plan: &Plan) -> Result<()> {
 async fn socks_udp_at(port: u16, username: &str, password: &str) -> Result<()> {
     let deadline = Instant::now() + DNS_TIMEOUT;
     tokio::time::timeout_at(deadline, async {
-        if username.len() > 255 || password.len() > 255 {
-            return Err(ConnectionError::Probe);
-        }
+        let username_len = u8::try_from(username.len()).map_err(|_| ConnectionError::Probe)?;
+        let password_len = u8::try_from(password.len()).map_err(|_| ConnectionError::Probe)?;
         let mut tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
             .map_err(|_| ConnectionError::Probe)?;
@@ -242,9 +241,9 @@ async fn socks_udp_at(port: u16, username: &str, password: &str) -> Result<()> {
         if header != [5, 2] {
             return Err(ConnectionError::Probe);
         }
-        let mut auth = vec![1, username.len() as u8];
+        let mut auth = vec![1, username_len];
         auth.extend(username.as_bytes());
-        auth.push(password.len() as u8);
+        auth.push(password_len);
         auth.extend(password.as_bytes());
         tcp.write_all(&auth)
             .await
@@ -308,6 +307,16 @@ async fn socks_udp_at(port: u16, username: &str, password: &str) -> Result<()> {
     })
     .await
     .map_err(|_| ConnectionError::Timeout)?
+}
+
+/// Validate the current adapter and effective route without sending traffic.
+pub(super) async fn require_route() -> Result<()> {
+    let (adapter, route) = platform_route().await?;
+    if adapter && route {
+        Ok(())
+    } else {
+        Err(ConnectionError::TunUnavailable)
+    }
 }
 
 pub(crate) async fn tun() -> Result<Evidence> {

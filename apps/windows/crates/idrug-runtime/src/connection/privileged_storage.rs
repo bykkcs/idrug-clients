@@ -4,7 +4,6 @@ use super::{
     ConnectionError, Result,
 };
 use std::{
-    io::Write,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::null_mut,
@@ -150,39 +149,7 @@ pub(super) fn stage(
     create(&root)?;
     let cores_dir = root.join("cores");
     create(&cores_dir)?;
-    for name in [
-        "xray.exe",
-        "sing-box.exe",
-        "idrug-probe.exe",
-        "wintun.dll",
-        "geoip.dat",
-        "geosite.dat",
-    ] {
-        let src = bundle.path(name);
-        let dst = cores_dir.join(name);
-        let src_meta = std::fs::metadata(&src).map_err(|_| ConnectionError::Integrity)?;
-        let needs_copy = match std::fs::metadata(&dst) {
-            Ok(dst_meta) => dst_meta.len() != src_meta.len(),
-            Err(_) => true,
-        };
-        if needs_copy {
-            let temp_path = cores_dir.join(format!("{name}.tmp"));
-            let mut input = std::fs::File::open(&src).map_err(|_| ConnectionError::Integrity)?;
-            let mut output = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&temp_path)
-                .map_err(|_| ConnectionError::Storage)?;
-            std::io::copy(&mut input, &mut output).map_err(|_| ConnectionError::Storage)?;
-            output
-                .flush()
-                .and_then(|_| output.sync_all())
-                .map_err(|_| ConnectionError::Storage)?;
-            drop(output);
-            std::fs::rename(&temp_path, &dst).map_err(|_| ConnectionError::Storage)?;
-        }
-    }
+    bundle.stage_into(&cores_dir)?;
     let protected = CoreBundle::new(cores_dir)?;
     protected.verify()?;
     let mut random = [0; 16];

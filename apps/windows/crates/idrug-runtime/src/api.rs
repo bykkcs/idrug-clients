@@ -32,6 +32,7 @@ pub struct Api {
     pub(crate) session: Session,
     transport: Arc<dyn Transport>,
     identity_gate: Arc<tokio::sync::Mutex<()>>,
+    default_headers: Arc<std::sync::RwLock<BTreeMap<String, String>>>,
 }
 impl Api {
     pub fn new(session: Session, transport: Arc<dyn Transport>) -> Self {
@@ -39,6 +40,12 @@ impl Api {
             session,
             transport,
             identity_gate: Arc::new(tokio::sync::Mutex::new(())),
+            default_headers: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+        }
+    }
+    pub fn set_default_headers(&self, headers: BTreeMap<String, String>) {
+        if let Ok(mut lock) = self.default_headers.write() {
+            *lock = headers;
         }
     }
     async fn raw(
@@ -49,6 +56,7 @@ impl Api {
         content_type: &str,
         identity: &Identity,
         limit: usize,
+        extra_headers: Option<&BTreeMap<String, String>>,
     ) -> Result<Response, HttpError> {
         if !path.starts_with('/') || path.starts_with("//") {
             return Err(HttpError::InvalidUrl);
@@ -62,6 +70,16 @@ impl Api {
             ),
             ("Cache-Control".into(), "no-store".into()),
         ]);
+        if let Ok(defaults) = self.default_headers.read() {
+            for (k, v) in defaults.iter() {
+                headers.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(extra) = extra_headers {
+            for (k, v) in extra.iter() {
+                headers.insert(k.clone(), v.clone());
+            }
+        }
         if body.is_some() {
             headers.insert("Content-Type".into(), content_type.into());
         }
@@ -82,11 +100,28 @@ impl Api {
         method: Method,
         body: Option<Value>,
     ) -> Result<Value, ApiError> {
-        self.call(
+        self.call_with_headers(
             path,
             method,
             body.map(|v| serde_json::to_vec(&v).expect("JSON value")),
             "application/json",
+            None,
+        )
+        .await
+    }
+    pub async fn json_with_headers(
+        &self,
+        path: &str,
+        method: Method,
+        body: Option<Value>,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<Value, ApiError> {
+        self.call_with_headers(
+            path,
+            method,
+            body.map(|v| serde_json::to_vec(&v).expect("JSON value")),
+            "application/json",
+            Some(headers),
         )
         .await
     }
@@ -96,6 +131,17 @@ impl Api {
         method: Method,
         body: Option<Vec<u8>>,
         content_type: &str,
+    ) -> Result<Value, ApiError> {
+        self.call_with_headers(path, method, body, content_type, None)
+            .await
+    }
+    pub async fn call_with_headers(
+        &self,
+        path: &str,
+        method: Method,
+        body: Option<Vec<u8>>,
+        content_type: &str,
+        extra_headers: Option<&BTreeMap<String, String>>,
     ) -> Result<Value, ApiError> {
         let identity = self.session.snapshot().ok_or(ApiError::LoginRequired)?;
         let attempts = if method.safe() { 2 } else { 1 };
@@ -111,6 +157,7 @@ impl Api {
                     content_type,
                     &identity,
                     MAX_RESPONSE,
+                    extra_headers,
                 )
                 .await;
             if !self.session.current(&identity) {
@@ -152,7 +199,7 @@ impl Api {
         }
         for attempt in 0..2 {
             let response = self
-                .raw("/api/v1/me", Method::Get, None, "", identity, 64 * 1024)
+                .raw("/api/v1/me", Method::Get, None, "", identity, 64 * 1024, None)
                 .await;
             if !self.session.current(identity) {
                 return Err(ApiError::Stale);
@@ -277,7 +324,7 @@ impl Api {
             .map_err(|_| ApiError::InvalidInput)?;
         let identity = pending.snapshot().expect("new pending identity");
         let response = self
-            .raw("/api/v1/me", Method::Get, None, "", &identity, MAX_RESPONSE)
+            .raw("/api/v1/me", Method::Get, None, "", &identity, MAX_RESPONSE, None)
             .await?;
         if self.session.epoch() != expected_epoch {
             return Err(ApiError::Stale);
@@ -341,7 +388,7 @@ impl Api {
             return Ok(None);
         }
         let response = match self
-            .raw("/api/me", Method::Get, None, "", &identity, MAX_RESPONSE)
+            .raw("/api/me", Method::Get, None, "", &identity, MAX_RESPONSE, None)
             .await
         {
             Ok(r) if r.status == 200 => r,

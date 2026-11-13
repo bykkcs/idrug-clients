@@ -49,8 +49,12 @@ impl Account {
                     .map_err(|_| ApiError::InvalidResponse)?;
             }
         }
+        let api = Api::new(session, transport);
+        if let Ok(headers) = Self::read_device_headers(&store) {
+            api.set_default_headers(headers);
+        }
         Ok(Self {
-            api: Api::new(session, transport),
+            api,
             connection,
             store,
             library,
@@ -167,6 +171,9 @@ impl Account {
         method: Method,
         body: Option<Value>,
     ) -> Result<Value, ApiError> {
+        if let Ok(headers) = self.device_headers() {
+            self.api.set_default_headers(headers);
+        }
         let result = self.api.json(path, method, body).await;
         if matches!(result, Err(ApiError::Expired)) {
             self.logout().await?;
@@ -174,6 +181,9 @@ impl Account {
         result
     }
     pub async fn refresh(&self) -> Result<Value, ApiError> {
+        if let Ok(headers) = self.device_headers() {
+            self.api.set_default_headers(headers);
+        }
         let identity = self.api.session.snapshot().ok_or(ApiError::LoginRequired)?;
         let profile = self.request("/api/v1/me", Method::Get, None).await?;
         let actual = crate::public_profile::identity(&profile);
@@ -277,9 +287,10 @@ impl Account {
         }
         Ok(crate::public_profile::public_profile(&profile))
     }
-    pub fn device_headers(&self) -> Result<BTreeMap<String, String>, ApiError> {
-        let s = self
-            .store
+    pub(crate) fn read_device_headers(
+        store: &Arc<std::sync::Mutex<crate::store::Store>>,
+    ) -> Result<BTreeMap<String, String>, ApiError> {
+        let s = store
             .lock()
             .map_err(|_| ApiError::IdentityUnavailable)?;
         let id = s
@@ -305,6 +316,9 @@ impl Account {
             ("X-Ver-OS".into(), "10/11".into()),
             ("X-Device-Model".into(), "Windows PC".into()),
         ]))
+    }
+    pub fn device_headers(&self) -> Result<BTreeMap<String, String>, ApiError> {
+        Self::read_device_headers(&self.store)
     }
     pub async fn login(&self) -> Result<(), ApiError> {
         let intent = self.generation.fetch_add(1, Ordering::SeqCst) + 1;

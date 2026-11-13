@@ -287,7 +287,7 @@ enum Message {
     Close,
     Quit,
     Show,
-    Closed(Result<(), String>),
+    Closed,
     Capture,
     Captured(window::Screenshot),
     Window(&'static str),
@@ -1526,12 +1526,12 @@ impl Desktop {
                             )
                             .await;
                         },
-                        |_| Message::Closed(Ok(())),
+                        |_| Message::Closed,
                     );
                 }
                 return iced::exit();
             }
-            Message::Closed(_) => return iced::exit(),
+            Message::Closed => return iced::exit(),
             Message::VisualReady => {
                 if self.animate_fixture {
                     self.status.phase = Phase::Verifying;

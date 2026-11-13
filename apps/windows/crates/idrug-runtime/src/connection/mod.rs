@@ -67,6 +67,49 @@ pub enum ConnectionError {
     #[error("Другой экземпляр iDRUG уже управляет туннелем")]
     Busy,
 }
+fn requires_user_action(error: ConnectionError) -> bool {
+    matches!(
+        error,
+        ConnectionError::Integrity
+            | ConnectionError::Policy
+            | ConnectionError::NativeConfig
+            | ConnectionError::Broker
+            | ConnectionError::WindowsRequired
+            | ConnectionError::Busy
+            | ConnectionError::Cleanup
+    )
+}
+
+#[cfg(test)]
+mod retry_policy_tests {
+    use super::*;
+
+    #[test]
+    fn transient_tun_and_timeout_failures_are_retried() {
+        for issue in [
+            ConnectionError::TunUnavailable,
+            ConnectionError::Timeout,
+            ConnectionError::ProxyUnavailable,
+            ConnectionError::Process,
+        ] {
+            assert!(!requires_user_action(issue));
+        }
+    }
+
+    #[test]
+    fn uac_integrity_and_unconfirmed_cleanup_are_terminal() {
+        for issue in [
+            ConnectionError::Broker,
+            ConnectionError::Integrity,
+            ConnectionError::NativeConfig,
+            ConnectionError::Cleanup,
+            ConnectionError::Busy,
+        ] {
+            assert!(requires_user_action(issue));
+        }
+    }
+}
+
 fn startup_exit_error(engine: Engine, code: Option<u32>) -> ConnectionError {
     // Xray's command runner uses 23 for configuration/build failures. Retrying
     // the same rejected GeoSite/config document cannot repair it. Other exits
@@ -515,6 +558,10 @@ async fn run(
             continue;
         }
         let Some(request) = intent.request else {
+            #[cfg(windows)]
+            {
+                reusable_broker = None;
+            }
             attempts = 0;
             publish(&status, intent.generation, Phase::Idle, 0, None, None);
             if intents.changed().await.is_err() {
@@ -617,16 +664,7 @@ async fn run(
                 // Do not repeat cancelled UAC, bad imports or integrity failures.
                 // Transient TUN/verification timeouts are safe to retry after
                 // confirmed cleanup, with exponential backoff.
-                if matches!(
-                    error,
-                    ConnectionError::Integrity
-                        | ConnectionError::Policy
-                        | ConnectionError::NativeConfig
-                        | ConnectionError::Broker
-                        | ConnectionError::WindowsRequired
-                        | ConnectionError::Busy
-                        | ConnectionError::Cleanup
-                ) {
+                if requires_user_action(error) {
                     publish(
                         &status,
                         intent.generation,

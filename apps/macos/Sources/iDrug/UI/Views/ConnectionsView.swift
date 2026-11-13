@@ -230,6 +230,31 @@ public struct ConnectionsView: View {
                             .foregroundColor(theme.text)
                     }
                     
+                    if let activeEp = connection.status.activeEndpoint {
+                        HStack {
+                            Text("Узел соединения")
+                                .font(.system(size: 13))
+                                .foregroundColor(theme.muted)
+                            Spacer()
+                            Text(activeEp)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(theme.text)
+                        }
+                    }
+                    
+                    if let notice = connection.status.transportNotice {
+                        HStack(alignment: .top, spacing: 8) {
+                            IconView("info", color: theme.primary, size: 14)
+                            Text(notice)
+                                .font(.system(size: 11))
+                                .foregroundColor(theme.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .background(theme.surface)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    
                     HStack {
                         MaterialButton("Настроить приложения", icon: "apps") {
                             appState.currentPage = .apps

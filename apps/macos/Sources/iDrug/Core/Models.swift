@@ -261,6 +261,8 @@ public struct Status: Codable, Sendable {
     public var error: String?
     public var evidence: Evidence?
     public var health: Health
+    public var transportNotice: String?
+    public var activeEndpoint: String?
     
     public init(
         generation: UInt64 = 0,
@@ -268,7 +270,9 @@ public struct Status: Codable, Sendable {
         attempt: UInt32 = 0,
         error: String? = nil,
         evidence: Evidence? = nil,
-        health: Health = Health()
+        health: Health = Health(),
+        transportNotice: String? = nil,
+        activeEndpoint: String? = nil
     ) {
         self.generation = generation
         self.phase = phase
@@ -276,6 +280,8 @@ public struct Status: Codable, Sendable {
         self.error = error
         self.evidence = evidence
         self.health = health
+        self.transportNotice = transportNotice
+        self.activeEndpoint = activeEndpoint
     }
 }
 

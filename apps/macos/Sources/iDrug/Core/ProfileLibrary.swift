@@ -243,7 +243,7 @@ public final class ProfileLibrary: @unchecked Sendable {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") {
             guard let url = URL(string: trimmed) else { throw SubscriptionError.invalid }
-            let data = try await ApiClient.shared.fetchSubscriptionBytes(url: url)
+            let data = try await ApiClient.shared.fetchSubscriptionBytes(url: url, isOfficial: false)
             let host = url.host ?? "Подписка"
             try addSource(name: host, kind: .remote, url: trimmed, owner: nil, rawBytes: data)
         } else {
@@ -254,13 +254,14 @@ public final class ProfileLibrary: @unchecked Sendable {
     
     public func refreshExternal() async throws {
         let remotes: [StoredSource] = lock.withLock {
-            return sourcesList.filter { $0.kind == .remote }
+            return sourcesList.filter { $0.kind == .remote || $0.kind == .official }
         }
         for src in remotes {
             guard let urlStr = src.url, let url = URL(string: urlStr) else { continue }
             do {
-                let data = try await ApiClient.shared.fetchSubscriptionBytes(url: url)
-                try addSource(name: src.name, kind: .remote, url: urlStr, owner: src.owner, rawBytes: data)
+                let isOfficial = (src.kind == .official)
+                let data = try await ApiClient.shared.fetchSubscriptionBytes(url: url, isOfficial: isOfficial)
+                try addSource(name: src.name, kind: src.kind, url: urlStr, owner: src.owner, rawBytes: data)
             } catch {
                 print("[Library] Failed to refresh source \(src.name): \(error)")
             }

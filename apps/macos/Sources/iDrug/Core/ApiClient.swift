@@ -65,19 +65,60 @@ public final class ApiClient {
         return headers
     }
     
-    public func fetchSubscriptionBytes(url: URL) async throws -> Data {
+    nonisolated public static func isTrustedOrigin(url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else { return false }
+        return host == "idrug.pw" || host.hasSuffix(".idrug.pw") || host == "api.idrug.pw"
+    }
+    
+    private final class SafeSubscriptionRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            guard let originalURL = task.originalRequest?.url,
+                  let redirectURL = request.url else {
+                completionHandler(request)
+                return
+            }
+            
+            var safeRequest = request
+            // If cross-host redirect or redirecting away from trusted origin, strip sensitive tokens
+            if originalURL.host?.lowercased() != redirectURL.host?.lowercased() || !ApiClient.isTrustedOrigin(url: redirectURL) {
+                safeRequest.setValue(nil, forHTTPHeaderField: "Authorization")
+                safeRequest.setValue(nil, forHTTPHeaderField: "X-Hwid")
+                safeRequest.setValue(nil, forHTTPHeaderField: "X-iDRUG-Device-ID")
+                safeRequest.setValue(nil, forHTTPHeaderField: "X-Device-Id")
+                safeRequest.setValue(nil, forHTTPHeaderField: "X-iDrug-Guest-Token")
+            }
+            completionHandler(safeRequest)
+        }
+    }
+    
+    public func fetchSubscriptionBytes(url: URL, isOfficial: Bool = false) async throws -> Data {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 25
-        let token = AccountManager.shared.currentToken
-        let headers = defaultHeaders(token: token)
-        for (k, v) in headers {
-            req.setValue(v, forHTTPHeaderField: k)
-        }
         req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        req.setValue("iDRUG-Client/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+        
+        // Strictly protect user credentials: JWT and HWID are only attached for official trusted endpoints
+        if isOfficial && Self.isTrustedOrigin(url: url) {
+            let token = AccountManager.shared.currentToken
+            let headers = defaultHeaders(token: token)
+            for (k, v) in headers {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+        }
+        
+        let subSession = URLSession(configuration: .ephemeral, delegate: SafeSubscriptionRedirectDelegate(), delegateQueue: nil)
+        defer { subSession.invalidateAndCancel() }
         
         do {
-            let (data, response) = try await session.data(for: req)
+            let (data, response) = try await subSession.data(for: req)
             guard let http = response as? HTTPURLResponse else {
                 throw ApiError.invalidResponse
             }

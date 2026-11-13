@@ -7,7 +7,8 @@ let package = Package(
         .macOS(.v13)
     ],
     products: [
-        .executable(name: "iDrug", targets: ["iDrug"])
+        .executable(name: "iDrug", targets: ["iDrug"]),
+        .executable(name: "idrug-vpn-helper", targets: ["idrug-vpn-helper"])
     ],
     dependencies: [],
     targets: [
@@ -17,11 +18,16 @@ let package = Package(
             exclude: [
                 "Resources/Info.plist",
                 "Resources/AppIcon.icns",
-                "Resources/cores"
+                "Resources/cores",
+                "Resources/pw.idrug.vpn.helper.plist"
             ],
             resources: [
                 .copy("Resources/assets")
             ]
+        ),
+        .executableTarget(
+            name: "idrug-vpn-helper",
+            path: "Sources/Helper"
         )
     ]
 )

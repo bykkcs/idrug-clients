@@ -46,6 +46,16 @@ if [ -d "Sources/iDrug/Resources/cores" ]; then
     chmod +x "${RESOURCES}/cores/"*
 fi
 
+# Копирование привилегированного хелпера и plist для безопасного управления VPN (MAC-03)
+mkdir -p "${RESOURCES}/helpers"
+if [ -f ".build/release/idrug-vpn-helper" ]; then
+    cp ".build/release/idrug-vpn-helper" "${RESOURCES}/helpers/idrug-vpn-helper"
+    chmod +x "${RESOURCES}/helpers/idrug-vpn-helper"
+fi
+if [ -f "Sources/iDrug/Resources/pw.idrug.vpn.helper.plist" ]; then
+    cp "Sources/iDrug/Resources/pw.idrug.vpn.helper.plist" "${RESOURCES}/"
+fi
+
 # Копирование ресурных бандлов SPM, если сгенерированы
 if [ -d ".build/release/iDrug_iDrug.bundle" ]; then
     cp -R ".build/release/iDrug_iDrug.bundle" "${RESOURCES}/"

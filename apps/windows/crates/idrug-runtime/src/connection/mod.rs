@@ -912,15 +912,12 @@ impl Running {
             }
             let spec = self.plan.tun_spec(ips.into_iter().collect());
             self.active_spec = Some(spec.clone());
-            let mut configured = false;
             if let Some(client) = &mut self.tun {
-                if client.ping().await.is_ok() && client.configure(spec.clone()).await.is_ok() {
-                    configured = true;
-                } else {
-                    self.tun = None;
-                }
-            }
-            if !configured {
+                // A reusable broker has just stopped its previous tunnel.
+                // A Ping checks the active TUN and MUST fail here; configure
+                // directly, and do not start a competing elevated broker.
+                client.configure(spec).await?;
+            } else {
                 self.pending_broker = Some(tokio::spawn(broker::Client::start(spec)));
                 let result = self
                     .pending_broker

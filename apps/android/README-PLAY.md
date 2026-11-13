@@ -1,5 +1,9 @@
 # iDrug Connections — independent Google Play project
 
+> Исторический документ RC 96. Актуальные инструкции: [сборка](docs/BUILD.md),
+> [выпуск](docs/RELEASE.md). Версия определяется `gradle.properties`.
+> Упоминания Праги ниже относятся к прошлому: сервер удалён и использовать его нельзя.
+
 Current candidate: **2.0.77 (96)**, `pw.idrug.connections`, arm64, min API 24 / target API 36.
 Source was copied from `../iDrugConnections-git-clean`; the original is unchanged.
 Use this folder for all Play changes. No symlinks or shared mutable source directories.

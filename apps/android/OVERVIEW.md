@@ -1,5 +1,9 @@
 # iDrug Connections for Android
 
+> Сохранённый обзор до стандартизации репозитория. Актуальные инструкции —
+> в [README.md](README.md), [docs/BUILD.md](docs/BUILD.md) и [docs/RELEASE.md](docs/RELEASE.md).
+> Старые версии, пути и заявления о готовности требуют отдельной проверки.
+
 > This directory is the separate **Google Play** project. Start with
 > [README-PLAY.md](README-PLAY.md) or [the Russian release guide](release/play/README-RU.md).
 > The historical overview below describes the source client; Play restrictions take precedence.

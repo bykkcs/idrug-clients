@@ -1,0 +1,22 @@
+{
+  "apps": [
+    {
+      "id": "android",
+      "name": "iDRUG Connections for Android",
+      "path": "apps/android",
+      "build_manifest": "ui/build.gradle.kts"
+    },
+    {
+      "id": "windows",
+      "name": "iDRUG Connections for Windows",
+      "path": "apps/windows",
+      "build_manifest": "Cargo.toml"
+    },
+    {
+      "id": "macos",
+      "name": "iDRUG Connections for macOS",
+      "path": "apps/macos",
+      "build_manifest": "Package.swift"
+    }
+  ]
+}

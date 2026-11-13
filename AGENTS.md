@@ -1,3 +1,14 @@
-# iDRUG clients
+# iDRUG Connections — правила работы
 
-Android lives in android/: read android/AGENTS.md before edits. Rust workspace lives in desktop-rust/: read CONTEXT.md and docs/adr/0001-native-rust-first-logic.md. Run commands from the relevant project directory. Preserve behavior and backend compatibility. Never commit signing keys, deployment credentials, personal diagnostics or live user profiles. Preserve the Rust owner's restriction on real VPN/TUN tests. Do not introduce Electron/WebView into native runtime. Build affected variants for source changes; this import alone is not release validation.
+Приложения: `apps/android/`, `apps/windows/`, `apps/macos/`.
+Перед изменениями прочитайте `AGENTS.md` выбранного приложения и `docs/REPOSITORY.md`.
+Запускайте платформенные команды из соответствующего каталога.
+
+Сохраняйте поведение, совместимость backend, идентификаторы, подписи и форматы данных.
+Не коммитьте ключи, deployment credentials, личную диагностику или рабочие профили.
+Не вводите Electron/WebView в нативные приложения. Реальные VPN/TUN-проверки Windows
+выполняет владелец; агент не запускает их. Для изменений кода проверяйте затронутые
+варианты сборки. Перенос каталогов сам по себе не является проверкой релиза.
+
+Общие изменения проверяйте `python3 tools/check-repository.py`.
+Не переписывайте исторические отчёты; новые инструкции используйте с относительными путями.

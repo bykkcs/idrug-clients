@@ -49,8 +49,12 @@ impl Account {
                     .map_err(|_| ApiError::InvalidResponse)?;
             }
         }
+        let api = Api::new(session, transport);
+        if let Ok(headers) = Self::read_device_headers(&store) {
+            api.set_default_headers(headers);
+        }
         Ok(Self {
-            api: Api::new(session, transport),
+            api,
             connection,
             store,
             library,
@@ -167,6 +171,9 @@ impl Account {
         method: Method,
         body: Option<Value>,
     ) -> Result<Value, ApiError> {
+        if let Ok(headers) = self.device_headers() {
+            self.api.set_default_headers(headers);
+        }
         let result = self.api.json(path, method, body).await;
         if matches!(result, Err(ApiError::Expired)) {
             self.logout().await?;
@@ -174,6 +181,9 @@ impl Account {
         result
     }
     pub async fn refresh(&self) -> Result<Value, ApiError> {
+        if let Ok(headers) = self.device_headers() {
+            self.api.set_default_headers(headers);
+        }
         let identity = self.api.session.snapshot().ok_or(ApiError::LoginRequired)?;
         let profile = self.request("/api/v1/me", Method::Get, None).await?;
         let actual = crate::public_profile::identity(&profile);
@@ -277,9 +287,10 @@ impl Account {
         }
         Ok(crate::public_profile::public_profile(&profile))
     }
-    pub fn device_headers(&self) -> Result<BTreeMap<String, String>, ApiError> {
-        let s = self
-            .store
+    pub(crate) fn read_device_headers(
+        store: &Arc<std::sync::Mutex<crate::store::Store>>,
+    ) -> Result<BTreeMap<String, String>, ApiError> {
+        let s = store
             .lock()
             .map_err(|_| ApiError::IdentityUnavailable)?;
         let id = s
@@ -306,6 +317,9 @@ impl Account {
             ("X-Device-Model".into(), "Windows PC".into()),
         ]))
     }
+    pub fn device_headers(&self) -> Result<BTreeMap<String, String>, ApiError> {
+        Self::read_device_headers(&self.store)
+    }
     pub async fn login(&self) -> Result<(), ApiError> {
         let intent = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -323,22 +337,7 @@ impl Account {
                 let accepted=tokio::select!{result=listener.accept()=>result,_=tokio::time::sleep(Duration::from_millis(500))=>continue};
                 let (mut socket,_)=accepted.map_err(|_|ApiError::IdentityUnavailable)?;
                 let request = tokio::time::timeout(Duration::from_secs(4), async {
-                    let mut bytes = vec![];
-                    let mut b = [0; 2048];
-                    while bytes.len() <= 32768 {
-                        let n = socket
-                            .read(&mut b)
-                            .await
-                            .map_err(|_| ApiError::InvalidResponse)?;
-                        if n == 0 {
-                            break;
-                        }
-                        bytes.extend_from_slice(&b[..n]);
-                        if bytes.ends_with(b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    Ok::<_, ApiError>(bytes)
+                    read_callback(&mut socket).await
                 })
                 .await;
                 let grant = request
@@ -365,5 +364,52 @@ impl Account {
         })
         .await
         .map_err(|_| ApiError::IdentityUnavailable)?
+    }
+}
+
+async fn read_callback<R: tokio::io::AsyncRead + Unpin>(
+    socket: &mut R,
+) -> Result<Vec<u8>, ApiError> {
+    const LIMIT: usize = 32768;
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 2048];
+    while bytes.len() < LIMIT {
+        let remaining = (LIMIT - bytes.len()).min(buffer.len());
+        let count = socket
+            .read(&mut buffer[..remaining])
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+        if bytes.ends_with(b"\r\n\r\n") {
+            return Ok(bytes);
+        }
+    }
+    Err(ApiError::InvalidResponse)
+}
+#[cfg(test)]
+mod callback_read_tests {
+    use super::*;
+    #[tokio::test]
+    async fn oversized_unterminated_callback_is_rejected_at_limit() {
+        let payload = vec![b'x'; 40000];
+        let mut input = payload.as_slice();
+        assert!(matches!(
+            read_callback(&mut input).await,
+            Err(ApiError::InvalidResponse)
+        ));
+        assert_eq!(input.len(), 40000 - 32768);
+    }
+    #[tokio::test]
+    async fn complete_callback_at_limit_is_accepted_and_eof_is_rejected() {
+        let mut payload = vec![b'x'; 32764];
+        payload.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(
+            read_callback(&mut payload.as_slice()).await.unwrap().len(),
+            32768
+        );
+        assert!(read_callback(&mut &b"GET /auth"[..]).await.is_err());
     }
 }

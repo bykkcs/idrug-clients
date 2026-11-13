@@ -2,6 +2,10 @@
 use iced::widget::svg;
 use iced::Color;
 
+#[path = "plus.rs"]
+mod plus;
+pub use plus::native_plus;
+
 pub fn icon(name: &str, color: Color, size: f32) -> svg::Svg<'static> {
     with_stroke(name, color, size, 1.8)
 }
@@ -57,9 +61,91 @@ pub fn with_stroke(name: &str, color: Color, size: f32, stroke: f32) -> svg::Svg
         "message" => "<path d=\"m3 21 1.9-5.7a8.5 8.5 0 1 1 3.8 3.8z\"/>",
         _ => "<circle cx='12' cy='12' r='9'/>",
     };
-    let svg=format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#{:02x}{:02x}{:02x}' stroke-width='{stroke}' stroke-linecap='round' stroke-linejoin='round'>{path}</svg>",
+    let svg=format!("<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='#{:02x}{:02x}{:02x}' stroke-width='{stroke}' stroke-linecap='round' stroke-linejoin='round'>{path}</svg>",
         (color.r*255.0).round() as u8,(color.g*255.0).round() as u8,(color.b*255.0).round() as u8);
     svg::Svg::new(svg::Handle::from_memory(svg.into_bytes()))
         .width(size)
         .height(size)
+        // Apply alpha after rasterization so crossing strokes keep uniform opacity.
+        .opacity(color.a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::advanced::{
+        image, layout, mouse, renderer, svg as native_svg, widget::Tree, Layout, Widget,
+    };
+    use iced::{Background, Rectangle, Size, Theme, Transformation};
+
+    #[derive(Default)]
+    struct Recorder(Option<(native_svg::Svg, Rectangle)>);
+    impl renderer::Renderer for Recorder {
+        fn start_layer(&mut self, _: Rectangle) {}
+        fn end_layer(&mut self) {}
+        fn start_transformation(&mut self, _: Transformation) {}
+        fn end_transformation(&mut self) {}
+        fn fill_quad(&mut self, _: renderer::Quad, _: impl Into<Background>) {}
+        fn reset(&mut self, _: Rectangle) {}
+        fn allocate_image(
+            &mut self,
+            _: &image::Handle,
+            _: impl FnOnce(Result<image::Allocation, image::Error>) + Send + 'static,
+        ) {
+            panic!("an SVG icon must not allocate a raster image directly");
+        }
+    }
+    impl native_svg::Renderer for Recorder {
+        fn measure_svg(&self, _: &native_svg::Handle) -> Size<u32> {
+            Size::new(24, 24)
+        }
+        fn draw_svg(&mut self, svg: native_svg::Svg, bounds: Rectangle, _: Rectangle) {
+            self.0 = Some((svg, bounds));
+        }
+    }
+
+    // Inspect the actual renderer submission, without a GPU, fonts or application startup.
+    fn draw_icon(alpha: f32, size: f32) -> (native_svg::Svg, Rectangle) {
+        let mut icon = with_stroke("plus", Color::from_rgba8(12, 34, 56, alpha), size, 2.2);
+        let mut renderer = Recorder::default();
+        let tree = Tree::empty();
+        let node = <svg::Svg<'_> as Widget<(), Theme, Recorder>>::layout(
+            &mut icon,
+            &mut Tree::empty(),
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(100., 100.)),
+        );
+        <svg::Svg<'_> as Widget<(), Theme, Recorder>>::draw(
+            &icon,
+            &tree,
+            &mut renderer,
+            &Theme::Dark,
+            &renderer::Style::default(),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &Rectangle::with_size(Size::new(100., 100.)),
+        );
+        renderer.0.expect("plus must submit a vector")
+    }
+
+    #[test]
+    fn plus_preserves_opacity_at_small_and_large_sizes() {
+        for size in [18., 38.] {
+            for alpha in [0., 0.45, 1.] {
+                let (draw, bounds) = draw_icon(alpha, size);
+                assert_eq!(draw.opacity, alpha);
+                assert_eq!(bounds.size(), Size::new(size, size));
+                let native_svg::Data::Bytes(bytes) = draw.handle.data() else {
+                    panic!("icons must be self contained");
+                };
+                let document = std::str::from_utf8(bytes).unwrap();
+                assert!(document.contains("width='24' height='24' viewBox='0 0 24 24'"));
+                assert!(document.contains("stroke='#0c2238'"));
+                assert!(document.contains("stroke-width='2.2'"));
+                assert!(document.contains("M5 12h14"));
+                assert!(document.contains("M12 5v14"));
+                assert!(!document.contains("<text"));
+            }
+        }
+    }
 }

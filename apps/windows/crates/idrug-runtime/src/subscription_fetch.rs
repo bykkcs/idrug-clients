@@ -56,10 +56,14 @@ pub async fn fetch(url: &str, headers: BTreeMap<String, String>) -> Result<Vec<u
         .trim_matches(['[', ']']);
     let port = url.port_or_known_default().ok_or(HttpError::InvalidUrl)?;
     tokio::time::timeout(Duration::from_secs(25), async {
-        let addresses = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|_| HttpError::Network)?
-            .collect::<Vec<_>>();
+        let addresses = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .map_err(|_| HttpError::Network)?
+        .map_err(|_| HttpError::Network)?
+        .collect::<Vec<_>>();
         if addresses.is_empty()
             || addresses.len() > 64
             || addresses.iter().any(|s| !public_ip(s.ip()))
@@ -87,7 +91,7 @@ pub async fn fetch(url: &str, headers: BTreeMap<String, String>) -> Result<Vec<u
         for (k, v) in headers {
             request = request.header(k, v);
         }
-        let mut response = request.send().await.map_err(|_| HttpError::Network)?;
+        let response = request.send().await.map_err(|_| HttpError::Network)?;
         if response.status().is_redirection() {
             return Err(HttpError::Redirect);
         }
@@ -112,7 +116,8 @@ pub async fn fetch(url: &str, headers: BTreeMap<String, String>) -> Result<Vec<u
                 }
             }
             if !is_device_limit {
-                if let Ok(body) = response.bytes().await {
+                {
+                    let body = bounded_body(response, 64 * 1024).await?;
                     let text = String::from_utf8_lossy(&body).to_lowercase();
                     if text.contains("device_limit")
                         || text.contains("hwid_limit")
@@ -128,15 +133,72 @@ pub async fn fetch(url: &str, headers: BTreeMap<String, String>) -> Result<Vec<u
             }
             return Err(HttpError::Network);
         }
-        let mut bytes = vec![];
-        while let Some(chunk) = response.chunk().await.map_err(|_| HttpError::Network)? {
-            if chunk.len() > idrug_core::config::MAX_IMPORT_BYTES.saturating_sub(bytes.len()) {
-                return Err(HttpError::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
+        bounded_body(response, idrug_core::config::MAX_IMPORT_BYTES).await
     })
     .await
     .map_err(|_| HttpError::Network)?
+}
+
+// Applies equally to untrusted success and error bodies, including chunked replies.
+async fn bounded_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, HttpError> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(HttpError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| HttpError::Network)? {
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            return Err(HttpError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn reply(raw: &'static [u8]) -> reqwest::Response {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let _ = socket.read(&mut buf).await;
+            socket.write_all(raw).await.unwrap();
+        });
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap()
+            .get(format!("http://{address}"))
+            .send()
+            .await
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn oversized_error_body_is_rejected_without_content_length() {
+        let response = reply(b"HTTP/1.1 500 Error\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\n1234\r\n4\r\n5678\r\n0\r\n\r\n").await;
+        assert!(matches!(
+            bounded_body(response, 7).await,
+            Err(HttpError::TooLarge)
+        ));
+    }
+    #[tokio::test]
+    async fn declared_oversized_error_is_rejected() {
+        let response = reply(
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(matches!(
+            bounded_body(response, 64 * 1024).await,
+            Err(HttpError::TooLarge)
+        ));
+    }
+    #[tokio::test]
+    async fn bounded_error_body_preserves_device_limit_text() {
+        let response = reply(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 12\r\nConnection: close\r\n\r\ndevice_limit").await;
+        assert_eq!(bounded_body(response, 12).await.unwrap(), b"device_limit");
+    }
 }

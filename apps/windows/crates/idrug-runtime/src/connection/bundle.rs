@@ -1,20 +1,9 @@
 use super::{ConnectionError, Result};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     io::Read,
     path::{Path, PathBuf},
-    sync::RwLock,
-    time::SystemTime,
 };
-
-#[derive(Clone, Copy)]
-struct CachedMetadata {
-    len: u64,
-    modified: SystemTime,
-}
-
-static VERIFIED_CACHE: RwLock<Option<HashMap<PathBuf, CachedMetadata>>> = RwLock::new(None);
 
 #[derive(Clone, Debug)]
 pub struct CoreBundle {
@@ -40,6 +29,13 @@ impl CoreBundle {
         self.root.join(name)
     }
     pub fn verify(&self) -> Result<()> {
+        self.verify_or_stage(None)
+    }
+    #[cfg(windows)]
+    pub(super) fn stage_into(&self, destination: &Path) -> Result<()> {
+        self.verify_or_stage(Some(destination))
+    }
+    fn verify_or_stage(&self, destination: Option<&Path>) -> Result<()> {
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../../../../resources/windows-cores.json"))
                 .map_err(|_| ConnectionError::Integrity)?;
@@ -55,34 +51,31 @@ impl CoreBundle {
                 .pointer(key)
                 .and_then(|v| v.as_str())
                 .ok_or(ConnectionError::Integrity)?;
-            verify_file(&self.path(name), expected)?;
+            if let Some(destination) = destination {
+                stage_file(&self.path(name), &destination.join(name), expected)?;
+            } else {
+                verify_file(&self.path(name), expected)?;
+            }
         }
         Ok(())
     }
 }
 fn verify_file(path: &Path, expected: &str) -> Result<()> {
-    if path
+    let metadata = path
         .symlink_metadata()
-        .map_err(|_| ConnectionError::Integrity)?
-        .file_type()
-        .is_symlink()
-    {
+        .map_err(|_| ConnectionError::Integrity)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(ConnectionError::Integrity);
     }
-    let metadata = std::fs::metadata(path).map_err(|_| ConnectionError::Integrity)?;
-    let len = metadata.len();
-    let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-
-    if let Ok(guard) = VERIFIED_CACHE.read() {
-        if let Some(cache) = guard.as_ref() {
-            if let Some(cached) = cache.get(path) {
-                if cached.len == len && cached.modified == modified {
-                    return Ok(());
-                }
-            }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(ConnectionError::Integrity);
         }
     }
-
+    // The bundle is an executable trust boundary. Matching size and mtime do
+    // not prove unchanged bytes, even after an earlier successful verification.
     let mut file = std::fs::File::open(path).map_err(|_| ConnectionError::Integrity)?;
     let mut hash = Sha256::new();
     let mut buf = [0; 65536];
@@ -97,10 +90,6 @@ fn verify_file(path: &Path, expected: &str) -> Result<()> {
     }
     if format!("{:x}", hash.finalize()) != expected {
         return Err(ConnectionError::Integrity);
-    }
-    if let Ok(mut guard) = VERIFIED_CACHE.write() {
-        let cache = guard.get_or_insert_with(HashMap::new);
-        cache.insert(path.to_path_buf(), CachedMetadata { len, modified });
     }
     Ok(())
 }
@@ -249,5 +238,78 @@ fn private_windows_directory(path: &Path) -> Result<()> {
             return Err(ConnectionError::Storage);
         }
         Ok(())
+    }
+}
+
+// Destination's parent is ACL-checked by elevated staging. Verify the copy before
+// atomic publication, so source replacement during copy cannot become executable.
+fn stage_file(source: &Path, destination: &Path, expected: &str) -> Result<()> {
+    verify_file(source, expected)?;
+    if verify_file(destination, expected).is_ok() {
+        return Ok(());
+    }
+    let parent = destination.parent().ok_or(ConnectionError::Storage)?;
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(|_| ConnectionError::Random)?;
+    let suffix = random
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    // Keep inherited administrator-only ACLs: WorkDir grants the caller SID and
+    // is appropriate for configs, not elevated executable staging.
+    let staged = parent.join(format!("verified-core-{suffix}.tmp"));
+    let result = (|| {
+        let mut input = std::fs::File::open(source).map_err(|_| ConnectionError::Integrity)?;
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .map_err(|_| ConnectionError::Storage)?;
+        std::io::copy(&mut input, &mut output).map_err(|_| ConnectionError::Storage)?;
+        output.sync_all().map_err(|_| ConnectionError::Storage)?;
+        drop(output);
+        verify_file(&staged, expected)?;
+        std::fs::rename(&staged, destination).map_err(|_| ConnectionError::Storage)?;
+        verify_file(destination, expected)
+    })();
+    let _ = std::fs::remove_file(&staged);
+    result
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+    #[test]
+    fn same_size_and_mtime_modified_executable_does_not_pass() {
+        let work = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let path = work.path.join("core.bin");
+        std::fs::write(&path, b"original").unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        let expected = format!("{:x}", Sha256::digest(b"original"));
+        assert!(verify_file(&path, &expected).is_ok());
+        std::fs::write(&path, b"tampered").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap()))
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert!(verify_file(&path, &expected).is_err());
+    }
+    #[test]
+    fn same_size_corrupted_protected_core_is_repaired_and_bad_source_rejected() {
+        let work = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let source = work.path.join("source.bin");
+        let dest = work.path.join("core.bin");
+        let expected = format!("{:x}", Sha256::digest(b"original"));
+        std::fs::write(&source, b"original").unwrap();
+        std::fs::write(&dest, b"tampered").unwrap();
+        stage_file(&source, &dest, &expected).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+        std::fs::write(&source, b"tampered").unwrap();
+        assert!(stage_file(&source, &dest, &expected).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original");
     }
 }

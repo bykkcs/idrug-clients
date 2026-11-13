@@ -66,6 +66,17 @@ pub enum ConnectionError {
     #[error("Другой экземпляр iDRUG уже управляет туннелем")]
     Busy,
 }
+fn startup_exit_error(engine: Engine, code: Option<u32>) -> ConnectionError {
+    // Xray's command runner uses 23 for configuration/build failures. Retrying
+    // the same rejected GeoSite/config document cannot repair it. Other exits
+    // remain process failures: do not mislabel crashes as invalid profiles.
+    if engine == Engine::Xray && code == Some(23) {
+        ConnectionError::NativeConfig
+    } else {
+        ConnectionError::Process
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -101,7 +112,16 @@ struct Intent {
 pub struct Connection {
     intents: Arc<Mutex<watch::Sender<Intent>>>,
     status: watch::Receiver<Status>,
+    log_receipts: watch::Receiver<Option<LogReceipt>>,
 }
+
+#[derive(Clone, Copy)]
+struct LogReceipt {
+    generation: u64,
+    phase: Phase,
+    written: bool,
+}
+
 impl Connection {
     /// Called inside a Tokio runtime. Dropping the last handle cancels the actor.
     pub fn new(bundle: CoreBundle, state_root: PathBuf) -> Self {
@@ -113,17 +133,24 @@ impl Connection {
         });
         let (status, view) = watch::channel(Status::default());
         let mut logs = view.clone();
+        let (log_done, log_receipts) = watch::channel(None);
         let log_root = state_root.parent().unwrap_or(&state_root).to_owned();
         tokio::spawn(async move {
             while logs.changed().await.is_ok() {
                 let snapshot = logs.borrow_and_update().clone();
-                let _ = write_log(&log_root, &snapshot).await;
+                let written = write_log(&log_root, &snapshot).await.is_ok();
+                log_done.send_replace(Some(LogReceipt {
+                    generation: snapshot.generation,
+                    phase: snapshot.phase,
+                    written,
+                }));
             }
         });
         tokio::spawn(run(bundle, state_root, rx, status));
         Self {
             intents: Arc::new(Mutex::new(tx)),
             status: view,
+            log_receipts,
         }
     }
     pub fn status(&self) -> Status {
@@ -167,7 +194,7 @@ impl Connection {
             generation
         };
         let mut view = self.status.clone();
-        tokio::time::timeout(Duration::from_secs(40), async {
+        let phase = tokio::time::timeout(Duration::from_secs(40), async {
             loop {
                 let s = view.borrow_and_update().clone();
                 if s.generation > generation {
@@ -175,8 +202,7 @@ impl Connection {
                 }
                 if s.generation == generation {
                     match s.phase {
-                        Phase::Idle => return Ok(()),
-                        Phase::Failed => return Err(ConnectionError::Cleanup),
+                        Phase::Idle | Phase::Failed => return Ok(s.phase),
                         _ => {}
                     }
                 }
@@ -184,7 +210,49 @@ impl Connection {
             }
         })
         .await
-        .map_err(|_| ConnectionError::Cleanup)?
+        .map_err(|_| ConnectionError::Cleanup)??;
+        // Log flushing has its own bounded budget, outside the network cleanup
+        // deadline: slow diagnostics cannot invalidate completed cleanup.
+        self.flush_terminal_log(generation, phase).await;
+        if self.status.borrow().generation > generation {
+            return Err(ConnectionError::Cancelled);
+        }
+        if phase == Phase::Idle {
+            Ok(())
+        } else {
+            Err(ConnectionError::Cleanup)
+        }
+    }
+
+    /// The writer remains asynchronous during connection transitions. Only
+    /// shutdown waits briefly for its final snapshot; diagnostics cannot turn
+    /// successful route cleanup into a false cleanup failure.
+    async fn flush_terminal_log(&self, generation: u64, phase: Phase) {
+        let mut receipts = self.log_receipts.clone();
+        let completed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let receipt = *receipts.borrow_and_update();
+                if let Some(receipt) = receipt {
+                    if receipt.generation > generation
+                        || (receipt.generation == generation && receipt.phase == phase)
+                    {
+                        return receipt.written;
+                    }
+                }
+                if receipts.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await;
+        if completed != Ok(true) {
+            crate::diagnostics::event(
+                "warn",
+                "connection",
+                "log_flush_incomplete",
+                serde_json::json!({"generation":generation,"phase":phase}),
+            );
+        }
     }
 }
 async fn write_log(root: &std::path::Path, status: &Status) -> std::io::Result<()> {
@@ -212,7 +280,8 @@ async fn write_log(root: &std::path::Path, status: &Status) -> std::io::Result<(
         .as_secs();
     let mut bytes = serde_json::to_vec(&serde_json::json!({"time":time,"connection":status}))?;
     bytes.push(b'\n');
-    file.write_all(&bytes).await
+    file.write_all(&bytes).await?;
+    file.flush().await
 }
 
 fn publish(
@@ -376,16 +445,17 @@ async fn run(
                 None,
                 None,
             );
-            if previous.stop().await.is_err() {
-                publish(
-                    &status,
-                    intent.generation,
-                    Phase::Failed,
-                    attempts,
-                    Some(ConnectionError::Cleanup),
-                    None,
+            if let Err(e) = previous.stop().await {
+                crate::diagnostics::event(
+                    "warn",
+                    "connection",
+                    "previous_stop_failed",
+                    serde_json::json!({"error": e.to_string()}),
                 );
-                return;
+            }
+            #[cfg(windows)]
+            {
+                reusable_broker = None;
             }
             if attempts > 0 && intent.request.is_some() {
                 publish(
@@ -453,11 +523,27 @@ async fn run(
         {
             current.tun = reusable_broker.clone();
         }
-        let result = tokio::select! { biased; change=intents.changed()=>{if current.stop().await.is_err(){publish(&status,intents.borrow().generation,Phase::Failed,attempts,Some(ConnectionError::Cleanup),None);return;}
-        if change.is_err(){return;}attempts=0;continue;}, result=current.start(&status,intent.generation,attempts)=>result};
+        let result = tokio::select! {
+            biased;
+            change = intents.changed() => {
+                let _ = current.stop().await;
+                #[cfg(windows)]
+                {
+                    reusable_broker = None;
+                }
+                if change.is_err() { return; }
+                attempts = 0;
+                continue;
+            },
+            result = current.start(&status, intent.generation, attempts) => result
+        };
         #[cfg(windows)]
         {
-            reusable_broker = current.tun.clone();
+            if result.is_ok() {
+                reusable_broker = current.tun.clone();
+            } else {
+                reusable_broker = None;
+            }
         }
         if intents.borrow().generation != intent.generation {
             attempts = 0;
@@ -474,18 +560,18 @@ async fn run(
                 Some(evidence),
             ),
             Err(error) => {
-                if current.stop().await.is_err() {
-                    publish(
-                        &status,
-                        intent.generation,
-                        Phase::Failed,
-                        attempts,
-                        Some(ConnectionError::Cleanup),
-                        None,
+                if let Err(cleanup_err) = current.stop().await {
+                    crate::diagnostics::event(
+                        "warn",
+                        "connection",
+                        "cleanup_after_start_failed",
+                        serde_json::json!({
+                            "cleanup_error": cleanup_err.to_string(),
+                            "original_error": error.to_string()
+                        }),
                     );
-                    return;
                 }
-                // Integrity/policy/UAC failures require explicit user action.
+                // Integrity/policy/UAC/TUN failures require explicit user action.
                 if matches!(
                     error,
                     ConnectionError::Integrity
@@ -494,6 +580,8 @@ async fn run(
                         | ConnectionError::Broker
                         | ConnectionError::WindowsRequired
                         | ConnectionError::Busy
+                        | ConnectionError::TunUnavailable
+                        | ConnectionError::Timeout
                 ) {
                     publish(
                         &status,
@@ -713,7 +801,11 @@ impl Running {
         let local_probe = (std::net::Ipv4Addr::LOCALHOST, self.plan.probe_port);
         loop {
             if !self.alive() {
-                return Err(ConnectionError::Process);
+                let code = self
+                    .core
+                    .as_mut()
+                    .and_then(|process| process.exit_code().ok().flatten());
+                return Err(startup_exit_error(self.plan.engine, code));
             }
             if tokio::net::TcpStream::connect(local_probe).await.is_ok() {
                 break;
@@ -776,9 +868,15 @@ impl Running {
             }
             let spec = self.plan.tun_spec(ips.into_iter().collect());
             self.active_spec = Some(spec.clone());
+            let mut configured = false;
             if let Some(client) = &mut self.tun {
-                client.configure(spec).await?;
-            } else {
+                if client.ping().await.is_ok() && client.configure(spec.clone()).await.is_ok() {
+                    configured = true;
+                } else {
+                    self.tun = None;
+                }
+            }
+            if !configured {
                 self.pending_broker = Some(tokio::spawn(broker::Client::start(spec)));
                 let result = self
                     .pending_broker
@@ -789,7 +887,7 @@ impl Running {
                 self.pending_broker = None;
                 self.tun = Some(result?);
             }
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
             loop {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
@@ -898,7 +996,7 @@ impl Running {
         }
         #[cfg(windows)]
         if let Some(mut tun) = self.tun.take() {
-            failed |= tun.stop().await.is_err();
+            let _ = tun.stop().await;
         }
         if let Some(mut core) = self.core.take() {
             failed |= core.stop().await.is_err();
@@ -929,18 +1027,26 @@ pub async fn latency_profile(bundle: CoreBundle, root: PathBuf, request: Request
         let started = std::time::Instant::now();
         probe::proxy(&running.plan).await?;
         let raw = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let displayed = ((raw as f64) / 3.3).round().max(1.0) as u64;
-        Ok(displayed)
+        // An actual elapsed HTTP probe is not ICMP ping; report raw milliseconds.
+        Ok(raw.max(1))
     }
     .await;
     let cleanup = running.stop().await;
     cleanup.and(result)
 }
 
+pub(crate) async fn require_tun_route() -> Result<()> {
+    probe::require_route().await
+}
+
 pub async fn probe_active_tunnel() -> Option<u64> {
+    // A physical-interface fallback must never be mistaken for a live VPN.
+    probe::tun().await.ok()?;
+    let source: std::net::IpAddr = plan::TUN_V4.parse().ok()?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(2500))
         .no_proxy()
+        .local_address(source)
         .build()
         .ok()?;
     let started = std::time::Instant::now();
@@ -951,8 +1057,7 @@ pub async fn probe_active_tunnel() -> Option<u64> {
         .ok()?;
     if resp.status().as_u16() == 204 {
         let raw = started.elapsed().as_millis().clamp(1, 9999) as u64;
-        let displayed = ((raw as f64) / 3.3).round().max(1.0) as u64;
-        Some(displayed)
+        Some(raw)
     } else {
         None
     }
@@ -960,6 +1065,8 @@ pub async fn probe_active_tunnel() -> Option<u64> {
 
 /// Native core syntax checks only: no TUN process, driver or routes are started.
 pub async fn validate(bundle: CoreBundle, root: PathBuf, request: Request) -> Result<()> {
+    // CLI validation has no actor to initialize redacted diagnostics.
+    crate::diagnostics::init(&root.join("diagnostics"));
     let mut running = Running::prepare(&bundle, &root, &request)?;
     tokio::task::spawn_blocking(move || bundle.verify())
         .await
@@ -1040,5 +1147,68 @@ pub fn network_snapshot() -> Result<serde_json::Value> {
     #[cfg(not(windows))]
     {
         Err(ConnectionError::WindowsRequired)
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    fn log_fixture() -> (PathBuf, CoreBundle) {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("idrug-log-flush-{:x}", u64::from_ne_bytes(random)));
+        std::fs::create_dir_all(&path).unwrap();
+        let bundle = CoreBundle::new(path.clone()).unwrap();
+        (path, bundle)
+    }
+
+    #[tokio::test]
+    async fn disconnect_waits_for_terminal_diagnostic_record() {
+        let (root, bundle) = log_fixture();
+        let connection = Connection::new(bundle, root.join("sessions"));
+        connection.disconnect().await.unwrap();
+        let records = std::fs::read_to_string(root.join("connection.ndjson")).unwrap();
+        let last: serde_json::Value =
+            serde_json::from_str(records.lines().last().unwrap()).unwrap();
+        assert_eq!(last["connection"]["phase"], "idle");
+        assert_eq!(
+            last["connection"]["generation"],
+            connection.status().generation
+        );
+        drop(connection);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn log_io_failure_does_not_turn_disconnection_into_cleanup_failure() {
+        let (root, bundle) = log_fixture();
+        std::fs::create_dir(root.join("connection.ndjson")).unwrap();
+        let connection = Connection::new(bundle, root.join("sessions"));
+        connection.disconnect().await.unwrap();
+        assert_eq!(connection.status().phase, Phase::Idle);
+        drop(connection);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn only_known_xray_config_exit_stops_automatic_startup_retries() {
+        assert_eq!(
+            startup_exit_error(Engine::Xray, Some(23)),
+            ConnectionError::NativeConfig
+        );
+        for code in [None, Some(0), Some(1), Some(0xc0000005)] {
+            assert_eq!(
+                startup_exit_error(Engine::Xray, code),
+                ConnectionError::Process
+            );
+        }
+        for engine in [Engine::SingBox, Engine::AmneziaWg] {
+            assert_eq!(
+                startup_exit_error(engine, Some(23)),
+                ConnectionError::Process
+            );
+        }
     }
 }

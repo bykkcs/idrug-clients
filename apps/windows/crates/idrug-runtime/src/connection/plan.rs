@@ -562,6 +562,12 @@ impl TunSpec {
         rules.push(json!({"process_name":[match self.core_engine{Engine::Xray=>"xray.exe",Engine::SingBox=>"sing-box.exe",Engine::AmneziaWg=>"idrug-probe.exe"}],"action":"route","outbound":"direct"}));
         // Always block/reject IPv6 to prevent leaks and enforce IPv4-only
         rules.push(json!({"ip_version":6,"action":"reject"}));
+        // Only the TUN-bound ipify HTTPS request uses normal profile routing.
+        // TLS sniffing supplies the domain before the generic health exception;
+        // unbound desktop traffic still uses the existing direct-process rule.
+        let ip_processes = json!(["idrug-runtime.exe", "idrug-desktop.exe"]);
+        rules.push(json!({"source_ip_cidr":[format!("{TUN_V4}/32")],"process_name":ip_processes,"network":"tcp","port":443,"action":"sniff","sniffer":["tls"],"timeout":"300ms"}));
+        rules.push(json!({"source_ip_cidr":[format!("{TUN_V4}/32")],"process_name":ip_processes,"network":"tcp","port":443,"domain":[crate::public_ip::IPIFY_HOST],"action":"route","outbound":"proxy","override_address":crate::public_ip::IPIFY_HOST}));
         // DNS/UDP and TUN health checks from the client itself use the probe
         // inbound, preventing a Smart DIRECT rule from falsely passing them.
         rules.push(json!({"source_ip_cidr":[format!("{TUN_V4}/32")],"process_name":["idrug-runtime.exe","idrug-desktop.exe","idrug-broker.exe"],"action":"route","outbound":"health"}));
@@ -683,11 +689,51 @@ mod tests {
         let doc = spec.document().unwrap();
         assert_eq!(doc["inbounds"][0]["strict_route"], false);
         assert_eq!(doc["outbounds"][1]["server_port"], 25002);
-        assert_eq!(doc["route"]["rules"][2]["outbound"], "health");
+        let health = doc["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["outbound"] == "health")
+            .unwrap();
+        assert_eq!(health["source_ip_cidr"], json!([format!("{TUN_V4}/32")]));
         let mut invalid = serde_json::to_value(&spec).unwrap();
         invalid["executable"] = json!("cmd.exe");
         assert!(serde_json::from_value::<TunSpec>(invalid).is_err());
     }
+    #[test]
+    fn ipify_uses_main_profile_route_before_health_without_a_direct_bypass() {
+        let profile =
+            idrug_core::subscription::parse_proxy_uri("socks5://example.com:1080").unwrap();
+        let plan = Plan::prepare(&profile, NetworkPolicy::default(), 25001, 25002).unwrap();
+        let doc = plan.tun_spec(vec![]).document().unwrap();
+        let rules = doc["route"]["rules"].as_array().unwrap();
+        let health = rules
+            .iter()
+            .position(|r| r["outbound"] == "health")
+            .unwrap();
+        let ipify = rules
+            .iter()
+            .position(|r| r["domain"] == json!([crate::public_ip::IPIFY_HOST]))
+            .unwrap();
+        let rule = &rules[ipify];
+        assert!(ipify < health);
+        assert_eq!(rule["source_ip_cidr"], json!([format!("{TUN_V4}/32")]));
+        assert_eq!(
+            rule["process_name"],
+            json!(["idrug-runtime.exe", "idrug-desktop.exe"])
+        );
+        assert_eq!(rule["outbound"], "proxy");
+        assert_eq!(rule["network"], "tcp");
+        assert_eq!(rule["port"], 443);
+        // Domain forwarded to the main SOCKS inbound so both Xray and sing-box
+        // imports can apply their domain-based rules, not only an IP fallback.
+        assert_eq!(rule["override_address"], crate::public_ip::IPIFY_HOST);
+        assert_eq!(rules[ipify - 1]["action"], "sniff");
+        assert_eq!(rules[ipify - 1]["sniffer"], json!(["tls"]));
+        assert_eq!(rules[1]["ip_version"], 6);
+        assert_eq!(rules[1]["action"], "reject");
+    }
+
     #[test]
     fn rejects_empty_only_list_and_invalid_ports() {
         assert!(NetworkPolicy {

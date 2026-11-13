@@ -598,11 +598,12 @@ impl Desktop {
         let m = Material::new(self.light);
         let mut content = row![].spacing(8).align_y(alignment::Vertical::Center);
         if let Some(icon) = icon {
-            content = content.push(icons::icon(
-                icon,
-                if filled { m.on_secondary } else { m.text },
-                18.,
-            ));
+            let color = if filled { m.on_secondary } else { m.text };
+            content = if icon == "plus" {
+                content.push(icons::native_plus(color, 18.))
+            } else {
+                content.push(icons::icon(icon, color, 18.))
+            };
         }
         content = content.push(
             text(label.to_owned())
@@ -914,9 +915,9 @@ impl Desktop {
                     column![
                         row![
                             text(if has_quality_warning(&self.status) {
-                                "IP (последний подтверждённый)"
+                                "IP ipify (последний подтверждённый)"
                             } else {
-                                "IP-адрес"
+                                "IP (ipify)"
                             })
                             .size(13)
                             .color(m.muted)

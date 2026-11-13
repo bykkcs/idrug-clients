@@ -449,6 +449,9 @@ async fn serve(name: &str, parent_pid: u32, parent: Handle) -> Result<()> {
                     if legacy_active().await? {
                         return Err(ConnectionError::Busy);
                     }
+                    // Reject a stale live adapter from an earlier crashed owner.
+                    // Otherwise an old TUN could be mistaken for this new launch.
+                    wait_tun_stopped().await?;
                     let document = spec.document()?;
                     let (work, bundle, path) =
                         super::privileged_storage::stage(&source_bundle, &document)?;

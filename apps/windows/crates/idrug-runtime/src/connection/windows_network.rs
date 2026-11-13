@@ -261,15 +261,14 @@ mod tests {
     }
     #[test]
     fn readiness_requires_live_named_adapter_and_expected_address() {
-        let a = adapter();
-        assert!(tun_ready_snapshot(&[a.clone()]));
-        let mut down = a.clone();
+        assert!(tun_ready_snapshot(&[adapter()]));
+        let mut down = adapter();
         down.up = false;
         assert!(!tun_ready_snapshot(&[down]));
-        let mut wrong = a.clone();
+        let mut wrong = adapter();
         wrong.addresses.clear();
         assert!(!tun_ready_snapshot(&[wrong]));
-        let mut other = a;
+        let mut other = adapter();
         other.name = "Foreign VPN".into();
         assert!(!tun_ready_snapshot(&[other]));
     }

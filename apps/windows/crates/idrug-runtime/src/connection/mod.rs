@@ -637,7 +637,22 @@ async fn run(
                 Some(evidence),
             ),
             Err(error) => {
+                #[cfg(windows)]
+                if !requires_user_action(error) && current.pending_broker.is_none() {
+                    // A failed HTTPS/DNS probe does not imply a broken broker.
+                    // Reuse it after a verified Stop, avoiding repeated UAC.
+                    if let Some(mut candidate) = current.tun.take() {
+                        match candidate.stop().await {
+                            Ok(()) => reusable_broker = Some(candidate),
+                            Err(_) => current.tun = Some(candidate),
+                        }
+                    }
+                }
                 if let Err(cleanup_err) = current.stop().await {
+                    #[cfg(windows)]
+                    {
+                        reusable_broker = None;
+                    }
                     crate::diagnostics::event(
                         "error",
                         "connection",

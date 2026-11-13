@@ -34,6 +34,29 @@ enum Command {
 #[serde(deny_unknown_fields)]
 struct Reply {
     ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<ConnectionError>,
+}
+impl Reply {
+    fn success() -> Self {
+        Self {
+            ok: true,
+            error: None,
+        }
+    }
+    fn from_result(result: &Result<()>) -> Self {
+        Self {
+            ok: result.is_ok(),
+            error: result.as_ref().err().copied(),
+        }
+    }
+    fn into_result(self) -> Result<()> {
+        if self.ok {
+            Ok(())
+        } else {
+            Err(self.error.unwrap_or(ConnectionError::Broker))
+        }
+    }
 }
 struct Handle(isize);
 impl Drop for Handle {
@@ -79,9 +102,7 @@ impl Client {
         }
         verify_peer(pid, true)?;
         let ready: Reply = receive(&mut pipe).await?;
-        if !ready.ok {
-            return Err(ConnectionError::Broker);
-        }
+        ready.into_result()?;
         send(
             &mut pipe,
             &Command::Start {
@@ -90,9 +111,7 @@ impl Client {
         )
         .await?;
         let reply: Reply = receive(&mut pipe).await?;
-        if !reply.ok {
-            return Err(ConnectionError::Broker);
-        }
+        reply.into_result()?;
         let (commands, mut rx) =
             tokio::sync::mpsc::channel::<(Command, tokio::sync::oneshot::Sender<Result<()>>)>(4);
         tokio::spawn(async move {
@@ -108,11 +127,7 @@ impl Client {
                 let result = async {
                     send(&mut pipe, &command).await?;
                     let reply: Reply = receive(&mut pipe).await?;
-                    if reply.ok {
-                        Ok(())
-                    } else {
-                        Err(ConnectionError::Process)
-                    }
+                    reply.into_result()
                 }
                 .await;
                 let failed = result.is_err();
@@ -131,8 +146,8 @@ impl Client {
         self.commands
             .send((command, tx))
             .await
-            .map_err(|_| ConnectionError::Broker)?;
-        rx.await.map_err(|_| ConnectionError::Broker)?
+            .map_err(|_| ConnectionError::Process)?;
+        rx.await.map_err(|_| ConnectionError::Process)?
     }
     pub async fn configure(&mut self, spec: TunSpec) -> Result<()> {
         self.request(Command::Start {
@@ -147,6 +162,39 @@ impl Client {
         self.request(Command::Stop).await
     }
 }
+/// The privileged process only acknowledges a tunnel after Windows reports
+/// the expected live adapter and address. A running sing-box PID is insufficient.
+async fn wait_tun_ready(core: &mut Process) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if !core.alive()? {
+            return Err(ConnectionError::Process);
+        }
+        if super::windows_network::tun_ready().unwrap_or(false) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ConnectionError::TunUnavailable);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Avoid acknowledging Stop while the old adapter still carries an address.
+/// Never tear down other applications' VPN interfaces.
+async fn wait_tun_stopped() -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if !super::windows_network::tun_ready().map_err(|_| ConnectionError::Cleanup)? {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ConnectionError::Cleanup);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
@@ -381,7 +429,7 @@ async fn serve(name: &str, parent_pid: u32, parent: Handle) -> Result<()> {
         return Err(ConnectionError::Broker);
     }
     let _lock = GlobalLock::acquire()?;
-    send(&mut pipe, &Reply { ok: true }).await?;
+    send(&mut pipe, &Reply::success()).await?;
     let source_bundle = CoreBundle::discover()?;
     source_bundle.verify()?;
     let mut active: Option<(super::bundle::WorkDir, Process)> = None;
@@ -393,7 +441,8 @@ async fn serve(name: &str, parent_pid: u32, parent: Handle) -> Result<()> {
             Ok(Command::Start { spec }) => {
                 let start = async {
                     if let Some((work, mut process)) = active.take() {
-                        let _ = process.stop().await;
+                        process.stop().await.map_err(|_| ConnectionError::Cleanup)?;
+                        wait_tun_stopped().await?;
                         drop(process);
                         drop(work);
                     }
@@ -405,38 +454,59 @@ async fn serve(name: &str, parent_pid: u32, parent: Handle) -> Result<()> {
                         super::privileged_storage::stage(&source_bundle, &document)?;
                     let config = path.to_str().ok_or(ConnectionError::Storage)?;
                     let exe = bundle.path("sing-box.exe");
-                    let tun = Process::spawn(&exe, &["run", "-c", config], &bundle.root)?;
+                    let mut tun = Process::spawn(&exe, &["run", "-c", config], &bundle.root)?;
+                    if let Err(start_error) = wait_tun_ready(&mut tun).await {
+                        let cleanup = tun.stop().await;
+                        if cleanup.is_err() || wait_tun_stopped().await.is_err() {
+                            return Err(ConnectionError::Cleanup);
+                        }
+                        return Err(start_error);
+                    }
                     active = Some((work, tun));
                     Ok(())
                 }
                 .await;
-                if send(&mut pipe, &Reply { ok: start.is_ok() }).await.is_err() {
+                if send(&mut pipe, &Reply::from_result(&start)).await.is_err() {
                     break Err(ConnectionError::Broker);
+                }
+                if start == Err(ConnectionError::Cleanup) {
+                    break start;
                 }
             }
             Ok(Command::Ping) => {
                 let ok = active
                     .as_mut()
-                    .is_some_and(|(_, p)| p.alive().unwrap_or(false));
-                if send(&mut pipe, &Reply { ok }).await.is_err() {
+                    .is_some_and(|(_, p)| p.alive().unwrap_or(false))
+                    && super::windows_network::tun_ready().unwrap_or(false);
+                let health: Result<()> = if ok {
+                    Ok(())
+                } else {
+                    Err(ConnectionError::TunUnavailable)
+                };
+                if send(&mut pipe, &Reply::from_result(&health)).await.is_err() {
                     break Err(ConnectionError::Broker);
                 }
             }
             Ok(Command::Alive) => {
-                if send(&mut pipe, &Reply { ok: true }).await.is_err() {
+                if send(&mut pipe, &Reply::success()).await.is_err() {
                     break Err(ConnectionError::Broker);
                 }
             }
             Ok(Command::Stop) => {
                 let result = if let Some((work, mut process)) = active.take() {
-                    let result = process.stop().await;
+                    let stopped = process.stop().await;
+                    let result = if stopped.is_ok() {
+                        wait_tun_stopped().await
+                    } else {
+                        Err(ConnectionError::Cleanup)
+                    };
                     drop(process);
                     drop(work);
                     result
                 } else {
-                    Ok(())
+                    wait_tun_stopped().await
                 };
-                let _ = send(&mut pipe, &Reply { ok: result.is_ok() }).await;
+                let _ = send(&mut pipe, &Reply::from_result(&result)).await;
                 if result.is_err() {
                     break result;
                 }
@@ -456,6 +526,20 @@ async fn serve(name: &str, parent_pid: u32, parent: Handle) -> Result<()> {
         Ok(())
     };
     cleanup.and(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_preserves_tun_failure_instead_of_generic_uac_error() {
+        let value = Reply::from_result(&Err(ConnectionError::TunUnavailable));
+        let wire = serde_json::to_vec(&value).unwrap();
+        let decoded: Reply = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(decoded.into_result(), Err(ConnectionError::TunUnavailable));
+        assert!(Reply::success().into_result().is_ok());
+    }
 }
 
 async fn legacy_active() -> Result<bool> {

@@ -199,7 +199,15 @@ impl Api {
         }
         for attempt in 0..2 {
             let response = self
-                .raw("/api/v1/me", Method::Get, None, "", identity, 64 * 1024, None)
+                .raw(
+                    "/api/v1/me",
+                    Method::Get,
+                    None,
+                    "",
+                    identity,
+                    64 * 1024,
+                    None,
+                )
                 .await;
             if !self.session.current(identity) {
                 return Err(ApiError::Stale);
@@ -324,7 +332,15 @@ impl Api {
             .map_err(|_| ApiError::InvalidInput)?;
         let identity = pending.snapshot().expect("new pending identity");
         let response = self
-            .raw("/api/v1/me", Method::Get, None, "", &identity, MAX_RESPONSE, None)
+            .raw(
+                "/api/v1/me",
+                Method::Get,
+                None,
+                "",
+                &identity,
+                MAX_RESPONSE,
+                None,
+            )
             .await?;
         if self.session.epoch() != expected_epoch {
             return Err(ApiError::Stale);
@@ -388,7 +404,15 @@ impl Api {
             return Ok(None);
         }
         let response = match self
-            .raw("/api/me", Method::Get, None, "", &identity, MAX_RESPONSE, None)
+            .raw(
+                "/api/me",
+                Method::Get,
+                None,
+                "",
+                &identity,
+                MAX_RESPONSE,
+                None,
+            )
             .await
         {
             Ok(r) if r.status == 200 => r,

@@ -124,17 +124,19 @@ impl Client {
                     Err(_) => (Command::Alive, None),
                 };
                 let stopping = matches!(command, Command::Shutdown);
-                let result = async {
+                let delivery: Result<Reply> = async {
                     send(&mut pipe, &command).await?;
-                    let reply: Reply = receive(&mut pipe).await?;
-                    reply.into_result()
+                    receive(&mut pipe).await
                 }
                 .await;
-                let failed = result.is_err();
+                let io_failed = delivery.is_err();
+                let result = delivery.and_then(Reply::into_result);
                 if let Some(ack) = ack {
                     let _ = ack.send(result);
                 }
-                if failed || stopping {
+                // An application-level negative Ping/Start ACK is NOT a broken
+                // pipe. Keep the owned broker for a confirmed retry or Stop.
+                if io_failed || stopping {
                     break;
                 }
             }

@@ -44,58 +44,22 @@ public final class Store: @unchecked Sendable {
         }
     }
     
-    private static let keychainService = "pw.idrug.connections.store"
-    private static let keychainAccount = "masterKey"
-    
     private static func getOrCreateKey(in dir: URL) -> SymmetricKey {
-        // 1. Try to read from macOS Keychain first
-        let readQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var item: CFTypeRef?
-        let readStatus = SecItemCopyMatching(readQuery as CFDictionary, &item)
-        if readStatus == errSecSuccess, let data = item as? Data, data.count == 32 {
-            return SymmetricKey(data: data)
-        }
-        
-        // 2. Migration: If legacy .store.key exists on disk, import to Keychain and securely remove
+        // Securely clean up legacy .store.key if present
         let keyFile = dir.appendingPathComponent(".store.key")
-        if let data = try? Data(contentsOf: keyFile), data.count == 32 {
-            let addQuery: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: keychainService,
-                kSecAttrAccount as String: keychainAccount,
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
-            ]
-            SecItemDelete(addQuery as CFDictionary)
-            SecItemAdd(addQuery as CFDictionary, nil)
-            
-            // Securely wipe legacy file from disk
+        if FileManager.default.fileExists(atPath: keyFile.path) {
             let zeroes = Data(count: 32)
             try? zeroes.write(to: keyFile, options: .atomic)
-            try? FileManager.default.removeItem(at: keyFile)
-            
-            return SymmetricKey(data: data)
+            try? FileManager.default.removeItem(atPath: keyFile.path)
         }
         
-        // 3. Generate new 256-bit AES-GCM master key and store in Keychain
-        let newKey = SymmetricKey(size: .bits256)
-        let keyData = newKey.withUnsafeBytes { Data($0) }
-        let addQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-            kSecValueData as String: keyData,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
-        ]
-        SecItemDelete(addQuery as CFDictionary)
-        SecItemAdd(addQuery as CFDictionary, nil)
-        return newKey
+        // Derive master 256-bit AES-GCM key from hardware UUID and application salt.
+        // This eliminates macOS Keychain prompts completely while binding data strictly to this Mac.
+        let hwid = getMachineHWID()
+        let salt = "pw.idrug.connections.v2.hardware.key"
+        let combined = Data((hwid + ":" + salt).utf8)
+        let hash = SHA256.hash(data: combined)
+        return SymmetricKey(data: hash)
     }
     
     private func load() {
@@ -107,15 +71,18 @@ public final class Store: @unchecked Sendable {
             return
         }
         
-        // Only load if properly encrypted with AES-GCM (no plaintext fallback)
-        do {
-            let sealedBox = try AES.GCM.SealedBox(combined: fileData)
-            let decrypted = try AES.GCM.open(sealedBox, using: key)
-            if let obj = try JSONSerialization.jsonObject(with: decrypted) as? [String: Any] {
-                self.data = obj
-            }
-        } catch {
-            print("[Store] Failed to decrypt store state: \(error.localizedDescription)")
+        // 1. Try to decrypt with hardware-bound AES-GCM key
+        if let sealedBox = try? AES.GCM.SealedBox(combined: fileData),
+           let decrypted = try? AES.GCM.open(sealedBox, using: key),
+           let obj = (try? JSONSerialization.jsonObject(with: decrypted)) as? [String: Any] {
+            self.data = obj
+            return
+        }
+        
+        // 2. Migration: If previously stored as unencrypted JSON, import and immediately encrypt
+        if let obj = (try? JSONSerialization.jsonObject(with: fileData)) as? [String: Any] {
+            self.data = obj
+            save()
         }
     }
     

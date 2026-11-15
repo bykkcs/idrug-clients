@@ -170,6 +170,8 @@ fn is_tun_adapter(a: &Adapter, ip: IpAddr) -> bool {
     let name_match = lower.contains("idrug")
         || lower.contains("wintun")
         || lower.starts_with("подключение по локальной сети")
+        || lower.starts_with("беспроводная сеть")
+        || lower.starts_with("сетевое подключение")
         || lower.starts_with("local area connection")
         || lower.starts_with("ethernet");
     (name_match || a.name == TUN_NAME || a.name.starts_with(TUN_NAME)) && a.addresses.contains(&ip)
@@ -196,7 +198,9 @@ pub(crate) fn tun_exists() -> Result<bool> {
     let Ok(ip) = TUN_V4.parse::<IpAddr>() else {
         return Ok(false);
     };
-    Ok(adapters.iter().any(|a| is_tun_adapter(a, ip)))
+    Ok(adapters.iter().any(|a| {
+        a.name == TUN_NAME || a.name.starts_with(TUN_NAME) || is_tun_adapter(a, ip)
+    }))
 }
 
 pub(crate) fn verify() -> Result<(bool, bool)> {

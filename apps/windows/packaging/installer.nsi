@@ -52,15 +52,29 @@ Function .onInit
 FunctionEnd
 Section "Install"
  SetShellVarContext current
- ; A directory with our marker, uninstaller or application files belongs to our product.
+ ; A directory with our marker, uninstaller, rollback or application files belongs to our product.
  IfFileExists "$INSTDIR\native-install.marker" target_ok
  IfFileExists "$INSTDIR\Uninstall.exe" target_ok
  IfFileExists "$INSTDIR\idrug-desktop.exe" target_ok
  IfFileExists "$INSTDIR\idrug-runtime.exe" target_ok
  IfFileExists "$INSTDIR\RUNNING.md" target_ok
- IfFileExists "$INSTDIR\*.*" 0 target_ok
- MessageBox MB_ICONSTOP "Папка назначения содержит другую установку или файлы. Выберите пустую папку; старая версия останется на месте."
- Abort
+ IfFileExists "$INSTDIR\rollback\*.*" target_ok
+ IfFileExists "$INSTDIR\cores\*.*" target_ok
+ IfFileExists "$INSTDIR\licenses\*.*" target_ok
+ ; Check if directory has any non-trivial foreign entries (ignoring "." and "..")
+ FindFirst $0 $1 "$INSTDIR\*.*"
+ check_dir_loop:
+   StrCmp $1 "" dir_is_clean
+   StrCmp $1 "." check_dir_next
+   StrCmp $1 ".." check_dir_next
+   FindClose $0
+   MessageBox MB_ICONSTOP "Папка назначения содержит другую установку или файлы. Выберите пустую папку; старая версия останется на месте."
+   Abort
+ check_dir_next:
+   FindNext $0 $1
+   Goto check_dir_loop
+ dir_is_clean:
+   FindClose $0
  target_ok:
  SetOutPath "$INSTDIR"
 
@@ -123,6 +137,8 @@ Section "Install"
  WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
  WriteRegDWORD HKCU "${KEY}" "NoModify" 1
  WriteRegDWORD HKCU "${KEY}" "NoRepair" 1
+ DetailPrint "Предварительная подготовка сетевого адаптера Wintun и правил брандмауэра..."
+ nsExec::ExecToLog '"$INSTDIR\idrug-runtime.exe" --install-setup'
  Goto install_done
  install_failed:
  MessageBox MB_ICONSTOP "Не удалось записать файлы. Пожалуйста, закройте iDRUG (в том числе в системном трее) и повторите установку."
@@ -168,7 +184,9 @@ Section "Uninstall"
  Delete "$INSTDIR\cores\geosite.dat"
  RMDir /r "$INSTDIR\cores"
  RMDir /r "$INSTDIR\licenses"
+ RMDir /r "$INSTDIR\rollback"
  Delete "$INSTDIR\Uninstall.exe"
+ SetOutPath "$TEMP"
  RMDir "$INSTDIR"
- ; Both legacy and Rust user-data directories, logs and rollback are preserved.
+ ; Legacy and Rust user-data directories in AppData\Roaming are preserved.
 SectionEnd

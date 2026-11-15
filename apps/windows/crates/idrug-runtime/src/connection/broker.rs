@@ -1,11 +1,15 @@
 //! Per-connection elevated broker. Typed TUN requests only; caller PID, image and
 //! SID checked on the OS pipe. No imported JSON is ever executed elevated.
-use super::{plan::TunSpec, process::Process, ConnectionError, CoreBundle, Result};
+use super::{
+    plan::{TunSpec, TUN_NAME},
+    process::Process,
+    ConnectionError, CoreBundle, Result,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     mem::{size_of, zeroed},
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
-    path::PathBuf,
+    os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     time::Duration,
 };
@@ -16,7 +20,7 @@ use tokio::{
 use windows_sys::Win32::{
     Foundation::*,
     Security::{Authorization::*, *},
-    System::{Pipes::*, Threading::*},
+    System::{LibraryLoader::*, Pipes::*, Threading::*},
     UI::{Shell::*, WindowsAndMessaging::SW_HIDE},
 };
 const DEADLINE: Duration = Duration::from_secs(25);
@@ -72,8 +76,7 @@ pub(super) struct Client {
     commands: tokio::sync::mpsc::Sender<(Command, tokio::sync::oneshot::Sender<Result<()>>)>,
 }
 impl Client {
-    pub async fn start(spec: TunSpec) -> Result<Self> {
-        spec.document()?;
+    pub async fn warmup() -> Result<Self> {
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(|_| ConnectionError::Random)?;
         let name = format!(
@@ -103,15 +106,6 @@ impl Client {
         verify_peer(pid, true)?;
         let ready: Reply = receive(&mut pipe).await?;
         ready.into_result()?;
-        send(
-            &mut pipe,
-            &Command::Start {
-                spec: Box::new(spec),
-            },
-        )
-        .await?;
-        let reply: Reply = receive(&mut pipe).await?;
-        reply.into_result()?;
         let (commands, mut rx) =
             tokio::sync::mpsc::channel::<(Command, tokio::sync::oneshot::Sender<Result<()>>)>(4);
         tokio::spawn(async move {
@@ -142,6 +136,12 @@ impl Client {
             }
         });
         Ok(Self { commands })
+    }
+    pub async fn start(spec: TunSpec) -> Result<Self> {
+        spec.document()?;
+        let mut client = Self::warmup().await?;
+        client.configure(spec).await?;
+        Ok(client)
     }
     async fn request(&self, command: Command) -> Result<()> {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -197,7 +197,7 @@ async fn wait_tun_ready(core: &mut Process) -> Result<()> {
             );
             return Err(ConnectionError::TunUnavailable);
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
     }
 }
 
@@ -209,18 +209,18 @@ async fn wait_tun_stopped() -> Result<()> {
         let ready = super::windows_network::tun_ready().unwrap_or(false);
         let exists = super::windows_network::tun_exists().unwrap_or(false);
         if !ready && !exists {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
             return Ok(());
         }
         if !ready && tokio::time::Instant::now() + Duration::from_secs(6) >= deadline {
             // Tunnel address is already released; allow starting new tunnel safely
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(ConnectionError::Cleanup);
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -307,6 +307,25 @@ fn process_sid(process: HANDLE) -> Result<String> {
         let result = String::from_utf16_lossy(std::slice::from_raw_parts(sid, n));
         LocalFree(sid.cast());
         Ok(result)
+    }
+}
+fn is_current_process_elevated() -> bool {
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let token = Handle(token as isize);
+        let mut e: TOKEN_ELEVATION = zeroed();
+        let mut n = 0;
+        GetTokenInformation(
+            token.0 as HANDLE,
+            TokenElevation,
+            (&mut e as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut n,
+        ) != 0
+            && e.TokenIsElevated != 0
     }
 }
 fn verify_peer(pid: u32, elevated: bool) -> Result<Handle> {
@@ -396,8 +415,128 @@ async fn receive<S: AsyncReadExt + Unpin, T: serde::de::DeserializeOwned>(
     .map_err(|_| ConnectionError::Broker)?
 }
 
+fn ensure_firewall_rule(program: &Path) {
+    let Some(prog_str) = program.to_str() else {
+        return;
+    };
+    let clean = prog_str.strip_prefix(r"\\?\").unwrap_or(prog_str);
+    let rule_name = format!(
+        "iDRUG Connections ({})",
+        program
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("core")
+    );
+    let _ = std::process::Command::new("netsh.exe")
+        .args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            &format!("name={rule_name}"),
+            &format!("program={clean}"),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    for dir in ["in", "out"] {
+        let _ = std::process::Command::new("netsh.exe")
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={rule_name}"),
+                &format!("dir={dir}"),
+                "action=allow",
+                &format!("program={clean}"),
+                "enable=yes",
+                "profile=any",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
+/// Pre-loads `wintun.dll` and briefly creates/closes the adapter when idle so
+/// Windows PnP Device Manager registers the signed `wintun.sys` kernel driver
+/// during installation or startup rather than stalling on the first Connect.
+fn preinstall_wintun_driver(wintun_dll: &Path) {
+    if super::windows_network::tun_exists().unwrap_or(false) {
+        return;
+    }
+    unsafe {
+        let dll = wide(wintun_dll.as_os_str());
+        let module = LoadLibraryExW(dll.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
+        if module.is_null() {
+            return;
+        }
+        type CreateAdapterFn =
+            unsafe extern "system" fn(*const u16, *const u16, *const u128) -> isize;
+        type CloseAdapterFn = unsafe extern "system" fn(isize);
+        let create_fn = GetProcAddress(module, b"WintunCreateAdapter\0".as_ptr());
+        let close_fn = GetProcAddress(module, b"WintunCloseAdapter\0".as_ptr());
+        if let (Some(create_raw), Some(close_raw)) = (create_fn, close_fn) {
+            let create_adapter: CreateAdapterFn = std::mem::transmute(create_raw);
+            let close_adapter: CloseAdapterFn = std::mem::transmute(close_raw);
+            let name = wide(std::ffi::OsStr::new(TUN_NAME));
+            let pool = wide(std::ffi::OsStr::new("Wintun"));
+            let adapter = create_adapter(name.as_ptr(), pool.as_ptr(), null());
+            if adapter != 0 {
+                close_adapter(adapter);
+            }
+        }
+        FreeLibrary(module);
+    }
+}
+
+fn prewarm_privileged_environment(source_bundle: &CoreBundle) -> Result<CoreBundle> {
+    let protected = super::privileged_storage::prestage(source_bundle)?;
+    for name in ["sing-box.exe", "xray.exe", "idrug-probe.exe"] {
+        ensure_firewall_rule(&protected.path(name));
+        ensure_firewall_rule(&source_bundle.path(name));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        ensure_firewall_rule(&exe);
+        if let Some(parent) = exe.parent() {
+            ensure_firewall_rule(&parent.join("idrug-desktop.exe"));
+            ensure_firewall_rule(&parent.join("idrug-runtime.exe"));
+        }
+    }
+    preinstall_wintun_driver(&protected.path("wintun.dll"));
+    Ok(protected)
+}
+
+pub fn install_setup() -> Result<()> {
+    let bundle = CoreBundle::discover()?;
+    bundle.verify()?;
+    if is_current_process_elevated() {
+        let _ = prewarm_privileged_environment(&bundle)?;
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(|_| ConnectionError::Broker)?;
+    if let Ok(handle) = launch(exe, "--install-setup-elevated".into()) {
+        unsafe {
+            WaitForSingleObject(handle.0 as HANDLE, 30_000);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn entry() -> Option<std::process::ExitCode> {
     let args = std::env::args().collect::<Vec<_>>();
+    if args.get(1).map(String::as_str) == Some("--install-setup-elevated") {
+        let ok = CoreBundle::discover()
+            .and_then(|b| {
+                b.verify()?;
+                prewarm_privileged_environment(&b)
+            })
+            .is_ok();
+        return Some(if ok {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        });
+    }
     if args.get(1).map(String::as_str) != Some("--tun-broker") {
         return None;
     }
@@ -469,10 +608,11 @@ async fn serve(name: &str, parent_pid: u32, parent: Handle) -> Result<()> {
         let _ = send(&mut pipe, &Reply::from_result(&Err(*error))).await;
     }
     let _lock = lock?;
-    // Verify privileged binaries before acknowledging broker readiness.
-    // Previously a missing core surfaced as a misleading UAC/IPC failure.
+    // Verify privileged binaries and pre-stage ProgramData + firewall rules
+    // before acknowledging broker readiness so Connect is instantaneous.
     let bundle = CoreBundle::discover().and_then(|bundle| {
         bundle.verify()?;
+        let _ = prewarm_privileged_environment(&bundle);
         Ok(bundle)
     });
     if let Err(error) = &bundle {

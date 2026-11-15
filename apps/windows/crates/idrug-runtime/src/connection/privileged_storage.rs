@@ -39,10 +39,36 @@ fn create(path: &Path) -> Result<()> {
         };
         let name = wide(path.as_os_str());
         let ok = CreateDirectoryW(name.as_ptr(), &sa);
-        LocalFree(sd);
         if ok == 0 && !path.is_dir() {
+            LocalFree(sd);
             return Err(ConnectionError::Storage);
         }
+        if verify_directory(path).is_ok() {
+            LocalFree(sd);
+            return Ok(());
+        }
+        // Repair existing directory ACLs/owner if created by an earlier installer or OS default
+        let mut owner = null_mut();
+        let mut defaulted_owner = 0;
+        let mut dacl = null_mut();
+        let mut present = 0;
+        let mut defaulted_dacl = 0;
+        if GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted_owner) != 0
+            && GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted_dacl) != 0
+        {
+            let _ = SetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner,
+                null_mut(),
+                dacl,
+                null_mut(),
+            );
+        }
+        LocalFree(sd);
         verify_directory(path)
     }
 }
@@ -126,10 +152,7 @@ fn verify_directory(path: &Path) -> Result<()> {
         result
     }
 }
-pub(super) fn stage(
-    bundle: &CoreBundle,
-    document: &serde_json::Value,
-) -> Result<(WorkDir, CoreBundle, PathBuf)> {
+fn program_data_root() -> Result<PathBuf> {
     let program_data = unsafe {
         let mut path = null_mut();
         if SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, null_mut(), &mut path) < 0 {
@@ -145,13 +168,24 @@ pub(super) fn stage(
         CoTaskMemFree(path.cast());
         result
     };
-    let root = program_data.join("iDRUG Connections");
+    Ok(program_data.join("iDRUG Connections"))
+}
+pub(super) fn prestage(bundle: &CoreBundle) -> Result<CoreBundle> {
+    let root = program_data_root()?;
     create(&root)?;
     let cores_dir = root.join("cores");
     create(&cores_dir)?;
     bundle.stage_into(&cores_dir)?;
     let protected = CoreBundle::new(cores_dir)?;
     protected.verify()?;
+    Ok(protected)
+}
+pub(super) fn stage(
+    bundle: &CoreBundle,
+    document: &serde_json::Value,
+) -> Result<(WorkDir, CoreBundle, PathBuf)> {
+    let root = program_data_root()?;
+    let protected = prestage(bundle)?;
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|_| ConnectionError::Random)?;
     let session_path = root.join(format!(

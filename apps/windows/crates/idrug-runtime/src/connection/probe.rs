@@ -195,6 +195,19 @@ impl Monitor {
     }
 }
 
+async fn check_proxy_target(client: &reqwest::Client, host: &str) -> Result<()> {
+    let response = client
+        .get(format!("https://{host}/generate_204"))
+        .send()
+        .await
+        .map_err(|_| ConnectionError::ProxyUnavailable)?;
+    if response.status() == 204 && response.content_length().unwrap_or(0) == 0 {
+        Ok(())
+    } else {
+        Err(ConnectionError::ProxyUnavailable)
+    }
+}
+
 pub(crate) async fn proxy(plan: &Plan) -> Result<()> {
     let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{}", plan.probe_port))
         .map_err(|_| ConnectionError::Probe)?
@@ -206,18 +219,22 @@ pub(crate) async fn proxy(plan: &Plan) -> Result<()> {
         .timeout(TIMEOUT)
         .build()
         .map_err(|_| ConnectionError::Probe)?;
-    for host in TARGETS {
-        if let Ok(response) = client
-            .get(format!("https://{host}/generate_204"))
-            .send()
-            .await
-        {
-            if response.status() == 204 && response.content_length().unwrap_or(0) == 0 {
+    let mut a = Box::pin(check_proxy_target(&client, TARGETS[0]));
+    let mut b = Box::pin(check_proxy_target(&client, TARGETS[1]));
+    tokio::select! {
+        res = &mut a => {
+            if res.is_ok() {
                 return Ok(());
             }
+            b.await
+        }
+        res = &mut b => {
+            if res.is_ok() {
+                return Ok(());
+            }
+            a.await
         }
     }
-    Err(ConnectionError::ProxyUnavailable)
 }
 
 pub(crate) async fn socks_udp(plan: &Plan) -> Result<()> {

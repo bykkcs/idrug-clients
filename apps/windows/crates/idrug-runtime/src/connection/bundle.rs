@@ -11,11 +11,20 @@ pub struct CoreBundle {
 }
 impl CoreBundle {
     pub fn new(root: PathBuf) -> Result<Self> {
-        Ok(Self {
-            root: root
-                .canonicalize()
-                .map_err(|_| ConnectionError::Integrity)?,
-        })
+        let canonical = root
+            .canonicalize()
+            .map_err(|_| ConnectionError::Integrity)?;
+        #[cfg(windows)]
+        let canonical = if let Some(s) = canonical.to_str() {
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                PathBuf::from(stripped)
+            } else {
+                canonical
+            }
+        } else {
+            canonical
+        };
+        Ok(Self { root: canonical })
     }
     pub fn discover() -> Result<Self> {
         let exe = std::env::current_exe().map_err(|_| ConnectionError::Integrity)?;

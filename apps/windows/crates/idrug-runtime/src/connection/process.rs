@@ -2,6 +2,16 @@
 use super::{ConnectionError, Result};
 use std::{path::Path, time::Duration};
 
+#[cfg(any(windows, test))]
+fn clean_windows_path(p: &Path) -> std::ffi::OsString {
+    if let Some(s) = p.to_str() {
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return std::ffi::OsString::from(stripped);
+        }
+    }
+    p.as_os_str().to_owned()
+}
+
 /// Xray checks the dotted flag before its uppercase alias. Pin both in the
 /// child only: inherited settings from another VPN must not redirect verified
 /// GeoIP/GeoSite reads, and process-wide set_var would race concurrent starts.
@@ -10,6 +20,7 @@ fn asset_environment(
     inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     assets: &Path,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let clean_assets = clean_windows_path(assets);
     let mut environment = inherited
         .into_iter()
         .filter(|(key, _)| {
@@ -18,7 +29,7 @@ fn asset_environment(
         })
         .collect::<Vec<_>>();
     for key in ["XRAY_LOCATION_ASSET", "xray.location.asset"] {
-        environment.push((key.into(), assets.as_os_str().to_owned()));
+        environment.push((key.into(), clean_assets.clone()));
     }
     environment.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
     environment
@@ -36,6 +47,13 @@ mod native {
         Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_TIMEOUT},
         System::{JobObjects::*, Threading::*},
     };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GenerateConsoleCtrlEvent(dwCtrlEvent: u32, dwProcessGroupId: u32) -> i32;
+    }
+    const CTRL_BREAK_EVENT: u32 = 1;
+
     pub struct Process {
         process: isize,
         job: isize,
@@ -57,14 +75,18 @@ mod native {
     impl Process {
         pub fn spawn(exe: &Path, args: &[&str], cwd: &Path) -> Result<Self> {
             let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<_>>();
-            let application = wide(exe.as_os_str());
-            let text = std::iter::once(exe.to_string_lossy().into_owned())
-                .chain(args.iter().map(|s| s.to_string()))
+            let clean_exe = clean_windows_path(exe);
+            let clean_cwd = clean_windows_path(cwd);
+            let application = wide(&clean_exe);
+            let text = std::iter::once(clean_exe.to_string_lossy().into_owned())
+                .chain(args.iter().map(|s| {
+                    s.strip_prefix(r"\\?\").unwrap_or(s).to_string()
+                }))
                 .map(|s| quote(&s))
                 .collect::<Vec<_>>()
                 .join(" ");
             let mut command = wide(std::ffi::OsStr::new(&text));
-            let directory = wide(cwd.as_os_str());
+            let directory = wide(&clean_cwd);
             let mut environment = Vec::new();
             for (key, value) in asset_environment(std::env::vars_os(), cwd) {
                 environment.extend(key.encode_wide());
@@ -108,6 +130,7 @@ mod native {
                     1,
                     CREATE_SUSPENDED
                         | CREATE_NO_WINDOW
+                        | CREATE_NEW_PROCESS_GROUP
                         | EXTENDED_STARTUPINFO_PRESENT
                         | CREATE_UNICODE_ENVIRONMENT,
                     environment.as_ptr().cast(),
@@ -174,6 +197,34 @@ mod native {
             Ok(Some(code))
         }
         pub async fn stop(&mut self) -> Result<()> {
+            if !self.alive()? {
+                crate::diagnostics::event(
+                    "info",
+                    "process",
+                    "reaped",
+                    serde_json::json!({"core_pid":self.pid,"elapsed_ms":self.started.elapsed().as_millis()}),
+                );
+                return Ok(());
+            }
+            // Send CTRL_BREAK_EVENT to the child's process group first so Go
+            // cores (especially sing-box with Wintun) run WintunCloseAdapter
+            // and clean up routes instead of leaving an orphaned PnP device.
+            unsafe {
+                let _ = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.pid);
+            }
+            let graceful_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+            while tokio::time::Instant::now() < graceful_deadline {
+                if !self.alive()? {
+                    crate::diagnostics::event(
+                        "info",
+                        "process",
+                        "reaped",
+                        serde_json::json!({"core_pid":self.pid,"elapsed_ms":self.started.elapsed().as_millis(),"graceful":true}),
+                    );
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
             unsafe {
                 TerminateJobObject(self.job as HANDLE, 1);
             }
@@ -221,6 +272,7 @@ mod native {
     impl Drop for Process {
         fn drop(&mut self) {
             unsafe {
+                let _ = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.pid);
                 TerminateJobObject(self.job as HANDLE, 1);
                 CloseHandle(self.job as HANDLE);
                 CloseHandle(self.process as HANDLE);

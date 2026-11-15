@@ -625,8 +625,11 @@ impl TunSpec {
         }
         // Capture IPv6 even in IPv4-only mode; the reject rule must see it.
         // Otherwise the physical IPv6 default route would bypass this TUN.
+        // Use the built-in gvisor userspace TCP/UDP stack so Windows Defender
+        // Firewall on "Unidentified network" (Public) Wintun adapters never
+        // drops inbound NAT TCP SYN packets to sing-box's local listener.
         let addresses = vec!["198.18.0.1/30", "fdfe:dcba:9876::1/126"];
-        let mut document = json!({"log":{"level":"warn"},"certificate":{"store":"mozilla"},"dns":{"reverse_mapping":smart,"servers":[{"type":"https","tag":"secure","server":"1.1.1.1","path":"/dns-query","tls":{"enabled":true,"server_name":"cloudflare-dns.com"},"detour":"health"}],"final":"secure","strategy":"ipv4_only"},"inbounds":[{"type":"tun","tag":"tun-in","interface_name":TUN_NAME,"address":addresses,"mtu":1400,"auto_route":true,"strict_route":strict,"route_exclude_address":excludes,"stack":"mixed"}],"outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":self.port,"version":"5","username":self.username,"password":self.password},{"type":"socks","tag":"health","server":"127.0.0.1","server_port":self.probe_port,"version":"5","username":self.username,"password":self.password},{"type":"direct","tag":"direct"}],"route":{"auto_detect_interface":true,"default_domain_resolver":"secure","rules":rules,"final":if self.policy.split_mode==SplitMode::Only||smart{"direct"}else{"proxy"}}});
+        let mut document = json!({"log":{"level":"warn"},"certificate":{"store":"mozilla"},"dns":{"reverse_mapping":smart,"servers":[{"type":"https","tag":"secure","server":"1.1.1.1","path":"/dns-query","tls":{"enabled":true,"server_name":"cloudflare-dns.com"},"detour":"health"}],"final":"secure","strategy":"ipv4_only"},"inbounds":[{"type":"tun","tag":"tun-in","interface_name":TUN_NAME,"address":addresses,"mtu":1400,"auto_route":true,"strict_route":strict,"route_exclude_address":excludes,"stack":"gvisor"}],"outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":self.port,"version":"5","username":self.username,"password":self.password},{"type":"socks","tag":"health","server":"127.0.0.1","server_port":self.probe_port,"version":"5","username":self.username,"password":self.password},{"type":"direct","tag":"direct"}],"route":{"auto_detect_interface":true,"default_domain_resolver":"secure","rules":rules,"final":if self.policy.split_mode==SplitMode::Only||smart{"direct"}else{"proxy"}}});
         if split {
             let servers = document["dns"]["servers"]
                 .as_array_mut()
@@ -688,6 +691,7 @@ mod tests {
         let spec = p.tun_spec(vec![]);
         let doc = spec.document().unwrap();
         assert_eq!(doc["inbounds"][0]["strict_route"], false);
+        assert_eq!(doc["inbounds"][0]["stack"], "gvisor");
         assert_eq!(doc["outbounds"][1]["server_port"], 25002);
         let health = doc["route"]["rules"]
             .as_array()

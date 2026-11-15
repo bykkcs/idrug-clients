@@ -1,19 +1,32 @@
 import Foundation
 import AppKit
+import CryptoKit
 
 public enum PrivilegeError: LocalizedError {
     case coreNotFound
+    case helperNotFound
+    case plistNotFound
+    case integrityFailed
     case authorizationFailed(String)
     case userCancelled
+    case helperNotResponding
     
     public var errorDescription: String? {
         switch self {
         case .coreNotFound:
             return "Файл ядра sing-box не найден в ресурсах приложения."
+        case .helperNotFound:
+            return "Служебный компонент idrug-vpn-helper не найден в ресурсах приложения."
+        case .plistNotFound:
+            return "Конфигурация службы launchd не найдена в ресурсах приложения."
+        case .integrityFailed:
+            return "Нарушена целостность исполняемых файлов VPN."
         case .authorizationFailed(let msg):
-            return "Ошибка авторизации: \(msg)"
+            return "Ошибка авторизации администратора: \(msg)"
         case .userCancelled:
             return "Запрос разрешения администратора был отменён пользователем."
+        case .helperNotResponding:
+            return "Системная служба VPN helper не отвечает после запуска."
         }
     }
 }
@@ -21,24 +34,34 @@ public enum PrivilegeError: LocalizedError {
 public final class PrivilegedCoreManager: @unchecked Sendable {
     public static let shared = PrivilegedCoreManager()
     
-    public static let standardHelperPath = "/Library/Application Support/idrug-connections/cores/sing-box"
+    public static let coresDirectoryPath = "/Library/Application Support/idrug-connections/cores"
+    public static let standardCorePath = "/Library/Application Support/idrug-connections/cores/sing-box"
+    public static let standardXrayPath = "/Library/Application Support/idrug-connections/cores/xray"
+    public static let standardProbePath = "/Library/Application Support/idrug-connections/cores/idrug-probe"
+    public static let standardHelperPath = "/Library/Application Support/idrug-connections/helpers/idrug-vpn-helper"
+    public static let launchDaemonPlistPath = "/Library/LaunchDaemons/pw.idrug.vpn.helper.plist"
     
-    private let lock = NSLock()
+    // Backwards-compatibility alias
+    public static var helperLauncherPath: String { standardHelperPath }
     
     public init() {}
     
-    public func findBundledCore() -> String? {
-        let candidates: [String?] = [
-            Bundle.main.resourceURL?.appendingPathComponent("cores/sing-box").path,
-            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/cores/sing-box").path,
-            FileManager.default.currentDirectoryPath + "/Sources/iDrug/Resources/cores/sing-box",
-            FileManager.default.currentDirectoryPath + "/idrug-clients/apps/macos/Sources/iDrug/Resources/cores/sing-box",
-            "/tmp/singbox_build/sing-box",
-            "/opt/homebrew/bin/sing-box",
-            "/usr/local/bin/sing-box"
-        ]
+    /// Finds a bundled binary inside `Resources/cores/<name>`
+    public func findBundledCoreBinary(named name: String) -> String? {
+        var candidates: [URL] = []
+        if let res = Bundle.main.resourceURL {
+            candidates.append(res.appendingPathComponent("cores/\(name)"))
+        }
+        candidates.append(Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/cores/\(name)"))
         
-        for path in candidates.compactMap({ $0 }) {
+        let devPath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // Core
+            .deletingLastPathComponent() // iDrug
+            .appendingPathComponent("Resources/cores/\(name)")
+        candidates.append(devPath)
+        
+        for url in candidates {
+            let path = url.standardized.path
             if FileManager.default.isExecutableFile(atPath: path) {
                 return path
             }
@@ -46,7 +69,89 @@ public final class PrivilegedCoreManager: @unchecked Sendable {
         return nil
     }
     
-    public func isPrivileged(path: String) -> Bool {
+    /// Finds bundled sing-box binary in application resources or dev folders
+    public func findBundledCore() -> String? {
+        return findBundledCoreBinary(named: "sing-box")
+    }
+    
+    public func hasInstalledXrayCore() -> Bool {
+        return isValidRootBinary(path: Self.standardXrayPath)
+    }
+    
+    public func hasInstalledAwgProbe() -> Bool {
+        return isValidRootBinary(path: Self.standardProbePath)
+    }
+    
+    /// Finds bundled helper daemon binary
+    public func findBundledHelper() -> String? {
+        var candidates: [URL] = []
+        if let res = Bundle.main.resourceURL {
+            candidates.append(res.appendingPathComponent("helpers/idrug-vpn-helper"))
+        }
+        candidates.append(Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/helpers/idrug-vpn-helper"))
+        candidates.append(Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/idrug-vpn-helper"))
+        
+        // Next to current executable
+        let execUrl = URL(fileURLWithPath: ProcessInfo.processInfo.arguments.first ?? "")
+        candidates.append(execUrl.deletingLastPathComponent().appendingPathComponent("idrug-vpn-helper"))
+        
+        // Build folder fallbacks
+        let devPath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // Core
+            .deletingLastPathComponent() // iDrug
+            .deletingLastPathComponent() // Sources
+            .deletingLastPathComponent() // idrug-macos
+            .appendingPathComponent(".build/release/idrug-vpn-helper")
+        candidates.append(devPath)
+        
+        let devDebugPath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent(".build/debug/idrug-vpn-helper")
+        candidates.append(devDebugPath)
+        
+        for url in candidates {
+            let path = url.standardized.path
+            if FileManager.default.isExecutableFile(atPath: path) {
+                return path
+            }
+        }
+        return nil
+    }
+    
+    /// Finds bundled LaunchDaemon plist template
+    public func findBundledPlist() -> String? {
+        var candidates: [URL] = []
+        if let res = Bundle.main.resourceURL {
+            candidates.append(res.appendingPathComponent("pw.idrug.vpn.helper.plist"))
+        }
+        candidates.append(Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/pw.idrug.vpn.helper.plist"))
+        
+        let devPath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // Core
+            .deletingLastPathComponent() // iDrug
+            .appendingPathComponent("Resources/pw.idrug.vpn.helper.plist")
+        candidates.append(devPath)
+        
+        for url in candidates {
+            let path = url.standardized.path
+            if FileManager.default.fileExists(atPath: path) {
+                return path
+            }
+        }
+        return nil
+    }
+    
+    /// Verifies SHA-256 hash of a file
+    public static func computeSHA256(path: String) -> String? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+    
+    /// Checks that the installed binary has mode 0755, owned by root, and has NO SUID bit (MAC-03)
+    public func isValidRootBinary(path: String) -> Bool {
         guard FileManager.default.fileExists(atPath: path),
               let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let owner = attrs[.ownerAccountID] as? NSNumber,
@@ -54,52 +159,95 @@ public final class PrivilegedCoreManager: @unchecked Sendable {
             return false
         }
         let perms = posix.uint16Value
-        // Check if owned by root (UID 0) and has setuid bit set (0o4000)
-        return owner.intValue == 0 && (perms & 0o4000) != 0
-    }
-    
-    public func getCoreVersion(path: String) -> String? {
-        guard FileManager.default.isExecutableFile(atPath: path) else { return nil }
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: path)
-        task.arguments = ["version"]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        try? task.run()
-        task.waitUntilExit()
-        guard task.terminationStatus == 0 else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    
-    public func preparePrivilegedCore() async throws -> String {
-        let target = Self.standardHelperPath
+        let isRoot = (owner.intValue == 0)
+        let isExecutable = (perms & 0o111) != 0
+        let isSUID = (perms & 0o4000) != 0 // MUST NOT be SUID (MAC-03)
         
-        guard let source = findBundledCore() else {
+        return isRoot && isExecutable && !isSUID
+    }
+    
+    public func isValidInstalledCore(path: String) -> Bool {
+        return isValidRootBinary(path: path)
+    }
+    
+    private static func shellSingleQuoted(_ raw: String) -> String {
+        return "'" + raw.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+    
+    /// Prepares privileged environment (helper daemon + non-SUID sing-box core and optional xray/idrug-probe).
+    /// If daemon is already running and core is valid, returns immediately without user interruption.
+    public func preparePrivilegedEnvironment() async throws -> String {
+        let coreTarget = Self.standardCorePath
+        let helperTarget = Self.standardHelperPath
+        let plistTarget = Self.launchDaemonPlistPath
+        
+        guard let bundledCore = findBundledCore() else {
             throw PrivilegeError.coreNotFound
         }
         
-        // 1. If standard helper is already installed, privileged, and matches bundled version, use it directly
-        if isPrivileged(path: target) {
-            let targetVer = getCoreVersion(path: target)
-            let sourceVer = getCoreVersion(path: source)
-            if targetVer != nil && targetVer == sourceVer {
-                return target
+        // 1. Fast path: Helper is active and core is properly installed with matching hash
+        let helperAlive = await VPNHelperClient.shared.ping()
+        if helperAlive && isValidRootBinary(path: coreTarget) {
+            let targetHash = Self.computeSHA256(path: coreTarget)
+            let bundledHash = Self.computeSHA256(path: bundledCore)
+            if targetHash != nil && targetHash == bundledHash {
+                return coreTarget
             }
         }
         
-        // 2. If source itself is already privileged and up to date, use it
-        if isPrivileged(path: source) {
-            return source
+        // 2. Slow path: We need root elevation once to install the LaunchDaemon helper & cores
+        guard let bundledHelper = findBundledHelper() else {
+            throw PrivilegeError.helperNotFound
+        }
+        guard let bundledPlist = findBundledPlist() else {
+            throw PrivilegeError.plistNotFound
         }
         
-        // 3. Request administrator privileges via macOS native security dialog to copy & setuid
-        let targetDir = (target as NSString).deletingLastPathComponent
+        let coreDir = (coreTarget as NSString).deletingLastPathComponent
+        let helperDir = (helperTarget as NSString).deletingLastPathComponent
+        let bundledCoresDir = (bundledCore as NSString).deletingLastPathComponent
+        
+        var shellCmds: [String] = [
+            "mkdir -p \(Self.shellSingleQuoted(coreDir))",
+            "mkdir -p \(Self.shellSingleQuoted(helperDir))",
+            "cp -f \(Self.shellSingleQuoted(bundledCore)) \(Self.shellSingleQuoted(coreTarget))",
+            "chown root:admin \(Self.shellSingleQuoted(coreTarget))",
+            "chmod 0755 \(Self.shellSingleQuoted(coreTarget))"
+        ]
+        
+        // Also copy optional xray, idrug-probe, geoip.dat, geosite.dat if present in bundled cores directory
+        for extra in ["xray", "idrug-probe", "geoip.dat", "geosite.dat"] {
+            let srcExtra = (bundledCoresDir as NSString).appendingPathComponent(extra)
+            let dstExtra = (coreDir as NSString).appendingPathComponent(extra)
+            if FileManager.default.fileExists(atPath: srcExtra) {
+                let mode = extra.hasSuffix(".dat") ? "0644" : "0755"
+                shellCmds.append("cp -f \(Self.shellSingleQuoted(srcExtra)) \(Self.shellSingleQuoted(dstExtra))")
+                shellCmds.append("chown root:admin \(Self.shellSingleQuoted(dstExtra))")
+                shellCmds.append("chmod \(mode) \(Self.shellSingleQuoted(dstExtra))")
+            }
+        }
+        
+        shellCmds.append(contentsOf: [
+            "cp -f \(Self.shellSingleQuoted(bundledHelper)) \(Self.shellSingleQuoted(helperTarget))",
+            "chown root:admin \(Self.shellSingleQuoted(helperTarget))",
+            "chmod 0755 \(Self.shellSingleQuoted(helperTarget))",
+            "cp -f \(Self.shellSingleQuoted(bundledPlist)) \(Self.shellSingleQuoted(plistTarget))",
+            "chown root:wheel \(Self.shellSingleQuoted(plistTarget))",
+            "chmod 0644 \(Self.shellSingleQuoted(plistTarget))",
+            "(launchctl unload \(Self.shellSingleQuoted(plistTarget)) 2>/dev/null || true)",
+            "launchctl load -w \(Self.shellSingleQuoted(plistTarget))"
+        ])
+        
+        let fullCommand = shellCmds.joined(separator: " && ")
+        let escapedForAppleScript = fullCommand
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        
         let script = """
-        do shell script "mkdir -p '\(targetDir)' && cp '\(source)' '\(target)' && chown root:admin '\(target)' && chmod 4755 '\(target)'" with administrator privileges with prompt "«iDRUG Connections» запрашивает разрешение администратора для установки актуального ядра VPN 1.14 (TUN-интерфейс)."
+        do shell script "\(escapedForAppleScript)" with administrator privileges with prompt "«iDRUG Connections» запрашивает разрешение администратора для безопасной установки системной службы управления VPN."
         """
         
-        return try await withCheckedThrowingContinuation { continuation in
+        let installSuccess: Bool = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 var errorDict: NSDictionary?
                 let appleScript = NSAppleScript(source: script)
@@ -107,7 +255,7 @@ public final class PrivilegedCoreManager: @unchecked Sendable {
                 
                 if let err = errorDict {
                     let errNum = err[NSAppleScript.errorNumber] as? Int ?? 0
-                    if errNum == -128 { // User canceled authorization
+                    if errNum == -128 {
                         continuation.resume(throwing: PrivilegeError.userCancelled)
                     } else {
                         let errMsg = err[NSAppleScript.errorMessage] as? String ?? "Ошибка авторизации"
@@ -115,13 +263,27 @@ public final class PrivilegedCoreManager: @unchecked Sendable {
                     }
                     return
                 }
-                
-                if FileManager.default.isExecutableFile(atPath: target) {
-                    continuation.resume(returning: target)
-                } else {
-                    continuation.resume(throwing: PrivilegeError.authorizationFailed("Файл ядра не появился по пути назначения"))
-                }
+                continuation.resume(returning: true)
             }
         }
+        
+        guard installSuccess else {
+            throw PrivilegeError.authorizationFailed("Не удалось завершить установку службы")
+        }
+        
+        // 3. Wait up to 3.5 seconds for the helper daemon socket to respond
+        for _ in 0..<35 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            if await VPNHelperClient.shared.ping() {
+                return coreTarget
+            }
+        }
+        
+        throw PrivilegeError.helperNotResponding
+    }
+    
+    /// Backwards compatibility method
+    public func preparePrivilegedCore() async throws -> String {
+        return try await preparePrivilegedEnvironment()
     }
 }

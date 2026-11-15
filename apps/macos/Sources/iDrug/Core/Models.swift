@@ -1,5 +1,47 @@
 import Foundation
 
+// MARK: - App Constants & Error Sanitizer
+
+public enum AppConstants {
+    public static let appVersion = "0.1.12"
+    public static let tunIpv4 = "198.18.0.1"
+    public static let tunIpv4Cidr = "198.18.0.1/30"
+    public static let tunIpv6Cidr = "fdfe:dcba:9876::1/126"
+}
+
+public enum ErrorSanitizer {
+    public static func sanitize(_ raw: String) -> String {
+        if raw.contains("Подписка пуста") || raw.contains("активную подписку") {
+            return "В аккаунте нет активных серверов. Проверьте подписку."
+        }
+        if raw.contains("Нужен клиент с поддержкой HWID") || raw.contains("HWID") || raw.contains("hwid") {
+            return "Не удалось привязать устройство. Перезайдите в аккаунт."
+        }
+        if raw.contains("Не удалось подготовить сетевой интерфейс") || raw.contains("Wintun") || raw.contains("utun") {
+            return "Не удалось запустить сетевой адаптер VPN. Проверьте разрешение администратора."
+        }
+        if raw.contains("Игровой профиль пока не выдан") {
+            return "Игровой режим пока не подключён для этого аккаунта."
+        }
+        if raw.contains("Сначала войдите") {
+            return "Сначала войдите в аккаунт iDRUG."
+        }
+        if raw.contains("Сессия истекла") {
+            return "Сессия истекла. Войдите снова."
+        }
+        if raw.contains("Список сайтов для режима Smart") {
+            return "Не удалось загрузить список сайтов. Повторите попытку."
+        }
+        if raw.contains("Сервер вернул некорректный") {
+            return "Сервер временно недоступен. Попробуйте позже."
+        }
+        if raw.contains("Туннель не поднялся") || raw.contains("Проверка соединения не прошла") {
+            return "Не удалось установить защищённое соединение. Попробуйте другую локацию."
+        }
+        return raw
+    }
+}
+
 // MARK: - Engine & Configuration Types
 
 public enum Engine: String, Codable, Sendable {
@@ -40,24 +82,35 @@ public struct ImportedProfile: @unchecked Sendable {
     }
     
     public func primaryEndpoint() -> (host: String, port: UInt16)? {
-        guard let outbounds = document["outbounds"] as? [[String: Any]] else { return nil }
-        for o in outbounds {
-            for key in ["vnext", "servers"] {
-                if let settings = o["settings"] as? [String: Any],
-                   let servers = settings[key] as? [[String: Any]] {
-                    for item in servers {
-                        if let addr = item["address"] as? String,
-                           let portNum = (item["port"] as? NSNumber)?.uint16Value,
-                           !addr.isEmpty, portNum > 0 {
-                            return (addr, portNum)
+        if let outbounds = document["outbounds"] as? [[String: Any]] {
+            for o in outbounds {
+                for key in ["vnext", "servers"] {
+                    if let settings = o["settings"] as? [String: Any],
+                       let servers = settings[key] as? [[String: Any]] {
+                        for item in servers {
+                            if let addr = item["address"] as? String,
+                               let portNum = (item["port"] as? NSNumber)?.uint16Value,
+                               !addr.isEmpty, portNum > 0 {
+                                return (addr, portNum)
+                            }
                         }
                     }
                 }
+                if let server = o["server"] as? String,
+                   let portNum = (o["server_port"] as? NSNumber)?.uint16Value,
+                   !server.isEmpty, portNum > 0 {
+                    return (server, portNum)
+                }
             }
-            if let server = o["server"] as? String,
-               let portNum = (o["server_port"] as? NSNumber)?.uint16Value,
-               !server.isEmpty, portNum > 0 {
-                return (server, portNum)
+        }
+        if let endpoints = document["endpoints"] as? [[String: Any]] {
+            for ep in endpoints {
+                if let peers = ep["peers"] as? [[String: Any]], let first = peers.first,
+                   let addr = (first["address"] as? String) ?? (first["server"] as? String),
+                   let portNum = ((first["port"] as? NSNumber) ?? (first["server_port"] as? NSNumber))?.uint16Value,
+                   !addr.isEmpty, portNum > 0 {
+                    return (addr, portNum)
+                }
             }
         }
         return nil
@@ -138,6 +191,44 @@ public struct SmartRules: Codable, Sendable, Equatable {
         case domainKeywords
         case ipv4Cidrs
         case ipv6Cidrs
+    }
+    
+    public var isEmpty: Bool {
+        domainSuffixes.isEmpty && domainKeywords.isEmpty && ipv4Cidrs.isEmpty && ipv6Cidrs.isEmpty
+    }
+    
+    public static let defaultFallback = SmartRules(
+        domainSuffixes: [
+            "youtube.com", "googlevideo.com", "ytimg.com", "ggpht.com", "youtu.be",
+            "discord.com", "discordapp.com", "discordapp.net", "discord.gg", "discord.media",
+            "instagram.com", "cdninstagram.com", "facebook.com", "fbcdn.net", "fbsbx.com",
+            "twitter.com", "x.com", "twimg.com", "t.co",
+            "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
+            "anthropic.com", "claude.ai",
+            "spotify.com", "scdn.co", "netflix.com", "nflxvideo.net",
+            "patreon.com", "medium.com", "rutracker.org", "nnmclub.to",
+            "linkedin.com", "canva.com", "notion.so", "github.copilot.com"
+        ],
+        domainKeywords: [
+            "youtube", "googlevideo", "discord", "instagram", "chatgpt", "openai"
+        ],
+        ipv4Cidrs: [],
+        ipv6Cidrs: []
+    )
+    
+    public static func cachedOrFallback() -> SmartRules {
+        if let raw = Store.shared.get("routingRules") as? [String: Any],
+           let proxyCurrent = (raw["proxyCurrent"] as? [String: Any]) ?? Optional(raw) {
+            let suffixes = (proxyCurrent["domainSuffixes"] as? [String]) ?? []
+            let keywords = (proxyCurrent["domainKeywords"] as? [String]) ?? []
+            let ipv4 = (proxyCurrent["ipv4Cidrs"] as? [String]) ?? []
+            let ipv6 = (proxyCurrent["ipv6Cidrs"] as? [String]) ?? []
+            let rules = SmartRules(domainSuffixes: suffixes, domainKeywords: keywords, ipv4Cidrs: ipv4, ipv6Cidrs: ipv6)
+            if !rules.isEmpty {
+                return rules
+            }
+        }
+        return defaultFallback
     }
 }
 
@@ -261,6 +352,8 @@ public struct Status: Codable, Sendable {
     public var error: String?
     public var evidence: Evidence?
     public var health: Health
+    public var transportNotice: String?
+    public var activeEndpoint: String?
     
     public init(
         generation: UInt64 = 0,
@@ -268,7 +361,9 @@ public struct Status: Codable, Sendable {
         attempt: UInt32 = 0,
         error: String? = nil,
         evidence: Evidence? = nil,
-        health: Health = Health()
+        health: Health = Health(),
+        transportNotice: String? = nil,
+        activeEndpoint: String? = nil
     ) {
         self.generation = generation
         self.phase = phase
@@ -276,6 +371,8 @@ public struct Status: Codable, Sendable {
         self.error = error
         self.evidence = evidence
         self.health = health
+        self.transportNotice = transportNotice
+        self.activeEndpoint = activeEndpoint
     }
 }
 
@@ -393,6 +490,18 @@ public struct PromoQuote: Codable, Sendable {
         self.finalPriceRub = finalPriceRub
         self.discountRub = discountRub
         self.bonusDays = bonusDays
+    }
+}
+
+public struct DeviceUsageSummary: Codable, Sendable {
+    public var used: Int
+    public var limit: Int
+    public var available: Int
+    
+    public init(used: Int = 0, limit: Int = 5, available: Int = 5) {
+        self.used = used
+        self.limit = limit
+        self.available = available
     }
 }
 

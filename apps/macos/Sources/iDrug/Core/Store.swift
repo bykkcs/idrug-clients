@@ -45,16 +45,21 @@ public final class Store: @unchecked Sendable {
     }
     
     private static func getOrCreateKey(in dir: URL) -> SymmetricKey {
+        // Securely clean up legacy .store.key if present
         let keyFile = dir.appendingPathComponent(".store.key")
-        if let data = try? Data(contentsOf: keyFile), data.count == 32 {
-            return SymmetricKey(data: data)
+        if FileManager.default.fileExists(atPath: keyFile.path) {
+            let zeroes = Data(count: 32)
+            try? zeroes.write(to: keyFile, options: .atomic)
+            try? FileManager.default.removeItem(atPath: keyFile.path)
         }
         
-        let newKey = SymmetricKey(size: .bits256)
-        let keyData = newKey.withUnsafeBytes { Data($0) }
-        try? keyData.write(to: keyFile, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyFile.path)
-        return newKey
+        // Derive master 256-bit AES-GCM key from hardware UUID and application salt.
+        // This eliminates macOS Keychain prompts completely while binding data strictly to this Mac.
+        let hwid = getMachineHWID()
+        let salt = "pw.idrug.connections.v2.hardware.key"
+        let combined = Data((hwid + ":" + salt).utf8)
+        let hash = SHA256.hash(data: combined)
+        return SymmetricKey(data: hash)
     }
     
     private func load() {
@@ -66,17 +71,18 @@ public final class Store: @unchecked Sendable {
             return
         }
         
-        // Check if sealed (AES-GCM)
+        // 1. Try to decrypt with hardware-bound AES-GCM key
         if let sealedBox = try? AES.GCM.SealedBox(combined: fileData),
            let decrypted = try? AES.GCM.open(sealedBox, using: key),
-           let obj = try? JSONSerialization.jsonObject(with: decrypted) as? [String: Any] {
+           let obj = (try? JSONSerialization.jsonObject(with: decrypted)) as? [String: Any] {
             self.data = obj
             return
         }
         
-        // Plain JSON fallback
-        if let obj = try? JSONSerialization.jsonObject(with: fileData) as? [String: Any] {
+        // 2. Migration: If previously stored as unencrypted JSON, import and immediately encrypt
+        if let obj = (try? JSONSerialization.jsonObject(with: fileData)) as? [String: Any] {
             self.data = obj
+            save()
         }
     }
     
@@ -88,11 +94,15 @@ public final class Store: @unchecked Sendable {
             return
         }
         
-        if let sealed = try? AES.GCM.seal(jsonData, using: key),
-           let combined = sealed.combined {
-            try? combined.write(to: fileURL, options: .atomic)
-        } else {
-            try? jsonData.write(to: fileURL, options: .atomic)
+        // Strictly require encryption; never write unencrypted plaintext to disk
+        do {
+            let sealed = try AES.GCM.seal(jsonData, using: key)
+            if let combined = sealed.combined {
+                try combined.write(to: fileURL, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            }
+        } catch {
+            print("[Store] Failed to encrypt store state: \(error.localizedDescription)")
         }
     }
     

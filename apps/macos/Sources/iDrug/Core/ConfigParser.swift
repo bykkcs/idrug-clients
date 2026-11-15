@@ -3,23 +3,31 @@ import CryptoKit
 
 public enum ConfigParser {
     public static func inspect(document: [String: Any], index: Int) throws -> ImportedProfile {
-        guard let outbounds = document["outbounds"] as? [[String: Any]], !outbounds.isEmpty else {
+        let outbounds = document["outbounds"] as? [[String: Any]] ?? []
+        let endpoints = document["endpoints"] as? [[String: Any]] ?? []
+        guard !outbounds.isEmpty || !endpoints.isEmpty else {
             throw SubscriptionError.invalid
         }
         
-        let hasXrayProtocol = outbounds.allSatisfy { $0["protocol"] != nil && $0["type"] == nil }
-        let hasSingBoxType = outbounds.allSatisfy { $0["type"] != nil && $0["protocol"] == nil }
+        let hasXrayProtocol = !outbounds.isEmpty && outbounds.allSatisfy { $0["protocol"] != nil && $0["type"] == nil }
+        let hasSingBoxType = (!outbounds.isEmpty && outbounds.allSatisfy { $0["type"] != nil && $0["protocol"] == nil }) || (!endpoints.isEmpty && outbounds.isEmpty)
         
         let engine: Engine
         if hasXrayProtocol && !hasSingBoxType {
+            guard document["route"] == nil else {
+                throw SubscriptionError.invalid
+            }
             engine = .xray
         } else if hasSingBoxType && !hasXrayProtocol {
+            guard document["routing"] == nil else {
+                throw SubscriptionError.invalid
+            }
             engine = .singBox
         } else {
             throw SubscriptionError.invalid
         }
         
-        let endpointCount = outbounds.filter { o in
+        var endpointCount = outbounds.filter { o in
             switch engine {
             case .xray:
                 let p = o["protocol"] as? String ?? ""
@@ -31,6 +39,10 @@ public enum ConfigParser {
                 return false
             }
         }.count
+        
+        if engine == .singBox {
+            endpointCount += endpoints.count
+        }
         
         guard endpointCount > 0 else {
             throw SubscriptionError.invalid

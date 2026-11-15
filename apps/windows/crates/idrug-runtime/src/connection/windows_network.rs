@@ -184,6 +184,20 @@ pub(crate) fn tun_ready() -> Result<bool> {
     Ok(tun_ready_snapshot(&adapters))
 }
 
+/// Confirms both the live Wintun address and the active IPv4 route table entry
+/// without emitting intermediate mismatch warnings while sing-box is still
+/// committing auto-route prefixes.
+pub(crate) fn tun_and_route_ready() -> Result<bool> {
+    let adapters = adapters_snapshot()?;
+    let Ok(ip) = TUN_V4.parse::<IpAddr>() else {
+        return Ok(false);
+    };
+    let Some(adapter) = adapters.iter().find(|a| is_tun_adapter(a, ip) && a.up) else {
+        return Ok(false);
+    };
+    Ok(best_interface(Ipv4Addr::new(1, 1, 1, 1).into()).is_ok_and(|v4| v4 == adapter.index))
+}
+
 fn tun_ready_snapshot(adapters: &[Adapter]) -> bool {
     let Ok(ip) = TUN_V4.parse::<IpAddr>() else {
         return false;
@@ -204,7 +218,7 @@ pub(crate) fn tun_exists() -> Result<bool> {
 }
 
 pub(crate) fn verify() -> Result<(bool, bool)> {
-    let (adapters, _) = snapshot()?;
+    let adapters = adapters_snapshot()?;
     verify_snapshot(&adapters, best_interface)
 }
 // Auto-route minus exclusions is a set of smaller prefixes, not necessarily /0

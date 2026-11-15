@@ -23,6 +23,21 @@ use windows_sys::Win32::{
     System::{LibraryLoader::*, Pipes::*, Threading::*},
     UI::{Shell::*, WindowsAndMessaging::SW_HIDE},
 };
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn AllocConsole() -> i32;
+    fn GetConsoleWindow() -> *mut core::ffi::c_void;
+    fn SetConsoleCtrlHandler(
+        HandlerRoutine: Option<unsafe extern "system" fn(u32) -> i32>,
+        Add: i32,
+    ) -> i32;
+}
+#[link(name = "user32")]
+extern "system" {
+    fn ShowWindow(hWnd: *mut core::ffi::c_void, nCmdShow: i32) -> i32;
+}
+
 const DEADLINE: Duration = Duration::from_secs(25);
 const PREFIX: &str = r"\\.\pipe\iDRUG.TUN.";
 #[derive(Serialize, Deserialize)]
@@ -165,7 +180,7 @@ impl Client {
     }
 }
 /// The privileged process only acknowledges a tunnel after Windows reports
-/// the expected live adapter and address. A running sing-box PID is insufficient.
+/// both the expected live adapter address and the active default route.
 async fn wait_tun_ready(core: &mut Process) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
@@ -178,7 +193,7 @@ async fn wait_tun_ready(core: &mut Process) -> Result<()> {
             );
             return Err(ConnectionError::Process);
         }
-        if super::windows_network::tun_ready().unwrap_or(false) {
+        if super::windows_network::tun_and_route_ready().unwrap_or(false) {
             crate::diagnostics::event(
                 "info",
                 "broker",
@@ -197,7 +212,7 @@ async fn wait_tun_ready(core: &mut Process) -> Result<()> {
             );
             return Err(ConnectionError::TunUnavailable);
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -209,18 +224,18 @@ async fn wait_tun_stopped() -> Result<()> {
         let ready = super::windows_network::tun_ready().unwrap_or(false);
         let exists = super::windows_network::tun_exists().unwrap_or(false);
         if !ready && !exists {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
             return Ok(());
         }
         if !ready && tokio::time::Instant::now() + Duration::from_secs(6) >= deadline {
             // Tunnel address is already released; allow starting new tunnel safely
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(ConnectionError::Cleanup);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -457,40 +472,16 @@ fn ensure_firewall_rule(program: &Path) {
     }
 }
 
-/// Pre-loads `wintun.dll` and briefly creates/closes the adapter when idle so
-/// Windows PnP Device Manager registers the signed `wintun.sys` kernel driver
-/// during installation or startup rather than stalling on the first Connect.
-fn preinstall_wintun_driver(wintun_dll: &Path) {
-    if super::windows_network::tun_exists().unwrap_or(false) {
+fn ensure_firewall_rules_cached(source_bundle: &CoreBundle, protected: &CoreBundle) {
+    let exe_str = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stamp = format!("v2|{}|{}", source_bundle.root.display(), exe_str);
+    let tag_path = protected.root.join("firewall.tag");
+    if std::fs::read_to_string(&tag_path).ok().as_deref() == Some(stamp.as_str()) {
         return;
     }
-    unsafe {
-        let dll = wide(wintun_dll.as_os_str());
-        let module = LoadLibraryExW(dll.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
-        if module.is_null() {
-            return;
-        }
-        type CreateAdapterFn =
-            unsafe extern "system" fn(*const u16, *const u16, *const u128) -> isize;
-        type CloseAdapterFn = unsafe extern "system" fn(isize);
-        let create_fn = GetProcAddress(module, b"WintunCreateAdapter\0".as_ptr());
-        let close_fn = GetProcAddress(module, b"WintunCloseAdapter\0".as_ptr());
-        if let (Some(create_raw), Some(close_raw)) = (create_fn, close_fn) {
-            let create_adapter: CreateAdapterFn = std::mem::transmute(create_raw);
-            let close_adapter: CloseAdapterFn = std::mem::transmute(close_raw);
-            let name = wide(std::ffi::OsStr::new(TUN_NAME));
-            let pool = wide(std::ffi::OsStr::new("Wintun"));
-            let adapter = create_adapter(name.as_ptr(), pool.as_ptr(), null());
-            if adapter != 0 {
-                close_adapter(adapter);
-            }
-        }
-        FreeLibrary(module);
-    }
-}
-
-fn prewarm_privileged_environment(source_bundle: &CoreBundle) -> Result<CoreBundle> {
-    let protected = super::privileged_storage::prestage(source_bundle)?;
     for name in ["sing-box.exe", "xray.exe", "idrug-probe.exe"] {
         ensure_firewall_rule(&protected.path(name));
         ensure_firewall_rule(&source_bundle.path(name));
@@ -502,15 +493,71 @@ fn prewarm_privileged_environment(source_bundle: &CoreBundle) -> Result<CoreBund
             ensure_firewall_rule(&parent.join("idrug-runtime.exe"));
         }
     }
-    preinstall_wintun_driver(&protected.path("wintun.dll"));
-    Ok(protected)
+    let _ = std::fs::write(&tag_path, stamp);
+}
+
+/// Cleans up an orphaned PnP Wintun device node (e.g. if an earlier sing-box
+/// process was terminated without running WintunCloseAdapter) or registers the
+/// signed Wintun driver during installation.
+fn reset_wintun_adapter(wintun_dll: &Path) {
+    if super::windows_network::tun_ready().unwrap_or(false) {
+        return;
+    }
+    unsafe {
+        let dll = wide(wintun_dll.as_os_str());
+        let module = LoadLibraryExW(dll.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
+        if module.is_null() {
+            return;
+        }
+        type OpenAdapterFn = unsafe extern "system" fn(*const u16) -> isize;
+        type CreateAdapterFn =
+            unsafe extern "system" fn(*const u16, *const u16, *const u128) -> isize;
+        type CloseAdapterFn = unsafe extern "system" fn(isize);
+        let open_fn = GetProcAddress(module, b"WintunOpenAdapter\0".as_ptr());
+        let create_fn = GetProcAddress(module, b"WintunCreateAdapter\0".as_ptr());
+        let close_fn = GetProcAddress(module, b"WintunCloseAdapter\0".as_ptr());
+        if let (Some(create_raw), Some(close_raw)) = (create_fn, close_fn) {
+            let create_adapter: CreateAdapterFn = std::mem::transmute(create_raw);
+            let close_adapter: CloseAdapterFn = std::mem::transmute(close_raw);
+            let name = wide(std::ffi::OsStr::new(TUN_NAME));
+            let pool = wide(std::ffi::OsStr::new("Wintun"));
+            if let Some(open_raw) = open_fn {
+                let open_adapter: OpenAdapterFn = std::mem::transmute(open_raw);
+                let existing = open_adapter(name.as_ptr());
+                if existing != 0 {
+                    close_adapter(existing);
+                }
+            }
+            let adapter = create_adapter(name.as_ptr(), pool.as_ptr(), null());
+            if adapter != 0 {
+                close_adapter(adapter);
+            }
+        }
+        FreeLibrary(module);
+    }
+}
+
+fn init_hidden_console() {
+    unsafe {
+        if GetConsoleWindow().is_null() {
+            if AllocConsole() != 0 {
+                let hwnd = GetConsoleWindow();
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, SW_HIDE as i32);
+                }
+            }
+        }
+        let _ = SetConsoleCtrlHandler(None, 1);
+    }
 }
 
 pub fn install_setup() -> Result<()> {
     let bundle = CoreBundle::discover()?;
     bundle.verify()?;
     if is_current_process_elevated() {
-        let _ = prewarm_privileged_environment(&bundle)?;
+        let protected = super::privileged_storage::prestage(&bundle)?;
+        ensure_firewall_rules_cached(&bundle, &protected);
+        reset_wintun_adapter(&protected.path("wintun.dll"));
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|_| ConnectionError::Broker)?;
@@ -527,8 +574,10 @@ pub(super) fn entry() -> Option<std::process::ExitCode> {
     if args.get(1).map(String::as_str) == Some("--install-setup-elevated") {
         let ok = CoreBundle::discover()
             .and_then(|b| {
-                b.verify()?;
-                prewarm_privileged_environment(&b)
+                let protected = super::privileged_storage::prestage(&b)?;
+                ensure_firewall_rules_cached(&b, &protected);
+                reset_wintun_adapter(&protected.path("wintun.dll"));
+                Ok(())
             })
             .is_ok();
         return Some(if ok {
@@ -540,6 +589,7 @@ pub(super) fn entry() -> Option<std::process::ExitCode> {
     if args.get(1).map(String::as_str) != Some("--tun-broker") {
         return None;
     }
+    init_hidden_console();
     let run = || -> Result<()> {
         if args.len() != 4 || !args[2].starts_with(PREFIX) || args[2].len() != PREFIX.len() + 32 {
             return Err(ConnectionError::Broker);
@@ -608,18 +658,25 @@ async fn serve(name: &str, parent_pid: u32, parent: Handle) -> Result<()> {
         let _ = send(&mut pipe, &Reply::from_result(&Err(*error))).await;
     }
     let _lock = lock?;
-    // Verify privileged binaries and pre-stage ProgramData + firewall rules
-    // before acknowledging broker readiness so Connect is instantaneous.
-    let bundle = CoreBundle::discover().and_then(|bundle| {
-        bundle.verify()?;
-        let _ = prewarm_privileged_environment(&bundle);
-        Ok(bundle)
+    // Pre-stage and verify ProgramData binaries once when the broker starts.
+    let staged = CoreBundle::discover().and_then(|source_bundle| {
+        let protected = super::privileged_storage::prestage(&source_bundle)?;
+        Ok((source_bundle, protected))
     });
-    if let Err(error) = &bundle {
+    if let Err(error) = &staged {
         let _ = send(&mut pipe, &Reply::from_result(&Err(*error))).await;
     }
-    let source_bundle = bundle?;
+    let (source_bundle, protected_bundle) = staged?;
+    // Flush any orphaned Wintun PnP node left by a previously killed session
+    // before acknowledging readiness, and verify firewall rules asynchronously.
+    reset_wintun_adapter(&protected_bundle.path("wintun.dll"));
+    {
+        let src = source_bundle.clone();
+        let prot = protected_bundle.clone();
+        std::thread::spawn(move || ensure_firewall_rules_cached(&src, &prot));
+    }
     send(&mut pipe, &Reply::success()).await?;
+    let wintun_dll = protected_bundle.path("wintun.dll");
     let mut active: Option<(super::bundle::WorkDir, Process)> = None;
     let result = loop {
         if unsafe { WaitForSingleObject(parent.0 as HANDLE, 0) } != WAIT_TIMEOUT {
@@ -630,24 +687,33 @@ async fn serve(name: &str, parent_pid: u32, parent: Handle) -> Result<()> {
                 let start = async {
                     if let Some((work, mut process)) = active.take() {
                         process.stop().await.map_err(|_| ConnectionError::Cleanup)?;
+                        let graceful = process.stopped_gracefully();
                         wait_tun_stopped().await?;
                         drop(process);
                         drop(work);
+                        if !graceful {
+                            reset_wintun_adapter(&wintun_dll);
+                        }
                     }
                     if legacy_active().await? {
                         return Err(ConnectionError::Busy);
                     }
-                    // Reject a stale live adapter from an earlier crashed owner.
-                    // Otherwise an old TUN could be mistaken for this new launch.
                     wait_tun_stopped().await?;
                     let document = spec.document()?;
-                    let (work, bundle, path) =
-                        super::privileged_storage::stage(&source_bundle, &document)?;
+                    let (work, path) =
+                        super::privileged_storage::stage_config(&protected_bundle, &document)?;
                     let config = path.to_str().ok_or(ConnectionError::Storage)?;
-                    let exe = bundle.path("sing-box.exe");
-                    let mut tun = Process::spawn(&exe, &["run", "-c", config], &bundle.root)?;
+                    let exe = protected_bundle.path("sing-box.exe");
+                    let mut tun =
+                        Process::spawn_console(&exe, &["run", "-c", config], &protected_bundle.root)?;
                     if let Err(start_error) = wait_tun_ready(&mut tun).await {
                         let cleanup = tun.stop().await;
+                        let graceful = tun.stopped_gracefully();
+                        drop(tun);
+                        drop(work);
+                        if !graceful {
+                            reset_wintun_adapter(&wintun_dll);
+                        }
                         if cleanup.is_err() || wait_tun_stopped().await.is_err() {
                             return Err(ConnectionError::Cleanup);
                         }
@@ -686,6 +752,7 @@ async fn serve(name: &str, parent_pid: u32, parent: Handle) -> Result<()> {
             Ok(Command::Stop) => {
                 let result = if let Some((work, mut process)) = active.take() {
                     let stopped = process.stop().await;
+                    let graceful = process.stopped_gracefully();
                     let result = if stopped.is_ok() {
                         wait_tun_stopped().await
                     } else {
@@ -693,6 +760,9 @@ async fn serve(name: &str, parent_pid: u32, parent: Handle) -> Result<()> {
                     };
                     drop(process);
                     drop(work);
+                    if !graceful {
+                        reset_wintun_adapter(&wintun_dll);
+                    }
                     result
                 } else {
                     wait_tun_stopped().await
@@ -710,8 +780,12 @@ async fn serve(name: &str, parent_pid: u32, parent: Handle) -> Result<()> {
     };
     let cleanup = if let Some((work, mut process)) = active.take() {
         let r = process.stop().await;
+        let graceful = process.stopped_gracefully();
         drop(process);
         drop(work);
+        if !graceful {
+            reset_wintun_adapter(&wintun_dll);
+        }
         r
     } else {
         Ok(())

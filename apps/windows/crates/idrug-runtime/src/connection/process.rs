@@ -50,8 +50,10 @@ mod native {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetConsoleWindow() -> *mut core::ffi::c_void;
         fn GenerateConsoleCtrlEvent(dwCtrlEvent: u32, dwProcessGroupId: u32) -> i32;
     }
+    const CTRL_C_EVENT: u32 = 0;
     const CTRL_BREAK_EVENT: u32 = 1;
 
     pub struct Process {
@@ -59,6 +61,8 @@ mod native {
         job: isize,
         pid: u32,
         started: std::time::Instant,
+        graceful_console: bool,
+        graceful_exit: bool,
     }
     /// Capture before cleanup/logging makes any other Win32 calls. Never include
     /// imported configuration, command arguments or inherited environment.
@@ -74,14 +78,26 @@ mod native {
     }
     impl Process {
         pub fn spawn(exe: &Path, args: &[&str], cwd: &Path) -> Result<Self> {
+            Self::spawn_internal(exe, args, cwd, false)
+        }
+        pub fn spawn_console(exe: &Path, args: &[&str], cwd: &Path) -> Result<Self> {
+            Self::spawn_internal(exe, args, cwd, true)
+        }
+        fn spawn_internal(
+            exe: &Path,
+            args: &[&str],
+            cwd: &Path,
+            graceful_console: bool,
+        ) -> Result<Self> {
             let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<_>>();
             let clean_exe = clean_windows_path(exe);
             let clean_cwd = clean_windows_path(cwd);
             let application = wide(&clean_exe);
             let text = std::iter::once(clean_exe.to_string_lossy().into_owned())
-                .chain(args.iter().map(|s| {
-                    s.strip_prefix(r"\\?\").unwrap_or(s).to_string()
-                }))
+                .chain(
+                    args.iter()
+                        .map(|s| s.strip_prefix(r"\\?\").unwrap_or(s).to_string()),
+                )
                 .map(|s| quote(&s))
                 .collect::<Vec<_>>()
                 .join(" ");
@@ -114,25 +130,28 @@ mod native {
                     CloseHandle(job);
                     return Err(error);
                 }
+                let has_console = graceful_console && !GetConsoleWindow().is_null();
                 let mut startup: STARTUPINFOEXW = zeroed();
                 startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-                startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+                startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+                startup.StartupInfo.wShowWindow = 0; // SW_HIDE
                 startup.StartupInfo.hStdInput = pipes.input.handle();
                 startup.StartupInfo.hStdOutput = pipes.write.handle();
                 startup.StartupInfo.hStdError = pipes.write.handle();
                 startup.lpAttributeList = pipes.attributes.pointer();
                 let mut child: PROCESS_INFORMATION = zeroed();
+                let creation_flags = CREATE_SUSPENDED
+                    | CREATE_NEW_PROCESS_GROUP
+                    | EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | if has_console { 0 } else { CREATE_NO_WINDOW };
                 if CreateProcessW(
                     application.as_ptr(),
                     command.as_mut_ptr(),
                     null(),
                     null(),
                     1,
-                    CREATE_SUSPENDED
-                        | CREATE_NO_WINDOW
-                        | CREATE_NEW_PROCESS_GROUP
-                        | EXTENDED_STARTUPINFO_PRESENT
-                        | CREATE_UNICODE_ENVIRONMENT,
+                    creation_flags,
                     environment.as_ptr().cast(),
                     directory.as_ptr(),
                     &startup.StartupInfo,
@@ -176,8 +195,13 @@ mod native {
                     job: job as isize,
                     pid,
                     started: std::time::Instant::now(),
+                    graceful_console: has_console,
+                    graceful_exit: false,
                 })
             }
+        }
+        pub fn stopped_gracefully(&self) -> bool {
+            self.graceful_exit
         }
         pub fn alive(&mut self) -> Result<bool> {
             match unsafe { WaitForSingleObject(self.process as HANDLE, 0) } {
@@ -198,32 +222,37 @@ mod native {
         }
         pub async fn stop(&mut self) -> Result<()> {
             if !self.alive()? {
+                self.graceful_exit = true;
                 crate::diagnostics::event(
                     "info",
                     "process",
                     "reaped",
-                    serde_json::json!({"core_pid":self.pid,"elapsed_ms":self.started.elapsed().as_millis()}),
+                    serde_json::json!({"core_pid":self.pid,"elapsed_ms":self.started.elapsed().as_millis(),"graceful":true}),
                 );
                 return Ok(());
             }
-            // Send CTRL_BREAK_EVENT to the child's process group first so Go
-            // cores (especially sing-box with Wintun) run WintunCloseAdapter
-            // and clean up routes instead of leaving an orphaned PnP device.
-            unsafe {
-                let _ = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.pid);
-            }
-            let graceful_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
-            while tokio::time::Instant::now() < graceful_deadline {
-                if !self.alive()? {
-                    crate::diagnostics::event(
-                        "info",
-                        "process",
-                        "reaped",
-                        serde_json::json!({"core_pid":self.pid,"elapsed_ms":self.started.elapsed().as_millis(),"graceful":true}),
-                    );
-                    return Ok(());
+            if self.graceful_console {
+                // Deliver both CTRL_BREAK_EVENT (process group) and CTRL_C_EVENT
+                // (shared hidden broker console where broker ignores Ctrl+C) so
+                // sing-box's Go runtime runs WintunCloseAdapter immediately.
+                unsafe {
+                    let _ = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.pid);
+                    let _ = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                let graceful_deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+                while tokio::time::Instant::now() < graceful_deadline {
+                    if !self.alive()? {
+                        self.graceful_exit = true;
+                        crate::diagnostics::event(
+                            "info",
+                            "process",
+                            "reaped",
+                            serde_json::json!({"core_pid":self.pid,"elapsed_ms":self.started.elapsed().as_millis(),"graceful":true}),
+                        );
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
             }
             unsafe {
                 TerminateJobObject(self.job as HANDLE, 1);
@@ -242,7 +271,7 @@ mod native {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(ConnectionError::Cleanup);
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
         pub async fn wait(&mut self, timeout: Duration) -> Result<bool> {
@@ -265,14 +294,17 @@ mod native {
                     self.stop().await?;
                     return Err(ConnectionError::Timeout);
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
             }
         }
     }
     impl Drop for Process {
         fn drop(&mut self) {
             unsafe {
-                let _ = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.pid);
+                if self.graceful_console {
+                    let _ = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.pid);
+                    let _ = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+                }
                 TerminateJobObject(self.job as HANDLE, 1);
                 CloseHandle(self.job as HANDLE);
                 CloseHandle(self.process as HANDLE);

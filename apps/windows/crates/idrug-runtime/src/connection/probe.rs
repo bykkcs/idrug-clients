@@ -71,7 +71,7 @@ impl MonitoringReport {
 }
 
 #[derive(Clone, Debug)]
-struct DnsAnswer {
+pub(crate) struct DnsAnswer {
     ips: Vec<IpAddr>,
     ttl: Duration,
 }
@@ -89,6 +89,9 @@ pub(crate) struct Monitor {
 impl Monitor {
     pub fn invalidate(&mut self) {
         self.addresses = None;
+    }
+    pub(crate) fn remember_answer(&mut self, answer: DnsAnswer) {
+        self.remember(&answer);
     }
     fn cached_addresses(&self) -> Option<Vec<IpAddr>> {
         self.addresses
@@ -240,7 +243,15 @@ pub(crate) async fn proxy(plan: &Plan) -> Result<()> {
 pub(crate) async fn socks_udp(plan: &Plan) -> Result<()> {
     socks_udp_at(plan.probe_port, &plan.auth.username, &plan.auth.password).await
 }
+pub(crate) async fn socks_dns_answer(plan: &Plan) -> Result<DnsAnswer> {
+    socks_udp_answer_at(plan.probe_port, &plan.auth.username, &plan.auth.password).await
+}
 async fn socks_udp_at(port: u16, username: &str, password: &str) -> Result<()> {
+    socks_udp_answer_at(port, username, password)
+        .await
+        .map(|_| ())
+}
+async fn socks_udp_answer_at(port: u16, username: &str, password: &str) -> Result<DnsAnswer> {
     let deadline = Instant::now() + DNS_TIMEOUT;
     tokio::time::timeout_at(deadline, async {
         let username_len = u8::try_from(username.len()).map_err(|_| ConnectionError::Probe)?;
@@ -320,7 +331,7 @@ async fn socks_udp_at(port: u16, username: &str, password: &str) -> Result<()> {
         // Keep `tcp` alive until UDP exchange completes: it owns the association.
         let result = udp_exchange(&socket, &packet, true, id, DNS_HOST, 1, deadline).await;
         drop(tcp);
-        result.map(|_| ())
+        result
     })
     .await
     .map_err(|_| ConnectionError::Timeout)?

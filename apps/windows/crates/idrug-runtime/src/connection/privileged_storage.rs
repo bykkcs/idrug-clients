@@ -176,16 +176,15 @@ pub(super) fn prestage(bundle: &CoreBundle) -> Result<CoreBundle> {
     let cores_dir = root.join("cores");
     create(&cores_dir)?;
     bundle.stage_into(&cores_dir)?;
-    let protected = CoreBundle::new(cores_dir)?;
-    protected.verify()?;
-    Ok(protected)
+    CoreBundle::new(cores_dir)
 }
-pub(super) fn stage(
-    bundle: &CoreBundle,
+pub(super) fn stage_config(
+    protected: &CoreBundle,
     document: &serde_json::Value,
-) -> Result<(WorkDir, CoreBundle, PathBuf)> {
+) -> Result<(WorkDir, PathBuf)> {
     let root = program_data_root()?;
-    let protected = prestage(bundle)?;
+    verify_directory(&root)?;
+    verify_directory(&protected.root)?;
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|_| ConnectionError::Random)?;
     let session_path = root.join(format!(
@@ -198,5 +197,5 @@ pub(super) fn stage(
     create(&session_path)?;
     let work = WorkDir { path: session_path };
     let config = work.write("tun.json", document)?;
-    Ok((work, protected, config))
+    Ok((work, config))
 }

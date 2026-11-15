@@ -1416,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "idrug-core"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "base64 0.22.1",
  "percent-encoding",
@@ -1430,7 +1430,7 @@ dependencies = [
 
 [[package]]
 name = "idrug-desktop"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "iced",
  "idrug-core",
@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "idrug-runtime"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",

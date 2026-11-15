@@ -170,12 +170,31 @@ async fn wait_tun_ready(core: &mut Process) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if !core.alive()? {
+            crate::diagnostics::event(
+                "error",
+                "broker",
+                "sing_box_exited_during_wait_tun_ready",
+                serde_json::json!({}),
+            );
             return Err(ConnectionError::Process);
         }
         if super::windows_network::tun_ready().unwrap_or(false) {
+            crate::diagnostics::event(
+                "info",
+                "broker",
+                "tun_ready_confirmed",
+                serde_json::json!({}),
+            );
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
+            let snap = super::windows_network::adapters_snapshot().ok();
+            crate::diagnostics::event(
+                "error",
+                "broker",
+                "tun_ready_timeout",
+                serde_json::json!({"adapters": snap}),
+            );
             return Err(ConnectionError::TunUnavailable);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -185,12 +204,17 @@ async fn wait_tun_ready(core: &mut Process) -> Result<()> {
 /// Avoid acknowledging Stop while the old adapter still carries an address.
 /// Never tear down other applications' VPN interfaces.
 async fn wait_tun_stopped() -> Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     loop {
         let ready = super::windows_network::tun_ready().unwrap_or(false);
         let exists = super::windows_network::tun_exists().unwrap_or(false);
         if !ready && !exists {
             tokio::time::sleep(Duration::from_millis(250)).await;
+            return Ok(());
+        }
+        if !ready && tokio::time::Instant::now() + Duration::from_secs(6) >= deadline {
+            // Tunnel address is already released; allow starting new tunnel safely
+            tokio::time::sleep(Duration::from_millis(300)).await;
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
@@ -386,7 +410,11 @@ pub(super) fn entry() -> Option<std::process::ExitCode> {
             .map_err(|_| ConnectionError::Broker)?;
         let parent = verify_peer(pid, false)?;
         verify_peer(std::process::id(), true)?;
-        if let Ok(bundle) = CoreBundle::discover() {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let root = std::path::PathBuf::from(appdata).join("idrug-connections-rust");
+            let _ = std::fs::create_dir_all(&root);
+            crate::diagnostics::init(&root);
+        } else if let Ok(bundle) = CoreBundle::discover() {
             crate::diagnostics::init(&bundle.root.join("diagnostics"));
         }
         let runtime = tokio::runtime::Builder::new_multi_thread()

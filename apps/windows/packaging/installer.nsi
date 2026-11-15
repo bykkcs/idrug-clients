@@ -52,8 +52,12 @@ Function .onInit
 FunctionEnd
 Section "Install"
  SetShellVarContext current
- ; A directory without our marker may belong to Electron or another product.
+ ; A directory with our marker, uninstaller or application files belongs to our product.
  IfFileExists "$INSTDIR\native-install.marker" target_ok
+ IfFileExists "$INSTDIR\Uninstall.exe" target_ok
+ IfFileExists "$INSTDIR\idrug-desktop.exe" target_ok
+ IfFileExists "$INSTDIR\idrug-runtime.exe" target_ok
+ IfFileExists "$INSTDIR\RUNNING.md" target_ok
  IfFileExists "$INSTDIR\*.*" 0 target_ok
  MessageBox MB_ICONSTOP "Папка назначения содержит другую установку или файлы. Выберите пустую папку; старая версия останется на месте."
  Abort
@@ -162,7 +166,8 @@ Section "Uninstall"
  Delete "$INSTDIR\cores\wintun.dll"
  Delete "$INSTDIR\cores\geoip.dat"
  Delete "$INSTDIR\cores\geosite.dat"
- RMDir "$INSTDIR\cores"
+ RMDir /r "$INSTDIR\cores"
+ RMDir /r "$INSTDIR\licenses"
  Delete "$INSTDIR\Uninstall.exe"
  RMDir "$INSTDIR"
  ; Both legacy and Rust user-data directories, logs and rollback are preserved.

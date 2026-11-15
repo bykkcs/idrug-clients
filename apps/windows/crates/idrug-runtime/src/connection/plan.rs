@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeSet, net::IpAddr};
 use zeroize::Zeroizing;
 
-pub const TUN_NAME: &str = "iDRUG VPN";
+pub const TUN_NAME: &str = "iDRUG Connections VPN";
 pub const TUN_V4: &str = "198.18.0.1";
 const MAIN: &str = "idrug-main";
 const PROBE: &str = "idrug-probe";

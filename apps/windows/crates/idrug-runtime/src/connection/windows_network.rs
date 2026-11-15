@@ -166,8 +166,13 @@ fn routes() -> Result<Vec<Route>> {
         .collect())
 }
 fn is_tun_adapter(a: &Adapter, ip: IpAddr) -> bool {
-    let name_match = a.name == TUN_NAME || a.name.starts_with(TUN_NAME);
-    name_match && a.addresses.contains(&ip)
+    let lower = a.name.to_lowercase();
+    let name_match = lower.contains("idrug")
+        || lower.contains("wintun")
+        || lower.starts_with("подключение по локальной сети")
+        || lower.starts_with("local area connection")
+        || lower.starts_with("ethernet");
+    (name_match || a.name == TUN_NAME || a.name.starts_with(TUN_NAME)) && a.addresses.contains(&ip)
 }
 
 /// Observe readiness independently of the routing policy. This is the prerequisite
@@ -191,9 +196,7 @@ pub(crate) fn tun_exists() -> Result<bool> {
     let Ok(ip) = TUN_V4.parse::<IpAddr>() else {
         return Ok(false);
     };
-    Ok(adapters.iter().any(|a| {
-        (a.name == TUN_NAME || a.name.starts_with(TUN_NAME)) || a.addresses.contains(&ip)
-    }))
+    Ok(adapters.iter().any(|a| is_tun_adapter(a, ip)))
 }
 
 pub(crate) fn verify() -> Result<(bool, bool)> {

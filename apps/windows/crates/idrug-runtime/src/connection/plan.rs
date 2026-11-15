@@ -565,16 +565,16 @@ impl TunSpec {
         // Only the TUN-bound ipify HTTPS request uses normal profile routing.
         // TLS sniffing supplies the domain before the generic health exception;
         // unbound desktop traffic still uses the existing direct-process rule.
-        let ip_processes = json!(["idrug-runtime.exe", "idrug-desktop.exe"]);
-        rules.push(json!({"source_ip_cidr":[format!("{TUN_V4}/32")],"process_name":ip_processes,"network":"tcp","port":443,"action":"sniff","sniffer":["tls"],"timeout":"300ms"}));
-        rules.push(json!({"source_ip_cidr":[format!("{TUN_V4}/32")],"process_name":ip_processes,"network":"tcp","port":443,"domain":[crate::public_ip::IPIFY_HOST],"action":"route","outbound":"proxy","override_address":crate::public_ip::IPIFY_HOST}));
+        rules.push(json!({"source_ip_cidr":[format!("{TUN_V4}/32")],"network":"tcp","port":443,"action":"sniff","sniffer":["tls"],"timeout":"300ms"}));
+        rules.push(json!({"source_ip_cidr":[format!("{TUN_V4}/32")],"network":"tcp","port":443,"domain":[crate::public_ip::IPIFY_HOST],"action":"route","outbound":"proxy","override_address":crate::public_ip::IPIFY_HOST}));
         // DNS/UDP and TUN health checks from the client itself use the probe
         // inbound, preventing a Smart DIRECT rule from falsely passing them.
-        rules.push(json!({"source_ip_cidr":[format!("{TUN_V4}/32")],"process_name":["idrug-runtime.exe","idrug-desktop.exe","idrug-broker.exe"],"action":"route","outbound":"health"}));
+        rules.push(json!({"source_ip_cidr":[format!("{TUN_V4}/32")],"action":"route","outbound":"health"}));
         // Direct route for desktop application (ping checks, subscriptions, UI traffic bypass TUN)
         rules.push(
             json!({"process_name":["idrug-desktop.exe"],"action":"route","outbound":"direct"}),
         );
+        rules.push(json!({"domain":["idrug.pw"],"domain_suffix":[".idrug.pw"],"action":"route","outbound":"direct"}));
         rules.push(json!({"port":53,"action":"hijack-dns"}));
         rules.push(json!({"network":"udp","ip_cidr":["198.18.0.2/32"],"port":[1900,5351],"action":"reject","method":"drop"}));
         if self.policy.allow_lan {
@@ -718,10 +718,6 @@ mod tests {
         let rule = &rules[ipify];
         assert!(ipify < health);
         assert_eq!(rule["source_ip_cidr"], json!([format!("{TUN_V4}/32")]));
-        assert_eq!(
-            rule["process_name"],
-            json!(["idrug-runtime.exe", "idrug-desktop.exe"])
-        );
         assert_eq!(rule["outbound"], "proxy");
         assert_eq!(rule["network"], "tcp");
         assert_eq!(rule["port"], 443);

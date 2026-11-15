@@ -28,7 +28,7 @@ pub(crate) struct Route {
     pub prefix: u8,
     pub metric: u32,
 }
-pub(crate) fn snapshot() -> Result<(Vec<Adapter>, Vec<Route>)> {
+pub(crate) fn adapters_snapshot() -> Result<Vec<Adapter>> {
     let mut bytes = 16_384u32;
     let mut buffer = Vec::<usize>::new();
     for _ in 0..4 {
@@ -85,9 +85,13 @@ pub(crate) fn snapshot() -> Result<(Vec<Adapter>, Vec<Route>)> {
             });
             current = a.Next;
         }
-        return Ok((adapters, routes()?));
+        return Ok(adapters);
     }
     Err(ConnectionError::Probe)
+}
+pub(crate) fn snapshot() -> Result<(Vec<Adapter>, Vec<Route>)> {
+    let adapters = adapters_snapshot()?;
+    Ok((adapters, routes()?))
 }
 unsafe fn wide_name(p: *const u16) -> String {
     if p.is_null() {
@@ -161,10 +165,15 @@ fn routes() -> Result<Vec<Route>> {
         })
         .collect())
 }
+fn is_tun_adapter(a: &Adapter, ip: IpAddr) -> bool {
+    let name_match = a.name == TUN_NAME || a.name.starts_with(TUN_NAME);
+    name_match && a.addresses.contains(&ip)
+}
+
 /// Observe readiness independently of the routing policy. This is the prerequisite
 /// for acknowledging an elevated TUN start; traffic checks remain separate.
 pub(crate) fn tun_ready() -> Result<bool> {
-    let (adapters, _) = snapshot()?;
+    let adapters = adapters_snapshot()?;
     Ok(tun_ready_snapshot(&adapters))
 }
 
@@ -174,7 +183,17 @@ fn tun_ready_snapshot(adapters: &[Adapter]) -> bool {
     };
     adapters
         .iter()
-        .any(|a| a.name == TUN_NAME && a.up && a.addresses.contains(&ip))
+        .any(|a| is_tun_adapter(a, ip) && a.up)
+}
+
+pub(crate) fn tun_exists() -> Result<bool> {
+    let adapters = adapters_snapshot()?;
+    let Ok(ip) = TUN_V4.parse::<IpAddr>() else {
+        return Ok(false);
+    };
+    Ok(adapters.iter().any(|a| {
+        (a.name == TUN_NAME || a.name.starts_with(TUN_NAME)) || a.addresses.contains(&ip)
+    }))
 }
 
 pub(crate) fn verify() -> Result<(bool, bool)> {
@@ -187,16 +206,13 @@ fn verify_snapshot(
     adapters: &[Adapter],
     mut route: impl FnMut(IpAddr) -> Result<u32>,
 ) -> Result<(bool, bool)> {
+    let Ok(ip) = TUN_V4.parse::<IpAddr>() else {
+        return Err(ConnectionError::Probe);
+    };
     let adapter = adapters
         .iter()
-        .find(|a| a.name == TUN_NAME && a.up)
+        .find(|a| is_tun_adapter(a, ip) && a.up)
         .ok_or(ConnectionError::TunUnavailable)?;
-    if !adapter
-        .addresses
-        .contains(&TUN_V4.parse().map_err(|_| ConnectionError::Probe)?)
-    {
-        return Err(ConnectionError::TunUnavailable);
-    }
     let v4 = route(Ipv4Addr::new(1, 1, 1, 1).into())?;
     if v4 != adapter.index {
         crate::diagnostics::event(

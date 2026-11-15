@@ -187,7 +187,10 @@ async fn wait_tun_ready(core: &mut Process) -> Result<()> {
 async fn wait_tun_stopped() -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
-        if !super::windows_network::tun_ready().map_err(|_| ConnectionError::Cleanup)? {
+        let ready = super::windows_network::tun_ready().unwrap_or(false);
+        let exists = super::windows_network::tun_exists().unwrap_or(false);
+        if !ready && !exists {
+            tokio::time::sleep(Duration::from_millis(250)).await;
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
@@ -383,6 +386,9 @@ pub(super) fn entry() -> Option<std::process::ExitCode> {
             .map_err(|_| ConnectionError::Broker)?;
         let parent = verify_peer(pid, false)?;
         verify_peer(std::process::id(), true)?;
+        if let Ok(bundle) = CoreBundle::discover() {
+            crate::diagnostics::init(&bundle.root.join("diagnostics"));
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -560,7 +566,7 @@ mod tests {
 }
 
 async fn legacy_active() -> Result<bool> {
-    let (adapters, _) = super::windows_network::snapshot()?;
+    let adapters = super::windows_network::adapters_snapshot()?;
     Ok(adapters.iter().any(|a| {
         a.up && [
             "iDRUG Connections VPN",

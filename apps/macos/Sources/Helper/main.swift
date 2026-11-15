@@ -1,13 +1,19 @@
 import Foundation
 import Darwin
 
-let helperVersion = "1.14.0"
-let socketPath = "/Library/Application Support/idrug-connections/helper.sock"
-let standardCorePath = "/Library/Application Support/idrug-connections/cores/sing-box"
+let helperVersion = "0.1.12"
+let baseDir = "/Library/Application Support/idrug-connections"
+let socketPath = "\(baseDir)/helper.sock"
+let runtimeDir = "\(baseDir)/runtime"
+let standardCorePath = "\(baseDir)/cores/sing-box"
+let standardXrayPath = "\(baseDir)/cores/xray"
+let standardProbePath = "\(baseDir)/cores/idrug-probe"
 
 final class HelperDaemon: @unchecked Sendable {
     private var childProcess: Process?
     private var childPid: pid_t?
+    private var upstreamProcess: Process?
+    private var upstreamPid: pid_t?
     private let lock = NSLock()
     private var isTerminating = false
     
@@ -15,9 +21,11 @@ final class HelperDaemon: @unchecked Sendable {
         print("[idrug-vpn-helper] Starting daemon v\(helperVersion)...")
         setupSignalHandlers()
         
-        let parentDir = (socketPath as NSString).deletingLastPathComponent
-        try? FileManager.default.createDirectory(atPath: parentDir, withIntermediateDirectories: true, attributes: [
+        try? FileManager.default.createDirectory(atPath: baseDir, withIntermediateDirectories: true, attributes: [
             .posixPermissions: 0o755
+        ])
+        try? FileManager.default.createDirectory(atPath: runtimeDir, withIntermediateDirectories: true, attributes: [
+            .posixPermissions: 0o700
         ])
         
         unlink(socketPath)
@@ -47,7 +55,7 @@ final class HelperDaemon: @unchecked Sendable {
             fatalError("Failed to bind socket: \(errno)")
         }
         
-        // Allow standard console user to connect to socket
+        // Allow active console user to connect to socket
         chmod(socketPath, 0o666)
         
         guard listen(serverFd, 16) == 0 else {
@@ -93,7 +101,7 @@ final class HelperDaemon: @unchecked Sendable {
     private func handleClient(_ clientFd: Int32) {
         defer { close(clientFd) }
         
-        var buffer = [UInt8](repeating: 0, count: 4096)
+        var buffer = [UInt8](repeating: 0, count: 8192)
         let bytesRead = read(clientFd, &buffer, buffer.count - 1)
         guard bytesRead > 0 else { return }
         buffer[bytesRead] = 0
@@ -140,8 +148,15 @@ final class HelperDaemon: @unchecked Sendable {
                 sendResponse(clientFd, ["status": "error", "error": "Missing config_path"])
                 return
             }
-            let logPath = json["log_path"] as? String ?? "/Library/Application Support/idrug-connections/singbox.log"
-            let res = startSingBox(configPath: configPath, logPath: logPath)
+            let logPath = json["log_path"] as? String ?? "\(baseDir)/singbox.log"
+            let upstreamEngine = json["upstream_engine"] as? String
+            let upstreamConfigPath = json["upstream_config_path"] as? String
+            let res = startSingBox(
+                configPath: configPath,
+                logPath: logPath,
+                upstreamEngine: upstreamEngine,
+                upstreamConfigPath: upstreamConfigPath
+            )
             sendResponse(clientFd, res)
             
         case "stop":
@@ -166,28 +181,56 @@ final class HelperDaemon: @unchecked Sendable {
     
     private func checkChildRunning() -> Bool {
         guard let pid = childPid else { return false }
-        if kill(pid, 0) == 0 {
-            return true
-        } else {
+        let singAlive = (kill(pid, 0) == 0)
+        if !singAlive {
             childPid = nil
             childProcess = nil
             return false
         }
+        if let uPid = upstreamPid, kill(uPid, 0) != 0 {
+            return false
+        }
+        return true
     }
     
-    private func startSingBox(configPath: String, logPath: String) -> [String: Any] {
+    private func stageProtectedConfig(from sourcePath: String, name: String) throws -> String {
+        let data = try Data(contentsOf: URL(fileURLWithPath: sourcePath))
+        // Validate JSON syntax before running as root
+        _ = try JSONSerialization.jsonObject(with: data)
+        try? FileManager.default.createDirectory(atPath: runtimeDir, withIntermediateDirectories: true, attributes: [
+            .posixPermissions: 0o700
+        ])
+        let stagedPath = "\(runtimeDir)/\(name)"
+        try data.write(to: URL(fileURLWithPath: stagedPath), options: .atomic)
+        chmod(stagedPath, 0o600)
+        chown(stagedPath, 0, 0)
+        return stagedPath
+    }
+    
+    private func startSingBox(
+        configPath: String,
+        logPath: String,
+        upstreamEngine: String?,
+        upstreamConfigPath: String?
+    ) -> [String: Any] {
         lock.lock()
         defer { lock.unlock() }
         
         // Stop any running instance first
         internalStopChild()
         
-        // Strict path & file validation (MAC-03)
         guard FileManager.default.fileExists(atPath: configPath) else {
             return ["status": "error", "error": "Config file not found"]
         }
         guard FileManager.default.isExecutableFile(atPath: standardCorePath) else {
             return ["status": "error", "error": "Sing-box core not found or not executable at \(standardCorePath)"]
+        }
+        
+        let stagedSingBoxConfig: String
+        do {
+            stagedSingBoxConfig = try stageProtectedConfig(from: configPath, name: "active-singbox.json")
+        } catch {
+            return ["status": "error", "error": "Invalid config JSON: \(error.localizedDescription)"]
         }
         
         // Prepare log
@@ -201,9 +244,33 @@ final class HelperDaemon: @unchecked Sendable {
             let logHandle = try FileHandle(forWritingTo: URL(fileURLWithPath: logPath))
             logHandle.seekToEndOfFile()
             
+            // Optional upstream core (xray or idrug-probe)
+            if let engine = upstreamEngine, let upCfg = upstreamConfigPath, FileManager.default.fileExists(atPath: upCfg) {
+                let stagedUpstream = try stageProtectedConfig(from: upCfg, name: "active-upstream.json")
+                let upProc = Process()
+                if engine == "xray" && FileManager.default.isExecutableFile(atPath: standardXrayPath) {
+                    upProc.executableURL = URL(fileURLWithPath: standardXrayPath)
+                    upProc.arguments = ["run", "-config", stagedUpstream]
+                    upProc.currentDirectoryURL = URL(fileURLWithPath: (standardXrayPath as NSString).deletingLastPathComponent)
+                } else if engine == "amnezia_wg" && FileManager.default.isExecutableFile(atPath: standardProbePath) {
+                    upProc.executableURL = URL(fileURLWithPath: standardProbePath)
+                    upProc.arguments = ["--serve", stagedUpstream]
+                    upProc.currentDirectoryURL = URL(fileURLWithPath: (standardProbePath as NSString).deletingLastPathComponent)
+                }
+                if upProc.executableURL != nil {
+                    upProc.standardOutput = logHandle
+                    upProc.standardError = logHandle
+                    try upProc.run()
+                    self.upstreamProcess = upProc
+                    self.upstreamPid = upProc.processIdentifier
+                    usleep(80_000)
+                }
+            }
+            
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: standardCorePath)
-            proc.arguments = ["run", "-c", configPath]
+            proc.arguments = ["run", "-c", stagedSingBoxConfig]
+            proc.currentDirectoryURL = URL(fileURLWithPath: (standardCorePath as NSString).deletingLastPathComponent)
             proc.standardOutput = logHandle
             proc.standardError = logHandle
             
@@ -214,7 +281,8 @@ final class HelperDaemon: @unchecked Sendable {
             print("[idrug-vpn-helper] Started sing-box with PID \(proc.processIdentifier)")
             return ["status": "ok", "pid": Int(proc.processIdentifier)]
         } catch {
-            return ["status": "error", "error": "Failed to launch sing-box: \(error.localizedDescription)"]
+            internalStopChild()
+            return ["status": "error", "error": "Failed to launch VPN core: \(error.localizedDescription)"]
         }
     }
     
@@ -225,35 +293,34 @@ final class HelperDaemon: @unchecked Sendable {
     }
     
     func internalStopChild() {
-        guard let pid = childPid else { return }
-        if kill(pid, 0) == 0 {
-            print("[idrug-vpn-helper] Terminating sing-box (PID \(pid))...")
-            kill(pid, SIGTERM)
-            
-            // Wait up to 1.5s
-            for _ in 0..<15 {
-                if kill(pid, 0) != 0 { break }
-                usleep(100_000)
-            }
+        for pidOpt in [childPid, upstreamPid] {
+            guard let pid = pidOpt else { continue }
             if kill(pid, 0) == 0 {
-                print("[idrug-vpn-helper] Force killing sing-box (PID \(pid))...")
-                kill(pid, SIGKILL)
-                usleep(100_000)
+                print("[idrug-vpn-helper] Terminating process (PID \(pid))...")
+                kill(pid, SIGTERM)
+                for _ in 0..<10 {
+                    if kill(pid, 0) != 0 { break }
+                    usleep(50_000)
+                }
+                if kill(pid, 0) == 0 {
+                    kill(pid, SIGKILL)
+                    usleep(50_000)
+                }
             }
         }
         childPid = nil
         childProcess = nil
+        upstreamPid = nil
+        upstreamProcess = nil
     }
     
     private func setupSignalHandlers() {
         signal(SIGTERM) { _ in
-            print("[idrug-vpn-helper] Received SIGTERM, exiting...")
             HelperDaemon.sharedInstance?.internalStopChild()
             unlink(socketPath)
             exit(0)
         }
         signal(SIGINT) { _ in
-            print("[idrug-vpn-helper] Received SIGINT, exiting...")
             HelperDaemon.sharedInstance?.internalStopChild()
             unlink(socketPath)
             exit(0)

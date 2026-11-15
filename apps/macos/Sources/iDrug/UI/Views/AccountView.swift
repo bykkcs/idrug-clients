@@ -14,11 +14,16 @@ public struct AccountView: View {
             VStack(alignment: .leading, spacing: 20) {
                 // Head
                 HStack {
-                    Text("Аккаунт и подписка")
+                    Text(appState.currentPage == .family ? "Семейная подписка" : "Аккаунт и подписка")
                         .font(.system(size: 30, weight: .bold))
                         .foregroundColor(theme.text)
                     Spacer()
                     if isSignedIn {
+                        if appState.currentPage == .family {
+                            MaterialButton("К аккаунту", icon: "back") {
+                                appState.currentPage = .account
+                            }
+                        }
                         MaterialButton("Обновить", icon: "refresh") {
                             appState.refreshAll()
                             appState.loadAccountData()
@@ -28,12 +33,19 @@ public struct AccountView: View {
                 
                 if !isSignedIn {
                     notSignedInCard
+                } else if appState.currentPage == .family {
+                    familyPanel
                 } else {
                     // Profile Hero
                     profileHero
                     
                     // Devices Panel
                     devicesPanel
+                    
+                    // Family Panel (if family data exists or can be managed)
+                    if !appState.family.isEmpty {
+                        familyPanel
+                    }
                     
                     // Referrals Panel
                     referralsPanel
@@ -152,7 +164,11 @@ public struct AccountView: View {
     // MARK: - Devices Panel
     
     private var devicesPanel: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let used = appState.deviceUsage.used
+        let limit = max(1, appState.deviceUsage.limit)
+        let available = appState.deviceUsage.available
+        
+        return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("БЕЗОПАСНОСТЬ")
@@ -171,13 +187,13 @@ public struct AccountView: View {
             // Limit info badge
             HStack(spacing: 10) {
                 IconView("shield-check", color: theme.primary, size: 18)
-                Text("\(appState.devices.count) из 5 устройств")
+                Text("\(used) из \(limit) устройств")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(theme.text)
                 Spacer()
-                Text("\(max(0, 5 - appState.devices.count)) свободно")
+                Text("\(available) свободно")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(theme.primary)
+                    .foregroundColor(available > 0 ? theme.primary : theme.error)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -199,9 +215,11 @@ public struct AccountView: View {
                                 Text(dev.name ?? dev.model ?? "Устройство")
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundColor(theme.text)
+                                    .lineLimit(1)
                                 Text("\(dev.os ?? "—") · \(dev.osVersion ?? "")")
                                     .font(.system(size: 11))
                                     .foregroundColor(theme.muted)
+                                    .lineLimit(1)
                             }
                             Spacer()
                             if dev.canDelete {
@@ -222,7 +240,95 @@ public struct AccountView: View {
         .clipShape(RoundedRectangle(cornerRadius: 28))
     }
     
-    // MARK: - Referrals Panel
+    // MARK: - Family Panel (matching Rust screens.rs:1361-1491)
+    
+    private var familyPanel: some View {
+        let fam = (appState.family["family"] as? [String: Any]) ?? appState.family
+        let role = (fam["role"] as? String) ?? "none"
+        let maxMembers = (fam["max_members"] as? NSNumber)?.intValue ?? 5
+        let members = (fam["members"] as? [[String: Any]]) ?? []
+        let usedSlots = (fam["used_slots"] as? NSNumber)?.intValue ?? max(1, members.count)
+        let isOwner = (role == "owner" || role == "none")
+        
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("СЕМЬЯ")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(theme.muted)
+                    Text("Семейный доступ")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundColor(theme.text)
+                    Text("Делитесь подпиской с близкими (\(usedSlots) из \(maxMembers) мест занято).")
+                        .font(.system(size: 13))
+                        .foregroundColor(theme.muted)
+                }
+                Spacer()
+                if isOwner && usedSlots < maxMembers {
+                    MaterialButton("Пригласить", icon: "plus", filled: true) {
+                        appState.createFamilyInvite()
+                    }
+                } else if role == "member" {
+                    MaterialButton("Выйти из семьи", icon: "logout") {
+                        appState.leaveFamilyGroup()
+                    }
+                }
+            }
+            
+            if !appState.familyInviteUrl.isEmpty {
+                HStack(spacing: 12) {
+                    Text(appState.familyInviteUrl)
+                        .font(.system(size: 13))
+                        .foregroundColor(theme.primary)
+                        .lineLimit(1)
+                    Spacer()
+                    MaterialButton("Скопировать", icon: "copy", filled: true) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(appState.familyInviteUrl, forType: .string)
+                        appState.setNotice("Ссылка скопирована", tone: .success)
+                    }
+                }
+                .padding(14)
+                .background(theme.high)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+            }
+            
+            if !members.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(Array(members.enumerated()), id: \.offset) { _, m in
+                        let mid = (m["id"] as? String) ?? "\((m["user_id"] as? NSNumber)?.intValue ?? 0)"
+                        let mName = (m["name"] as? String) ?? (m["username"] as? String) ?? (m["email"] as? String) ?? "Участник"
+                        let mRole = (m["role"] as? String) == "owner" ? "Владелец" : "Участник"
+                        HStack(spacing: 12) {
+                            IconView("users", color: theme.primary, size: 20)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(mName)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(theme.text)
+                                Text(mRole)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(theme.muted)
+                            }
+                            Spacer()
+                            if isOwner && (m["role"] as? String) != "owner" && !mid.isEmpty {
+                                MaterialIconButton("trash", size: 28) {
+                                    appState.removeFamilyMember(id: mid)
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .background(theme.high)
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                    }
+                }
+            }
+        }
+        .padding(24)
+        .background(theme.container)
+        .clipShape(RoundedRectangle(cornerRadius: 28))
+    }
+    
+    // MARK: - Referrals Panel (matching Rust screens.rs:1244-1359)
     
     private var referralsPanel: some View {
         let refs = appState.referrals
@@ -230,7 +336,14 @@ public struct AccountView: View {
         let paidCount = (refs["paid_referrals_count"] as? NSNumber)?.intValue ?? 0
         let comm = (refs["commission_percent"] as? NSNumber)?.intValue ?? 20
         let balanceKop = (refs["balance_kopecks"] as? NSNumber)?.intValue ?? 0
-        let refUrl = refs["url"] as? String ?? "https://idrug.pw/ref/\(appState.accountProfile["user"] as? [String: Any] != nil ? "active" : "")"
+        let earnedKop = (refs["earned_kopecks"] as? NSNumber)?.intValue ?? 0
+        let refUrl = (refs["url"] as? String) ?? ""
+        
+        let tiers: [(String, Int)] = [
+            ("Партнёр · 1–5 · 20%", 20),
+            ("Активный · 6–15 · 25%", 25),
+            ("Амбассадор · 16+ · 30%", 30)
+        ]
         
         return VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 3) {
@@ -240,7 +353,7 @@ public struct AccountView: View {
                 Text("Зарабатывайте на VPN")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundColor(theme.text)
-                Text("Получайте процент с новых оплат приглашённых друзей.")
+                Text("Получайте 20–30% с новых оплат приглашённых друзей.")
                     .font(.system(size: 13))
                     .foregroundColor(theme.muted)
             }
@@ -252,22 +365,48 @@ public struct AccountView: View {
                 refMetric(val: "\(balanceKop / 100) ₽", label: "доступно")
             }
             
-            // Link copy row
-            HStack(spacing: 12) {
-                Text(refUrl)
-                    .font(.system(size: 13))
-                    .foregroundColor(theme.primary)
-                    .lineLimit(1)
-                Spacer()
-                MaterialButton("Скопировать", icon: "copy", filled: true) {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(refUrl, forType: .string)
-                    appState.setNotice("Ссылка скопирована", tone: .success)
+            // Tier chips
+            HStack(spacing: 8) {
+                ForEach(tiers, id: \.0) { item in
+                    let active = comm == item.1
+                    Text(item.0)
+                        .font(.system(size: 11, weight: active ? .bold : .medium))
+                        .foregroundColor(active ? theme.onSecondary : theme.muted)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(active ? theme.secondary : theme.high)
+                        .clipShape(Capsule())
                 }
             }
-            .padding(14)
-            .background(theme.high)
-            .clipShape(RoundedRectangle(cornerRadius: 16))
+            
+            // Link copy row
+            if !refUrl.isEmpty {
+                HStack(spacing: 12) {
+                    Text(refUrl)
+                        .font(.system(size: 13))
+                        .foregroundColor(theme.primary)
+                        .lineLimit(1)
+                    Spacer()
+                    MaterialButton("Скопировать", icon: "copy", filled: true) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(refUrl, forType: .string)
+                        appState.setNotice("Ссылка скопирована", tone: .success)
+                    }
+                }
+                .padding(14)
+                .background(theme.high)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+            }
+            
+            HStack {
+                Text("Всего начислено: \(earnedKop / 100) ₽")
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.muted)
+                Spacer()
+                MaterialButton("Написать в поддержку о выводе", icon: "message") {
+                    appState.requestReferralPayout()
+                }
+            }
         }
         .padding(24)
         .background(theme.container)
@@ -289,15 +428,30 @@ public struct AccountView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
     }
     
-    // MARK: - Renewal / Payment Panel
+    // MARK: - Renewal / Payment Panel (matching Rust screens.rs:1016-1140)
+    
+    private var renewalPlans: [(UInt32, UInt64, String)] {
+        let pricesDict = appState.accountProfile["prices"] as? [String: Any] ?? [:]
+        let durationsArr = (appState.accountProfile["durations"] as? [NSNumber])?.map { $0.uint32Value }
+        let rawDurations = (durationsArr?.isEmpty == false) ? durationsArr! : [30, 90, 180, 365]
+        
+        return rawDurations.compactMap { days in
+            let defaultPrice: UInt64
+            let hint: String
+            switch days {
+            case 30: defaultPrice = 199; hint = "Попробовать"
+            case 90: defaultPrice = 549; hint = "На сезон"
+            case 180: defaultPrice = 999; hint = "Полгода"
+            case 365: defaultPrice = 1799; hint = "Выгоднее всего"
+            default: return nil
+            }
+            let price = (pricesDict["\(days)"] as? NSNumber)?.uint64Value ?? defaultPrice
+            return (days, price, hint)
+        }
+    }
     
     private var renewalPanel: some View {
-        let plans: [(UInt32, UInt64, String)] = [
-            (30, 199, "Попробовать"),
-            (90, 499, "Надолго"),
-            (180, 899, "Выгодно"),
-            (365, 1490, "Максимальная выгода")
-        ]
+        let plans = renewalPlans
         
         return VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 3) {
@@ -363,14 +517,16 @@ public struct AccountView: View {
                 
                 // Final Pay Button
                 let currentPlan = plans.first(where: { $0.0 == appState.selectedDuration }) ?? plans[0]
-                let finalPrice = appState.promoQuote?.finalPriceRub ?? currentPlan.1
+                let finalPrice = (appState.promoQuote?.duration == appState.selectedDuration)
+                    ? (appState.promoQuote?.finalPriceRub ?? currentPlan.1)
+                    : currentPlan.1
                 MaterialButton("Продлить за \(finalPrice) ₽", icon: "external", filled: true) {
                     appState.pay()
                 }
             }
             
-            if let quote = appState.promoQuote {
-                Text("Промокод применён · скидка \(quote.discountRub) ₽ · +\(quote.bonusDays) дней")
+            if let quote = appState.promoQuote, quote.duration == appState.selectedDuration {
+                Text("Промокод \(quote.code) применён · скидка \(quote.discountRub) ₽ · +\(quote.bonusDays) дней")
                     .font(.system(size: 12))
                     .foregroundColor(theme.primary)
             }

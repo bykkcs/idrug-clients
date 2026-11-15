@@ -45,14 +45,25 @@ public final class VPNHelperClient: @unchecked Sendable {
         }
     }
     
-    public func startCore(configPath: String, logPath: String) async throws -> pid_t {
+    public func startCore(
+        configPath: String,
+        logPath: String,
+        upstreamEngine: String? = nil,
+        upstreamConfigPath: String? = nil
+    ) async throws -> pid_t {
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let req: [String: Any] = [
+                var req: [String: Any] = [
                     "cmd": "start",
                     "config_path": configPath,
                     "log_path": logPath
                 ]
+                if let eng = upstreamEngine {
+                    req["upstream_engine"] = eng
+                }
+                if let upPath = upstreamConfigPath {
+                    req["upstream_config_path"] = upPath
+                }
                 let res = self.sendSync(request: req, timeoutSeconds: 4)
                 switch res {
                 case .success(let dict):
@@ -72,7 +83,7 @@ public final class VPNHelperClient: @unchecked Sendable {
     public func stopCore() async throws {
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let res = self.sendSync(request: ["cmd": "stop"], timeoutSeconds: 3)
+                let res = self.sendSync(request: ["cmd": "stop"], timeoutSeconds: 2)
                 switch res {
                 case .success:
                     continuation.resume(returning: ())
@@ -99,7 +110,7 @@ public final class VPNHelperClient: @unchecked Sendable {
     }
     
     public func stopCoreSync() {
-        _ = sendSync(request: ["cmd": "stop"], timeoutSeconds: 2)
+        _ = sendSync(request: ["cmd": "stop"], timeoutSeconds: 1)
     }
     
     private func sendSync(request: [String: Any], timeoutSeconds: Int) -> Result<[String: Any], Error> {

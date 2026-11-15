@@ -1,11 +1,32 @@
 import SwiftUI
 import AppKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    weak var appState: AppState?
+    
     func applicationWillTerminate(_ notification: Notification) {
-        ConnectionManager.shared.disconnect()
-        ProcessCleanupManager.cleanup()
-        SystemProxyManager.shared.disableProxy()
+        ConnectionManager.shared.stopBlockingForTermination()
+    }
+    
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard let state = appState else { return true }
+        if state.closeBehavior == "ask" {
+            state.showCloseConfirmModal = true
+            return false
+        } else if state.closeBehavior == "tray" {
+            sender.orderOut(nil)
+            return false
+        }
+        return true
+    }
+    
+    func windowWillMiniaturize(_ notification: Notification) {
+        guard let state = appState, state.minimizeToTray,
+              let window = notification.object as? NSWindow else { return }
+        DispatchQueue.main.async {
+            window.orderOut(nil)
+        }
     }
 }
 
@@ -19,6 +40,7 @@ struct iDrugApp: App {
             MainWindowView(appState: appState)
                 .frame(minWidth: 1024, minHeight: 700)
                 .onAppear {
+                    appDelegate.appState = appState
                     MenuBarController.shared.setup(appState: appState)
                     configureWindow()
                 }
@@ -33,10 +55,18 @@ struct iDrugApp: App {
     private func configureWindow() {
         DispatchQueue.main.async {
             if let window = NSApp.windows.first {
+                window.delegate = appDelegate
                 window.isMovableByWindowBackground = true
                 window.titlebarAppearsTransparent = true
                 window.titleVisibility = .hidden
                 window.minSize = NSSize(width: 1024, height: 700)
+                if appState.startMinimized {
+                    if appState.minimizeToTray {
+                        window.orderOut(nil)
+                    } else {
+                        window.miniaturize(nil)
+                    }
+                }
             }
         }
     }

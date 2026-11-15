@@ -26,14 +26,16 @@ public final class SystemProxyManager: @unchecked Sendable {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.snapshotURL = dir.appendingPathComponent("proxy_snapshot.json")
         
-        // Crash recovery: if a snapshot exists on startup, restore user's original settings
+        // Crash recovery: if a snapshot exists on startup, restore user's original settings in background
         recoverSnapshotIfNeeded()
     }
     
     private func recoverSnapshotIfNeeded() {
         guard FileManager.default.fileExists(atPath: snapshotURL.path) else { return }
-        print("[SystemProxyManager] Recovering leftover proxy snapshot after ungraceful exit...")
-        disableProxy()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            print("[SystemProxyManager] Recovering leftover proxy snapshot after ungraceful exit...")
+            self?.disableProxy(force: true)
+        }
     }
     
     public func getActiveNetworkServices() -> [String] {
@@ -116,7 +118,6 @@ public final class SystemProxyManager: @unchecked Sendable {
         
         let services = getActiveNetworkServices()
         
-        // Capture snapshot before modifying if not already saved
         if !FileManager.default.fileExists(atPath: snapshotURL.path) {
             var snapshots: [ServiceProxySnapshot] = []
             for svc in services {
@@ -128,32 +129,30 @@ public final class SystemProxyManager: @unchecked Sendable {
         }
         
         for svc in services {
-            // SOCKS5 proxy
             _ = runNetworkSetup(["-setsocksfirewallproxy", svc, "127.0.0.1", "\(port)"])
             _ = runNetworkSetup(["-setsocksfirewallproxystate", svc, "on"])
-            
-            // Web HTTP proxy
             _ = runNetworkSetup(["-setwebproxy", svc, "127.0.0.1", "\(port)"])
             _ = runNetworkSetup(["-setwebproxystate", svc, "on"])
-            
-            // Secure HTTPS proxy
             _ = runNetworkSetup(["-setsecurewebproxy", svc, "127.0.0.1", "\(port)"])
             _ = runNetworkSetup(["-setsecurewebproxystate", svc, "on"])
         }
         isProxyActive = true
     }
     
-    public func disableProxy() {
+    public func disableProxy(force: Bool = false) {
         lock.lock()
         defer { lock.unlock() }
         
-        // Restore from snapshot if available
+        let hasSnapshot = FileManager.default.fileExists(atPath: snapshotURL.path)
+        guard force || isProxyActive || hasSnapshot else {
+            return
+        }
+        
         if let data = try? Data(contentsOf: snapshotURL),
            let snapshots = try? JSONDecoder().decode([ServiceProxySnapshot].self, from: data) {
             for snap in snapshots {
                 let svc = snap.service
                 
-                // Restore Web HTTP proxy
                 if snap.httpEnabled && !snap.httpServer.isEmpty && snap.httpPort > 0 {
                     _ = runNetworkSetup(["-setwebproxy", svc, snap.httpServer, "\(snap.httpPort)"])
                     _ = runNetworkSetup(["-setwebproxystate", svc, "on"])
@@ -161,7 +160,6 @@ public final class SystemProxyManager: @unchecked Sendable {
                     _ = runNetworkSetup(["-setwebproxystate", svc, "off"])
                 }
                 
-                // Restore Secure HTTPS proxy
                 if snap.httpsEnabled && !snap.httpsServer.isEmpty && snap.httpsPort > 0 {
                     _ = runNetworkSetup(["-setsecurewebproxy", svc, snap.httpsServer, "\(snap.httpsPort)"])
                     _ = runNetworkSetup(["-setsecurewebproxystate", svc, "on"])
@@ -169,7 +167,6 @@ public final class SystemProxyManager: @unchecked Sendable {
                     _ = runNetworkSetup(["-setsecurewebproxystate", svc, "off"])
                 }
                 
-                // Restore SOCKS5 proxy
                 if snap.socksEnabled && !snap.socksServer.isEmpty && snap.socksPort > 0 {
                     _ = runNetworkSetup(["-setsocksfirewallproxy", svc, snap.socksServer, "\(snap.socksPort)"])
                     _ = runNetworkSetup(["-setsocksfirewallproxystate", svc, "on"])
@@ -178,8 +175,7 @@ public final class SystemProxyManager: @unchecked Sendable {
                 }
             }
             try? FileManager.default.removeItem(at: snapshotURL)
-        } else {
-            // Safe fallback: turn off 127.0.0.1 proxies
+        } else if force {
             let services = getActiveNetworkServices()
             for svc in services {
                 _ = runNetworkSetup(["-setsocksfirewallproxystate", svc, "off"])

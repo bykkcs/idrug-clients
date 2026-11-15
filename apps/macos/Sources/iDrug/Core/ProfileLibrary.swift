@@ -89,7 +89,7 @@ public final class ProfileLibrary: @unchecked Sendable {
             }
             
             for p in batch.profiles {
-                let id: String
+                let rawId: String
                 let name: String
                 let proto: String
                 let label: String
@@ -98,7 +98,7 @@ public final class ProfileLibrary: @unchecked Sendable {
                 
                 switch p {
                 case .json(let imp):
-                    id = imp.summary.id
+                    rawId = imp.summary.id
                     name = imp.summary.name
                     let meta = Presentation.extractMetadata(source: src.id, name: name, document: imp.document)
                     proto = meta.protocol
@@ -106,12 +106,20 @@ public final class ProfileLibrary: @unchecked Sendable {
                     key = meta.key
                     transport = meta.transport
                 case .awg(let awg):
-                    id = "awg:\(awg.host):\(awg.port)"
+                    rawId = "awg:\(awg.host):\(awg.port)"
                     name = awg.name
                     proto = "amneziawg"
                     label = awg.name
-                    key = "awg:\(awg.name)"
+                    key = "awg:\(src.id):\(awg.name)"
                     transport = "AmneziaWG"
+                }
+                
+                let id = (src.id == "official") ? rawId : "\(src.id)::\(rawId)"
+                if selectedId == rawId {
+                    selectedId = id
+                }
+                if favoriteIds.contains(rawId) && id != rawId {
+                    favoriteIds.insert(id)
                 }
                 
                 profiles[id] = p
@@ -163,7 +171,7 @@ public final class ProfileLibrary: @unchecked Sendable {
         defer { lock.unlock() }
         return sourcesList.map { s in
             let count = cachedEntries.filter { $0.sourceId == s.id }.count
-            return SourceSummary(id: s.id, name: s.name, kind: s.kind, profileCount: count, refreshable: s.kind == .remote)
+            return SourceSummary(id: s.id, name: s.name, kind: s.kind, profileCount: count, refreshable: s.kind == .remote || s.kind == .official)
         }
     }
     
@@ -219,7 +227,14 @@ public final class ProfileLibrary: @unchecked Sendable {
         lock.unlock()
     }
     
-    public func addSource(name: String, kind: SourceKind, url: String?, owner: String?, rawBytes: Data) throws {
+    public func addSource(
+        existingId: String? = nil,
+        name: String,
+        kind: SourceKind,
+        url: String?,
+        owner: String?,
+        rawBytes: Data
+    ) throws {
         guard let payload = String(data: rawBytes, encoding: .utf8) else {
             throw SubscriptionError.invalid
         }
@@ -231,9 +246,34 @@ public final class ProfileLibrary: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         
-        let srcId = (kind == .official) ? "official" : "source-\(UUID().uuidString.prefix(8).lowercased())"
-        sourcesList.removeAll(where: { $0.id == srcId })
-        sourcesList.append(StoredSource(id: srcId, name: name, kind: kind, url: url, owner: owner, revision: 1, rawPayload: payload))
+        if let existingId = existingId,
+           let idx = sourcesList.firstIndex(where: { $0.id == existingId }) {
+            sourcesList[idx].name = name
+            sourcesList[idx].url = url
+            sourcesList[idx].owner = owner
+            sourcesList[idx].revision &+= 1
+            sourcesList[idx].rawPayload = payload
+            rebuildEntriesLocked()
+            saveLocked()
+            return
+        }
+        
+        if kind == .official {
+            let rev = (sourcesList.first(where: { $0.id == "official" })?.revision ?? 0) &+ 1
+            sourcesList.removeAll(where: { $0.id == "official" || $0.kind == .official })
+            sourcesList.insert(
+                StoredSource(id: "official", name: name, kind: .official, url: url, owner: owner, revision: rev, rawPayload: payload),
+                at: 0
+            )
+        } else if kind == .remote, let url = url,
+                  let idx = sourcesList.firstIndex(where: { $0.kind == .remote && $0.url == url && $0.owner == owner }) {
+            sourcesList[idx].name = name
+            sourcesList[idx].revision &+= 1
+            sourcesList[idx].rawPayload = payload
+        } else {
+            let srcId = "source-\(UUID().uuidString.prefix(8).lowercased())"
+            sourcesList.append(StoredSource(id: srcId, name: name, kind: kind, url: url, owner: owner, revision: 1, rawPayload: payload))
+        }
         
         rebuildEntriesLocked()
         saveLocked()
@@ -261,7 +301,7 @@ public final class ProfileLibrary: @unchecked Sendable {
             do {
                 let isOfficial = (src.kind == .official)
                 let data = try await ApiClient.shared.fetchSubscriptionBytes(url: url, isOfficial: isOfficial)
-                try addSource(name: src.name, kind: src.kind, url: urlStr, owner: src.owner, rawBytes: data)
+                try addSource(existingId: src.id, name: src.name, kind: src.kind, url: urlStr, owner: src.owner, rawBytes: data)
             } catch {
                 print("[Library] Failed to refresh source \(src.name): \(error)")
             }
@@ -311,7 +351,8 @@ public final class ProfileLibrary: @unchecked Sendable {
     }
     
     private static func pingEndpoint(host: String, port: UInt16) async -> UInt64? {
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!)
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return nil }
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
         let conn = NWConnection(to: endpoint, using: .tcp)
         
         return await withCheckedContinuation { continuation in
@@ -326,15 +367,9 @@ public final class ProfileLibrary: @unchecked Sendable {
                         conn.cancel()
                         continuation.resume(returning: max(1, min(9999, elapsed)))
                     }
-                case .failed:
+                case .failed, .cancelled:
                     if atomicResumed.testAndSet() {
                         conn.cancel()
-                        // Connection refused means SYN-ACK/RST returned in 1 RTT
-                        let elapsed = UInt64(Date().timeIntervalSince(start) * 1000)
-                        continuation.resume(returning: max(1, min(9999, elapsed)))
-                    }
-                case .cancelled:
-                    if atomicResumed.testAndSet() {
                         continuation.resume(returning: nil)
                     }
                 default:

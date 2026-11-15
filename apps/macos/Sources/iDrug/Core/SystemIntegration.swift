@@ -39,13 +39,29 @@ public enum SystemIntegration {
     public static func exportDiagnostics() -> URL? {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("idrug-connections", isDirectory: true)
+        try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
         let diagUrl = appSupport.appendingPathComponent("diagnostics-\(Int(Date().timeIntervalSince1970)).json")
+        
+        let status = ConnectionManager.shared.status
+        var evidenceDict: [String: Bool] = [:]
+        if let ev = status.evidence {
+            evidenceDict = [
+                "proxy_https": ev.proxyHttps,
+                "adapter": ev.adapter,
+                "route": ev.route,
+                "dns_udp_v4": ev.dnsUdpV4,
+                "https_v4": ev.httpsV4
+            ]
+        }
         
         let report: [String: Any] = [
             "os": "macOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
-            "app_version": "0.1.6",
+            "app_version": AppConstants.appVersion,
             "device_id": Store.shared.getString("deviceId") ?? "",
-            "phase": ConnectionManager.shared.status.phase.rawValue,
+            "phase": status.phase.rawValue,
+            "health_state": status.health.state.rawValue,
+            "active_endpoint": status.activeEndpoint ?? "none",
+            "evidence": evidenceDict,
             "public_ip": ConnectionManager.shared.publicIp ?? "none",
             "sources_count": ProfileLibrary.shared.sources().count,
             "entries_count": ProfileLibrary.shared.entries().count,

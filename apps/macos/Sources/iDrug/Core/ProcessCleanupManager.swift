@@ -44,15 +44,10 @@ public enum ProcessCleanupManager {
             return
         }
         
-        // Verify process is alive
         if kill(pid, 0) == 0 {
-            // Confirm ownership: only kill if the process arguments prove it was started by iDRUG
             if isOwnProcess(pid: pid) {
-                // Graceful SIGTERM
                 kill(pid, SIGTERM)
-                
-                // Allow up to 300ms for clean shutdown
-                usleep(300_000)
+                usleep(200_000)
                 if kill(pid, 0) == 0 {
                     kill(pid, SIGKILL)
                 }
@@ -83,8 +78,10 @@ public enum ProcessCleanupManager {
             return false
         }
         
-        // Check if command line belongs to iDRUG's sing-box instance
-        return cmd.contains("idrug-singbox-config.json") || cmd.contains("idrug-connections/cores/sing-box")
+        return cmd.contains("idrug-singbox-config.json")
+            || cmd.contains("active-singbox.json")
+            || cmd.contains("active-upstream.json")
+            || cmd.contains("idrug-connections/cores/")
     }
     
     /// Finds a free TCP port starting from `start` without touching any other running applications.

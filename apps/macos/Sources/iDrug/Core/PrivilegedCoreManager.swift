@@ -34,7 +34,10 @@ public enum PrivilegeError: LocalizedError {
 public final class PrivilegedCoreManager: @unchecked Sendable {
     public static let shared = PrivilegedCoreManager()
     
+    public static let coresDirectoryPath = "/Library/Application Support/idrug-connections/cores"
     public static let standardCorePath = "/Library/Application Support/idrug-connections/cores/sing-box"
+    public static let standardXrayPath = "/Library/Application Support/idrug-connections/cores/xray"
+    public static let standardProbePath = "/Library/Application Support/idrug-connections/cores/idrug-probe"
     public static let standardHelperPath = "/Library/Application Support/idrug-connections/helpers/idrug-vpn-helper"
     public static let launchDaemonPlistPath = "/Library/LaunchDaemons/pw.idrug.vpn.helper.plist"
     
@@ -43,19 +46,18 @@ public final class PrivilegedCoreManager: @unchecked Sendable {
     
     public init() {}
     
-    /// Finds bundled sing-box binary in application resources or dev folders
-    public func findBundledCore() -> String? {
+    /// Finds a bundled binary inside `Resources/cores/<name>`
+    public func findBundledCoreBinary(named name: String) -> String? {
         var candidates: [URL] = []
         if let res = Bundle.main.resourceURL {
-            candidates.append(res.appendingPathComponent("cores/sing-box"))
+            candidates.append(res.appendingPathComponent("cores/\(name)"))
         }
-        candidates.append(Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/cores/sing-box"))
+        candidates.append(Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/cores/\(name)"))
         
-        // Development fallback relative to project Resources
         let devPath = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // Core
             .deletingLastPathComponent() // iDrug
-            .appendingPathComponent("Resources/cores/sing-box")
+            .appendingPathComponent("Resources/cores/\(name)")
         candidates.append(devPath)
         
         for url in candidates {
@@ -65,6 +67,19 @@ public final class PrivilegedCoreManager: @unchecked Sendable {
             }
         }
         return nil
+    }
+    
+    /// Finds bundled sing-box binary in application resources or dev folders
+    public func findBundledCore() -> String? {
+        return findBundledCoreBinary(named: "sing-box")
+    }
+    
+    public func hasInstalledXrayCore() -> Bool {
+        return isValidRootBinary(path: Self.standardXrayPath)
+    }
+    
+    public func hasInstalledAwgProbe() -> Bool {
+        return isValidRootBinary(path: Self.standardProbePath)
     }
     
     /// Finds bundled helper daemon binary
@@ -155,7 +170,11 @@ public final class PrivilegedCoreManager: @unchecked Sendable {
         return isValidRootBinary(path: path)
     }
     
-    /// Prepares privileged environment (helper daemon + non-SUID sing-box core).
+    private static func shellSingleQuoted(_ raw: String) -> String {
+        return "'" + raw.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+    
+    /// Prepares privileged environment (helper daemon + non-SUID sing-box core and optional xray/idrug-probe).
     /// If daemon is already running and core is valid, returns immediately without user interruption.
     public func preparePrivilegedEnvironment() async throws -> String {
         let coreTarget = Self.standardCorePath
@@ -176,7 +195,7 @@ public final class PrivilegedCoreManager: @unchecked Sendable {
             }
         }
         
-        // 2. Slow path: We need root elevation once to install the LaunchDaemon helper & core
+        // 2. Slow path: We need root elevation once to install the LaunchDaemon helper & cores
         guard let bundledHelper = findBundledHelper() else {
             throw PrivilegeError.helperNotFound
         }
@@ -186,9 +205,46 @@ public final class PrivilegedCoreManager: @unchecked Sendable {
         
         let coreDir = (coreTarget as NSString).deletingLastPathComponent
         let helperDir = (helperTarget as NSString).deletingLastPathComponent
+        let bundledCoresDir = (bundledCore as NSString).deletingLastPathComponent
+        
+        var shellCmds: [String] = [
+            "mkdir -p \(Self.shellSingleQuoted(coreDir))",
+            "mkdir -p \(Self.shellSingleQuoted(helperDir))",
+            "cp -f \(Self.shellSingleQuoted(bundledCore)) \(Self.shellSingleQuoted(coreTarget))",
+            "chown root:admin \(Self.shellSingleQuoted(coreTarget))",
+            "chmod 0755 \(Self.shellSingleQuoted(coreTarget))"
+        ]
+        
+        // Also copy optional xray, idrug-probe, geoip.dat, geosite.dat if present in bundled cores directory
+        for extra in ["xray", "idrug-probe", "geoip.dat", "geosite.dat"] {
+            let srcExtra = (bundledCoresDir as NSString).appendingPathComponent(extra)
+            let dstExtra = (coreDir as NSString).appendingPathComponent(extra)
+            if FileManager.default.fileExists(atPath: srcExtra) {
+                let mode = extra.hasSuffix(".dat") ? "0644" : "0755"
+                shellCmds.append("cp -f \(Self.shellSingleQuoted(srcExtra)) \(Self.shellSingleQuoted(dstExtra))")
+                shellCmds.append("chown root:admin \(Self.shellSingleQuoted(dstExtra))")
+                shellCmds.append("chmod \(mode) \(Self.shellSingleQuoted(dstExtra))")
+            }
+        }
+        
+        shellCmds.append(contentsOf: [
+            "cp -f \(Self.shellSingleQuoted(bundledHelper)) \(Self.shellSingleQuoted(helperTarget))",
+            "chown root:admin \(Self.shellSingleQuoted(helperTarget))",
+            "chmod 0755 \(Self.shellSingleQuoted(helperTarget))",
+            "cp -f \(Self.shellSingleQuoted(bundledPlist)) \(Self.shellSingleQuoted(plistTarget))",
+            "chown root:wheel \(Self.shellSingleQuoted(plistTarget))",
+            "chmod 0644 \(Self.shellSingleQuoted(plistTarget))",
+            "(launchctl unload \(Self.shellSingleQuoted(plistTarget)) 2>/dev/null || true)",
+            "launchctl load -w \(Self.shellSingleQuoted(plistTarget))"
+        ])
+        
+        let fullCommand = shellCmds.joined(separator: " && ")
+        let escapedForAppleScript = fullCommand
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
         
         let script = """
-        do shell script "mkdir -p '\(coreDir)' && mkdir -p '\(helperDir)' && cp '\(bundledCore)' '\(coreTarget)' && chown root:admin '\(coreTarget)' && chmod 0755 '\(coreTarget)' && cp '\(bundledHelper)' '\(helperTarget)' && chown root:admin '\(helperTarget)' && chmod 0755 '\(helperTarget)' && cp '\(bundledPlist)' '\(plistTarget)' && chown root:wheel '\(plistTarget)' && chmod 0644 '\(plistTarget)' && (launchctl unload '\(plistTarget)' 2>/dev/null || true) && launchctl load -w '\(plistTarget)'" with administrator privileges with prompt "«iDRUG Connections» запрашивает разрешение администратора для безопасной установки системной службы управления VPN."
+        do shell script "\(escapedForAppleScript)" with administrator privileges with prompt "«iDRUG Connections» запрашивает разрешение администратора для безопасной установки системной службы управления VPN."
         """
         
         let installSuccess: Bool = try await withCheckedThrowingContinuation { continuation in
@@ -199,7 +255,7 @@ public final class PrivilegedCoreManager: @unchecked Sendable {
                 
                 if let err = errorDict {
                     let errNum = err[NSAppleScript.errorNumber] as? Int ?? 0
-                    if errNum == -128 { // User cancelled
+                    if errNum == -128 {
                         continuation.resume(throwing: PrivilegeError.userCancelled)
                     } else {
                         let errMsg = err[NSAppleScript.errorMessage] as? String ?? "Ошибка авторизации"
@@ -216,8 +272,8 @@ public final class PrivilegedCoreManager: @unchecked Sendable {
         }
         
         // 3. Wait up to 3.5 seconds for the helper daemon socket to respond
-        for _ in 0..<18 {
-            try? await Task.sleep(nanoseconds: 200_000_000)
+        for _ in 0..<35 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
             if await VPNHelperClient.shared.ping() {
                 return coreTarget
             }

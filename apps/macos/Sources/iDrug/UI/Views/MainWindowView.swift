@@ -67,12 +67,17 @@ public struct MainWindowView: View {
                         name: $appState.listModalName,
                         isRenaming: appState.renamingProfileId != nil,
                         onSave: {
+                            let cleanName = appState.listModalName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let finalName = cleanName.isEmpty ? "Мой список" : cleanName
                             if let id = appState.renamingProfileId,
                                let idx = appState.splitProfiles.firstIndex(where: { $0.id == id }) {
-                                appState.splitProfiles[idx].name = appState.listModalName
+                                appState.splitProfiles[idx].name = finalName
+                                if appState.selectedSplitProfile?.id == id {
+                                    appState.selectedSplitProfile?.name = finalName
+                                }
                             } else {
-                                let newId = "profile-\(UUID().uuidString.prefix(6))"
-                                let newProfile = SplitProfile(id: newId, name: appState.listModalName, policy: appState.currentPolicy)
+                                let newId = "profile-\(UUID().uuidString.prefix(6).lowercased())"
+                                let newProfile = SplitProfile(id: newId, name: finalName, policy: appState.currentPolicy)
                                 appState.splitProfiles.append(newProfile)
                                 appState.selectSplitProfile(newProfile)
                             }
@@ -189,7 +194,7 @@ public struct MainWindowView: View {
                         .font(.system(size: 13))
                         .foregroundColor(theme.muted)
                 }
-                Text("0.1.6")
+                Text(AppConstants.appVersion)
                     .font(.system(size: 10))
                     .foregroundColor(theme.muted)
             }
@@ -211,7 +216,11 @@ public struct MainWindowView: View {
             // Custom window control buttons
             HStack(spacing: 4) {
                 MaterialIconButton("minimize", size: 30) {
-                    NSApplication.shared.keyWindow?.miniaturize(nil)
+                    if appState.minimizeToTray {
+                        NSApplication.shared.keyWindow?.orderOut(nil)
+                    } else {
+                        NSApplication.shared.keyWindow?.miniaturize(nil)
+                    }
                 }
                 MaterialIconButton("maximize", size: 30) {
                     NSApplication.shared.keyWindow?.zoom(nil)
@@ -242,7 +251,7 @@ public struct MainWindowView: View {
     
     private var statusLabel: String {
         switch connection.status.phase {
-        case .connected: return "VPN включён"
+        case .connected: return connection.isGamingMode ? "Игровой VPN включён" : "VPN включён"
         case .preparing, .verifying: return "Подключаемся"
         case .recovering: return "Переподключаемся"
         case .stopping: return "Отключаем VPN"
@@ -271,7 +280,7 @@ public struct MainWindowView: View {
     }
     
     private func navItem(page: Page, glyph: String, label: String) -> some View {
-        let isSel = appState.currentPage == page
+        let isSel = (appState.currentPage == page) || (page == .account && appState.currentPage == .family)
         return Button(action: {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
                 appState.currentPage = page

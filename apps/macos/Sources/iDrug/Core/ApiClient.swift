@@ -44,7 +44,7 @@ public final class ApiClient {
         let osVerStr = "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
         
         var headers: [String: String] = [
-            "User-Agent": "iDrugConnections/0.1 (macOS; \(model))",
+            "User-Agent": "iDrugConnections/\(AppConstants.appVersion) (macOS; \(model))",
             "X-Hwid": deviceId,
             "X-iDRUG-Device-ID": deviceId,
             "X-Device-Id": deviceId,
@@ -86,7 +86,6 @@ public final class ApiClient {
             }
             
             var safeRequest = request
-            // If cross-host redirect or redirecting away from trusted origin, strip sensitive tokens
             if originalURL.host?.lowercased() != redirectURL.host?.lowercased() || !ApiClient.isTrustedOrigin(url: redirectURL) {
                 safeRequest.setValue(nil, forHTTPHeaderField: "Authorization")
                 safeRequest.setValue(nil, forHTTPHeaderField: "X-Hwid")
@@ -103,9 +102,8 @@ public final class ApiClient {
         req.httpMethod = "GET"
         req.timeoutInterval = 25
         req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
-        req.setValue("iDRUG-Client/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("iDrugConnections/\(AppConstants.appVersion) (macOS)", forHTTPHeaderField: "User-Agent")
         
-        // Strictly protect user credentials: JWT and HWID are only attached for official trusted endpoints
         if isOfficial && Self.isTrustedOrigin(url: url) {
             let token = AccountManager.shared.currentToken
             let headers = defaultHeaders(token: token)
@@ -203,7 +201,8 @@ public final class ApiClient {
     }
     
     public func deleteDevice(id: String, token: String) async throws {
-        _ = try await request(path: "/api/v1/me/devices/\(id)", method: "DELETE", token: token)
+        guard let enc = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return }
+        _ = try await request(path: "/api/v1/me/devices/\(enc)", method: "DELETE", token: token)
     }
     
     public func getFamily(token: String) async throws -> [String: Any] {
@@ -232,8 +231,19 @@ public final class ApiClient {
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
     
+    private static func normalizePromoCode(_ code: String) throws -> String {
+        let clean = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard (2...32).contains(clean.count),
+              clean.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_" }) else {
+            throw ApiError.invalidInput
+        }
+        return clean
+    }
+    
     public func validatePromo(duration: UInt32, code: String, token: String?) async throws -> PromoQuote {
-        let body = try JSONSerialization.data(withJSONObject: ["duration": duration, "code": code])
+        guard [30, 90, 180, 365].contains(duration) else { throw ApiError.invalidInput }
+        let normalizedCode = try Self.normalizePromoCode(code)
+        let body = try JSONSerialization.data(withJSONObject: ["duration": duration, "code": normalizedCode])
         let data = try await request(path: "/api/promos/validate", method: "POST", body: body, token: token)
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let p = json["promo"] as? [String: Any],
@@ -242,17 +252,20 @@ public final class ApiClient {
               let bonusDays = (p["bonus_days"] as? NSNumber)?.uint64Value else {
             throw ApiError.invalidResponse
         }
-        return PromoQuote(code: code, duration: duration, finalPriceRub: finalPrice, discountRub: discount, bonusDays: bonusDays)
+        let serverCode = (p["code"] as? String) ?? normalizedCode
+        return PromoQuote(code: serverCode, duration: duration, finalPriceRub: finalPrice, discountRub: discount, bonusDays: bonusDays)
     }
     
     public func createPayment(duration: UInt32, promoCode: String, token: String?) async throws -> URL {
+        guard [30, 90, 180, 365].contains(duration) else { throw ApiError.invalidInput }
         var params = [
             "location=vless_bundle",
             "duration=\(duration)",
             "source=macos"
         ]
-        if !promoCode.isEmpty {
-            params.append("promo_code=\(promoCode.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? promoCode)")
+        if !promoCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let cleanPromo = try Self.normalizePromoCode(promoCode)
+            params.append("promo_code=\(cleanPromo.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleanPromo)")
         }
         let formBody = params.joined(separator: "&").data(using: .utf8)
         let data = try await request(
@@ -264,7 +277,10 @@ public final class ApiClient {
         )
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawUrl = (json["payment_url"] as? String) ?? (json["paymentUrl"] as? String),
-              let url = URL(string: rawUrl) else {
+              let url = URL(string: rawUrl),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              (host == "mulenpay.com" || host.hasSuffix(".mulenpay.com") || host == "idrug.pw" || host.hasSuffix(".idrug.pw")) else {
             throw ApiError.invalidResponse
         }
         return url
@@ -280,7 +296,16 @@ public final class ApiClient {
         let keywords = (proxyCurrent["domainKeywords"] as? [String]) ?? []
         let ipv4 = (proxyCurrent["ipv4Cidrs"] as? [String]) ?? []
         let ipv6 = (proxyCurrent["ipv6Cidrs"] as? [String]) ?? []
-        return SmartRules(domainSuffixes: suffixes, domainKeywords: keywords, ipv4Cidrs: ipv4, ipv6Cidrs: ipv6)
+        let rules = SmartRules(domainSuffixes: suffixes, domainKeywords: keywords, ipv4Cidrs: ipv4, ipv6Cidrs: ipv6)
+        if !rules.isEmpty {
+            Store.shared.set("routingRules", value: [
+                "domainSuffixes": suffixes,
+                "domainKeywords": keywords,
+                "ipv4Cidrs": ipv4,
+                "ipv6Cidrs": ipv6
+            ])
+        }
+        return rules
     }
     
     // MARK: - Support
@@ -304,7 +329,12 @@ public final class ApiClient {
     }
     
     public func sendSupportMessage(message: String, category: String, token: String?, guestToken: String?) async throws -> SupportTicket {
-        let body = try JSONSerialization.data(withJSONObject: ["message": message, "category": category])
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 4000 else {
+            throw ApiError.invalidInput
+        }
+        let validCategory = ["connection", "payment", "devices", "account", "other"].contains(category) ? category : "other"
+        let body = try JSONSerialization.data(withJSONObject: ["message": trimmed, "category": validCategory])
         let data = try await request(path: "/api/v1/support/messages", method: "POST", body: body, token: token, guestToken: guestToken)
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let ticket = parseTicket(json["conversation"] as? [String: Any]) else {

@@ -10,12 +10,16 @@ public struct GamingView: View {
         (try? AccountManager.shared.gamingProfile()) != nil
     }
     
+    private var effectivePhase: Phase {
+        connection.isGamingMode ? connection.status.phase : .idle
+    }
+    
     private var isConnected: Bool {
-        connection.status.phase == .connected
+        effectivePhase == .connected
     }
     
     private var isBusy: Bool {
-        connection.status.phase == .preparing || connection.status.phase == .verifying || connection.status.phase == .recovering
+        effectivePhase == .preparing || effectivePhase == .verifying || effectivePhase == .recovering
     }
     
     public var body: some View {
@@ -70,37 +74,37 @@ public struct GamingView: View {
         HStack(alignment: .center, spacing: 32) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    IconView("game", color: theme.muted, size: 20)
+                    IconView("game", color: isConnected ? theme.onPrimaryContainer : theme.muted, size: 20)
                     Text("Для игр")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(theme.muted)
+                        .foregroundColor(isConnected ? theme.onPrimaryContainer : theme.muted)
                 }
                 
                 Text(isConnected ? "Подключение включено" : (isBusy ? "Подключаемся" : "Подключение выключено"))
                     .font(.system(size: 28, weight: .bold))
-                    .foregroundColor(theme.text)
+                    .foregroundColor(isConnected ? theme.onPrimaryContainer : theme.text)
                 
-                Text(isConnected ? "Подключено к серверу" : (isBusy ? "Проверяем соединение" : "Включите перед запуском игры."))
+                Text(isConnected ? (connection.status.health.summary ?? "Подключено к серверу") : (isBusy ? "Проверяем соединение" : "Включите перед запуском игры."))
                     .font(.system(size: 14))
-                    .foregroundColor(theme.muted)
+                    .foregroundColor(isConnected ? theme.onPrimaryContainer.opacity(0.85) : theme.muted)
                 
                 HStack(spacing: 8) {
-                    IconView("globe", color: theme.muted, size: 16)
+                    IconView("globe", color: isConnected ? theme.onPrimaryContainer : theme.muted, size: 16)
                     Text("Москва")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(theme.text)
+                        .foregroundColor(isConnected ? theme.onPrimaryContainer : theme.text)
                 }
                 .padding(.top, 4)
             }
             
             Spacer()
             
-            PowerButton(phase: connection.status.phase) {
+            PowerButton(phase: effectivePhase) {
                 appState.toggleGaming()
             }
         }
         .padding(28)
-        .background(theme.container)
+        .background(isConnected ? theme.primaryContainer : theme.container)
         .clipShape(RoundedRectangle(cornerRadius: 32))
     }
     

@@ -185,42 +185,65 @@ impl Account {
             self.api.set_default_headers(headers);
         }
         let identity = self.api.session.snapshot().ok_or(ApiError::LoginRequired)?;
-        let profile = self.request("/api/v1/me", Method::Get, None).await?;
-        let actual = crate::public_profile::identity(&profile);
-        if actual.as_deref() != Some(&identity.user_id) {
-            return Err(ApiError::InvalidResponse);
-        }
-        let raw_subscription = profile
-            .pointer("/subscription/subscription_url")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let subscription = if raw_subscription.is_empty() {
-            String::new()
-        } else {
-            let mut url = crate::subscription_fetch::normalize(raw_subscription)?;
-            let pairs = url
-                .query_pairs()
-                .filter(|(k, _)| k != "format")
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect::<Vec<_>>();
-            url.query_pairs_mut().clear().extend_pairs(pairs);
-            url.to_string()
-        };
-        {
-            let _gate = self.transitions.lock().await;
-            if !self.api.session.current(&identity) {
-                return Err(ApiError::Stale);
+        let (profile, subscription) = match self.request("/api/v1/me", Method::Get, None).await {
+            Ok(profile) => {
+                let actual = crate::public_profile::identity(&profile);
+                if actual.as_deref() != Some(&identity.user_id) {
+                    return Err(ApiError::InvalidResponse);
+                }
+                let raw_subscription = profile
+                    .pointer("/subscription/subscription_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let subscription = if raw_subscription.is_empty() {
+                    String::new()
+                } else {
+                    let mut url = crate::subscription_fetch::normalize(raw_subscription)?;
+                    let pairs = url
+                        .query_pairs()
+                        .filter(|(k, _)| k != "format")
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect::<Vec<_>>();
+                    url.query_pairs_mut().clear().extend_pairs(pairs);
+                    url.to_string()
+                };
+                {
+                    let _gate = self.transitions.lock().await;
+                    if !self.api.session.current(&identity) {
+                        return Err(ApiError::Stale);
+                    }
+                    let mut s = self
+                        .store
+                        .lock()
+                        .map_err(|_| ApiError::IdentityUnavailable)?;
+                    s.set_many(BTreeMap::from([
+                        ("profile".into(), profile.clone()),
+                        ("subscriptionUrl".into(), json!(subscription)),
+                    ]))
+                    .map_err(|_| ApiError::IdentityUnavailable)?;
+                }
+                (profile, subscription)
             }
-            let mut s = self
-                .store
-                .lock()
-                .map_err(|_| ApiError::IdentityUnavailable)?;
-            s.set_many(BTreeMap::from([
-                ("profile".into(), profile.clone()),
-                ("subscriptionUrl".into(), json!(subscription)),
-            ]))
-            .map_err(|_| ApiError::IdentityUnavailable)?;
-        }
+            Err(err @ (ApiError::Transport(_) | ApiError::Status(500..=599))) => {
+                let (cached_profile, cached_sub) = {
+                    let s = self
+                        .store
+                        .lock()
+                        .map_err(|_| ApiError::IdentityUnavailable)?;
+                    (
+                        s.get("profile").unwrap_or(Value::Null),
+                        s.get("subscriptionUrl")
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_default(),
+                    )
+                };
+                if cached_sub.is_empty() {
+                    return Err(err);
+                }
+                (cached_profile, cached_sub)
+            }
+            Err(err) => return Err(err),
+        };
         if !subscription.is_empty() {
             let headers = self.device_headers()?;
             let bytes = match crate::subscription_fetch::fetch(&subscription, headers).await {

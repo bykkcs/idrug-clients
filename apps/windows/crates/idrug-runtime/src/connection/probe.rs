@@ -18,11 +18,11 @@ use tokio::{
     time::Instant,
 };
 
-const TIMEOUT: Duration = Duration::from_secs(3);
-const DNS_TIMEOUT: Duration = Duration::from_secs(3);
-const DNS_TCP_TIMEOUT: Duration = Duration::from_secs(2);
+const TIMEOUT: Duration = Duration::from_secs(6);
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_TCP_TIMEOUT: Duration = Duration::from_secs(4);
 const DNS_RETRY_AFTER: Duration = Duration::from_secs(1);
-const MONITOR_TIMEOUT: Duration = Duration::from_secs(8);
+const MONITOR_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_CACHE_TTL: Duration = Duration::from_secs(300);
 const TARGETS: [&str; 2] = ["www.gstatic.com", "cp.cloudflare.com"];
 const DNS_HOST: &str = "www.gstatic.com";

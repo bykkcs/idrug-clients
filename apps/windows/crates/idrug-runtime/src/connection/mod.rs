@@ -745,7 +745,7 @@ async fn run(
                 continue;
             }
         }
-        let mut policy = health::Policy::default();
+        let mut policy = health::Policy::with_startup_grace(health::STARTUP_GRACE);
         let mut next_check = health::NORMAL_INTERVAL;
         loop {
             let wait_started = tokio::time::Instant::now();
@@ -1145,7 +1145,7 @@ impl Running {
             // IPC timeout alone does not prove the broker died. The monitoring
             // policy confirms transient failures before rebuilding a tunnel.
             let ping = probe::measured("broker_ping", async {
-                tokio::time::timeout(Duration::from_secs(3), tun.ping())
+                tokio::time::timeout(Duration::from_secs(5), tun.ping())
                     .await
                     .map_err(|_| ConnectionError::Timeout)?
             })

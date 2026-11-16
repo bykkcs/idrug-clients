@@ -281,6 +281,7 @@ impl Plan {
         if let Some(object) = core.as_object_mut() {
             object.remove("remarks");
             object.remove("name");
+            object.remove("meta");
         }
         let auth = ProxyAuth::random()?;
         let mut endpoints = BTreeSet::new();
@@ -675,23 +676,51 @@ fn expand_resources(document: &mut Value, resources: &Value) -> Result<()> {
         .pointer_mut("/routing/rules")
         .and_then(Value::as_array_mut)
     {
-        for rule in rules {
+        let mut kept = Vec::with_capacity(rules.len());
+        for mut rule in rules.drain(..) {
+            let mut drop_rule = false;
             for (key, kind) in [("domain", "domain"), ("ip", "ip")] {
                 if let Some(values) = rule.get_mut(key) {
                     expand(values, kind, resources, &mut budget, &mut count)?;
+                    if values.as_array().is_some_and(Vec::is_empty) {
+                        if let Some(obj) = rule.as_object_mut() {
+                            obj.remove(key);
+                        }
+                        let has_other_cond = rule.as_object().is_some_and(|obj| {
+                            ["domain", "ip", "port", "sourcePort", "network", "inboundTag", "protocol", "attrs"]
+                                .iter()
+                                .any(|k| obj.contains_key(*k))
+                        });
+                        if !has_other_cond {
+                            drop_rule = true;
+                        }
+                    }
                 }
             }
+            if !drop_rule {
+                kept.push(rule);
+            }
         }
+        *rules = kept;
     }
     if let Some(servers) = document
         .pointer_mut("/dns/servers")
         .and_then(Value::as_array_mut)
     {
-        for server in servers {
+        let mut kept_servers = Vec::with_capacity(servers.len());
+        for mut server in servers.drain(..) {
+            let mut drop_server = false;
             if let Some(values) = server.get_mut("domains") {
                 expand(values, "domain", resources, &mut budget, &mut count)?;
+                if values.as_array().is_some_and(Vec::is_empty) {
+                    drop_server = true;
+                }
+            }
+            if !drop_server {
+                kept_servers.push(server);
             }
         }
+        *servers = kept_servers;
     }
     Ok(())
 }
@@ -855,14 +884,29 @@ impl TunSpec {
             servers.push(json!({"type":"https","tag":"direct-dns","server":"1.1.1.1","path":"/dns-query","tls":{"enabled":true,"server_name":"cloudflare-dns.com"}}));
             document["dns"]["final"] = json!("direct-dns");
             document["route"]["default_domain_resolver"] = json!("direct-dns");
+            let mut dns_rules = vec![];
+            if self.policy.split_mode == SplitMode::Exclude && !self.policy.apps.is_empty() {
+                dns_rules.push(json!({"process_name":self.policy.apps,"action":"route","server":"direct-dns"}));
+            }
             if let Some(rules) = active_smart_rules {
-                let mut dns_rules = vec![];
                 if !rules.domain_suffixes.is_empty() {
-                    dns_rules.push(json!({"domain_suffix":rules.domain_suffixes,"action":"route","server":"secure"}));
+                    let mut r = json!({"domain_suffix":rules.domain_suffixes,"action":"route","server":"secure"});
+                    if self.policy.split_mode == SplitMode::Only {
+                        r["process_name"] = json!(self.policy.apps);
+                    }
+                    dns_rules.push(r);
                 }
                 if !rules.domain_keywords.is_empty() {
-                    dns_rules.push(json!({"domain_keyword":rules.domain_keywords,"action":"route","server":"secure"}));
+                    let mut r = json!({"domain_keyword":rules.domain_keywords,"action":"route","server":"secure"});
+                    if self.policy.split_mode == SplitMode::Only {
+                        r["process_name"] = json!(self.policy.apps);
+                    }
+                    dns_rules.push(r);
                 }
+            } else if self.policy.split_mode == SplitMode::Only && !self.policy.apps.is_empty() {
+                dns_rules.push(json!({"process_name":self.policy.apps,"action":"route","server":"secure"}));
+            }
+            if !dns_rules.is_empty() {
                 document["dns"]["rules"] = json!(dns_rules);
             }
         } else if self.imported_direct_dns {

@@ -705,7 +705,7 @@ impl Desktop {
     fn location_columns(&self) -> usize {
         (((self.viewport.width - 104. - 12. - 64. - 10. + 10.) / 230.).floor() as usize).clamp(1, 4)
     }
-    fn render_sectioned_grid<'a>(&'a self, entries: &'a [Entry]) -> Element<'a, Message> {
+    fn render_sectioned_grid(&self, entries: &[Entry]) -> Element<'static, Message> {
         let m = Material::new(self.light);
         let sections = partition_sections(entries);
         let cols = self.location_columns();
@@ -1558,11 +1558,11 @@ fn country(name: &str) -> &'static str {
 }
 
 fn brain_icon(size: f32) -> Element<'static, Message> {
-    const BRAIN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    const BRAIN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
         <path fill="#f48fb1" d="M31 12c-7.5 0-13.5 5.2-14.6 12.2C11.6 25.8 8 30.3 8 35.8c0 5.4 3.4 10 8.2 11.6 1.5 4.5 5.8 7.6 10.8 7.6 2.2 0 4-.8 4-3V15c0-1.7-1.3-3-3-3z"/>
         <path fill="#f06292" d="M33 12c7.5 0 13.5 5.2 14.6 12.2 4.8 1.6 8.4 6.1 8.4 11.6 0 5.4-3.4 10-8.2 11.6-1.5 4.5-5.8 7.6-10.8 7.6-2.2 0-4-.8-4-3V15c0-1.7 1.3-3 3-3z"/>
         <path fill="none" stroke="#ad1457" stroke-width="2.4" stroke-linecap="round" d="M32 14v39M22 22c3 0 6 2.5 6 6M16 32c4 0 8 2 8 6M20 44c3.5 0 6.5-2 7.5-5M42 22c-3 0-6 2.5-6 6M48 32c-4 0-8 2-8 6M44 44c-3.5 0-6.5-2-7.5-5"/>
-    </svg>"#;
+    </svg>"##;
     svg(svg::Handle::from_memory(BRAIN_SVG))
         .width(size)
         .height(size)
@@ -1570,12 +1570,12 @@ fn brain_icon(size: f32) -> Element<'static, Message> {
 }
 
 fn globe_icon(size: f32) -> Element<'static, Message> {
-    const GLOBE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    const GLOBE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
         <circle cx="32" cy="32" r="26" fill="#0288d1" fill-opacity="0.22" stroke="#29b6f6" stroke-width="3.2"/>
         <ellipse cx="32" cy="32" rx="13" ry="26" fill="none" stroke="#29b6f6" stroke-width="2.8"/>
         <line x1="6" y1="32" x2="58" y2="32" stroke="#29b6f6" stroke-width="2.8"/>
         <path fill="none" stroke="#29b6f6" stroke-width="2.6" d="M11 20h42M11 44h42"/>
-    </svg>"#;
+    </svg>"##;
     svg(svg::Handle::from_memory(GLOBE_SVG))
         .width(size)
         .height(size)
@@ -1583,10 +1583,10 @@ fn globe_icon(size: f32) -> Element<'static, Message> {
 }
 
 fn apple_icon(size: f32) -> Element<'static, Message> {
-    const APPLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    const APPLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
         <path fill="#7cb342" d="M36 6c4 0 8 3 8 8-4 0-8-3-8-8z"/>
         <path fill="#8bc34a" d="M46 18c-5 0-9 3-14 3s-9-3-14-3C10 18 6 27 6 37c0 12 8 23 16 23 4 0 6-2 10-2s6 2 10 2c8 0 16-11 16-23 0-10-4-19-12-19z"/>
-    </svg>"#;
+    </svg>"##;
     svg(svg::Handle::from_memory(APPLE_SVG))
         .width(size)
         .height(size)
@@ -1594,13 +1594,13 @@ fn apple_icon(size: f32) -> Element<'static, Message> {
 }
 
 fn flag_sized(code: &str, size: f32, m: Material) -> Element<'static, Message> {
-    const EU_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><circle cx="256" cy="256" r="256" fill="#003399"/><g fill="#ffcc00"><circle cx="256" cy="116" r="14"/><circle cx="256" cy="396" r="14"/><circle cx="116" cy="256" r="14"/><circle cx="396" cy="256" r="14"/><circle cx="186" cy="135" r="14"/><circle cx="326" cy="135" r="14"/><circle cx="135" cy="186" r="14"/><circle cx="377" cy="186" r="14"/><circle cx="135" cy="326" r="14"/><circle cx="377" cy="326" r="14"/><circle cx="186" cy="377" r="14"/><circle cx="326" cy="377" r="14"/></g></svg>"#;
-    const NO_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><mask id="a"><circle cx="256" cy="256" r="256" fill="#fff"/></mask><g mask="url(#a)"><rect width="512" height="512" fill="#ba0c2f"/><path fill="#fff" d="M136 0h96v512h-96zM0 208h512v96H0z"/><path fill="#00205b" d="M160 0h48v512h-48zM0 232h512v48H0z"/></g></svg>"#;
-    const GB_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><mask id="a"><circle cx="256" cy="256" r="256" fill="#fff"/></mask><g mask="url(#a)"><rect width="512" height="512" fill="#012169"/><path stroke="#fff" stroke-width="60" d="M0 0l512 512M512 0L0 512"/><path stroke="#c8102e" stroke-width="32" d="M0 0l512 512M512 0L0 512"/><path fill="#fff" d="M206 0h100v512H206zM0 206h512v100H0z"/><path fill="#c8102e" d="M226 0h60v512h-60zM0 226h512v60H0z"/></g></svg>"#;
-    const BG_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><mask id="a"><circle cx="256" cy="256" r="256" fill="#fff"/></mask><g mask="url(#a)"><rect width="512" height="171" fill="#fff"/><rect y="171" width="512" height="170" fill="#00966e"/><rect y="341" width="512" height="171" fill="#d62612"/></g></svg>"#;
-    const PL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><mask id="a"><circle cx="256" cy="256" r="256" fill="#fff"/></mask><g mask="url(#a)"><rect width="512" height="256" fill="#fff"/><rect y="256" width="512" height="256" fill="#dc143c"/></g></svg>"#;
-    const TR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><circle cx="256" cy="256" r="256" fill="#e30a17"/><circle cx="220" cy="256" r="102" fill="#fff"/><circle cx="246" cy="256" r="82" fill="#e30a17"/><circle cx="330" cy="256" r="34" fill="#fff"/></svg>"#;
-    const KZ_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><circle cx="256" cy="256" r="256" fill="#00afca"/><circle cx="256" cy="256" r="88" fill="#fec50c"/></svg>"#;
+    const EU_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><circle cx="256" cy="256" r="256" fill="#003399"/><g fill="#ffcc00"><circle cx="256" cy="116" r="14"/><circle cx="256" cy="396" r="14"/><circle cx="116" cy="256" r="14"/><circle cx="396" cy="256" r="14"/><circle cx="186" cy="135" r="14"/><circle cx="326" cy="135" r="14"/><circle cx="135" cy="186" r="14"/><circle cx="377" cy="186" r="14"/><circle cx="135" cy="326" r="14"/><circle cx="377" cy="326" r="14"/><circle cx="186" cy="377" r="14"/><circle cx="326" cy="377" r="14"/></g></svg>"##;
+    const NO_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><mask id="a"><circle cx="256" cy="256" r="256" fill="#fff"/></mask><g mask="url(#a)"><rect width="512" height="512" fill="#ba0c2f"/><path fill="#fff" d="M136 0h96v512h-96zM0 208h512v96H0z"/><path fill="#00205b" d="M160 0h48v512h-48zM0 232h512v48H0z"/></g></svg>"##;
+    const GB_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><mask id="a"><circle cx="256" cy="256" r="256" fill="#fff"/></mask><g mask="url(#a)"><rect width="512" height="512" fill="#012169"/><path stroke="#fff" stroke-width="60" d="M0 0l512 512M512 0L0 512"/><path stroke="#c8102e" stroke-width="32" d="M0 0l512 512M512 0L0 512"/><path fill="#fff" d="M206 0h100v512H206zM0 206h512v100H0z"/><path fill="#c8102e" d="M226 0h60v512h-60zM0 226h512v60H0z"/></g></svg>"##;
+    const BG_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><mask id="a"><circle cx="256" cy="256" r="256" fill="#fff"/></mask><g mask="url(#a)"><rect width="512" height="171" fill="#fff"/><rect y="171" width="512" height="170" fill="#00966e"/><rect y="341" width="512" height="171" fill="#d62612"/></g></svg>"##;
+    const PL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><mask id="a"><circle cx="256" cy="256" r="256" fill="#fff"/></mask><g mask="url(#a)"><rect width="512" height="256" fill="#fff"/><rect y="256" width="512" height="256" fill="#dc143c"/></g></svg>"##;
+    const TR_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><circle cx="256" cy="256" r="256" fill="#e30a17"/><circle cx="220" cy="256" r="102" fill="#fff"/><circle cx="246" cy="256" r="82" fill="#e30a17"/><circle cx="330" cy="256" r="34" fill="#fff"/></svg>"##;
+    const KZ_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><circle cx="256" cy="256" r="256" fill="#00afca"/><circle cx="256" cy="256" r="88" fill="#fec50c"/></svg>"##;
 
     let bytes: Option<&'static [u8]> = match code {
         "eu" => Some(EU_SVG),

@@ -2,6 +2,10 @@
 use iced::widget::svg;
 use iced::Color;
 
+#[path = "plus.rs"]
+mod plus;
+pub use plus::native_plus;
+
 pub fn icon(name: &str, color: Color, size: f32) -> svg::Svg<'static> {
     with_stroke(name, color, size, 1.8)
 }
@@ -10,6 +14,7 @@ pub fn with_stroke(name: &str, color: Color, size: f32, stroke: f32) -> svg::Svg
     let path = match name {
         "heart" => "<path d=\"M19.414 14.414C21 12.828 22 11.5 22 9.5a5.5 5.5 0 0 0-9.591-3.676.6.6 0 0 1-.818.001A5.5 5.5 0 0 0 2 9.5c0 2.3 1.5 4 3 5.5l5.535 5.362a2 2 0 0 0 2.879.052 2.12 2.12 0 0 0-.004-3 2.124 2.124 0 1 0 3-3 2.124 2.124 0 0 0 3.004 0 2 2 0 0 0 0-2.828l-1.881-1.882a2.41 2.41 0 0 0-3.409 0l-1.71 1.71a2 2 0 0 1-2.828 0 2 2 0 0 1 0-2.828l2.823-2.762\"/>",
         "dots" => "<circle cx=\"12\" cy=\"12\" r=\"1\"/><circle cx=\"19\" cy=\"12\" r=\"1\"/><circle cx=\"5\" cy=\"12\" r=\"1\"/>",
+        "dots-vertical" => "<circle cx=\"12\" cy=\"5\" r=\"1.4\"/><circle cx=\"12\" cy=\"12\" r=\"1.4\"/><circle cx=\"12\" cy=\"19\" r=\"1.4\"/>",
         "refresh" => "<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"/><path d=\"M21 3v5h-5\"/><path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"/><path d=\"M8 16H3v5\"/>",
         "gauge" => "<path d=\"m12 14 4-4\"/><path d=\"M3.34 19a10 10 0 1 1 17.32 0\"/>",
         "shield" => "<path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\"/>",
@@ -57,9 +62,91 @@ pub fn with_stroke(name: &str, color: Color, size: f32, stroke: f32) -> svg::Svg
         "message" => "<path d=\"m3 21 1.9-5.7a8.5 8.5 0 1 1 3.8 3.8z\"/>",
         _ => "<circle cx='12' cy='12' r='9'/>",
     };
-    let svg=format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#{:02x}{:02x}{:02x}' stroke-width='{stroke}' stroke-linecap='round' stroke-linejoin='round'>{path}</svg>",
+    let svg=format!("<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='#{:02x}{:02x}{:02x}' stroke-width='{stroke}' stroke-linecap='round' stroke-linejoin='round'>{path}</svg>",
         (color.r*255.0).round() as u8,(color.g*255.0).round() as u8,(color.b*255.0).round() as u8);
     svg::Svg::new(svg::Handle::from_memory(svg.into_bytes()))
         .width(size)
         .height(size)
+        // Apply alpha after rasterization so crossing strokes keep uniform opacity.
+        .opacity(color.a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::advanced::{
+        image, layout, mouse, renderer, svg as native_svg, widget::Tree, Layout, Widget,
+    };
+    use iced::{Background, Rectangle, Size, Theme, Transformation};
+
+    #[derive(Default)]
+    struct Recorder(Option<(native_svg::Svg, Rectangle)>);
+    impl renderer::Renderer for Recorder {
+        fn start_layer(&mut self, _: Rectangle) {}
+        fn end_layer(&mut self) {}
+        fn start_transformation(&mut self, _: Transformation) {}
+        fn end_transformation(&mut self) {}
+        fn fill_quad(&mut self, _: renderer::Quad, _: impl Into<Background>) {}
+        fn reset(&mut self, _: Rectangle) {}
+        fn allocate_image(
+            &mut self,
+            _: &image::Handle,
+            _: impl FnOnce(Result<image::Allocation, image::Error>) + Send + 'static,
+        ) {
+            panic!("an SVG icon must not allocate a raster image directly");
+        }
+    }
+    impl native_svg::Renderer for Recorder {
+        fn measure_svg(&self, _: &native_svg::Handle) -> Size<u32> {
+            Size::new(24, 24)
+        }
+        fn draw_svg(&mut self, svg: native_svg::Svg, bounds: Rectangle, _: Rectangle) {
+            self.0 = Some((svg, bounds));
+        }
+    }
+
+    // Inspect the actual renderer submission, without a GPU, fonts or application startup.
+    fn draw_icon(alpha: f32, size: f32) -> (native_svg::Svg, Rectangle) {
+        let mut icon = with_stroke("plus", Color::from_rgba8(12, 34, 56, alpha), size, 2.2);
+        let mut renderer = Recorder::default();
+        let tree = Tree::empty();
+        let node = <svg::Svg<'_> as Widget<(), Theme, Recorder>>::layout(
+            &mut icon,
+            &mut Tree::empty(),
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(100., 100.)),
+        );
+        <svg::Svg<'_> as Widget<(), Theme, Recorder>>::draw(
+            &icon,
+            &tree,
+            &mut renderer,
+            &Theme::Dark,
+            &renderer::Style::default(),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &Rectangle::with_size(Size::new(100., 100.)),
+        );
+        renderer.0.expect("plus must submit a vector")
+    }
+
+    #[test]
+    fn plus_preserves_opacity_at_small_and_large_sizes() {
+        for size in [18., 38.] {
+            for alpha in [0., 0.45, 1.] {
+                let (draw, bounds) = draw_icon(alpha, size);
+                assert_eq!(draw.opacity, alpha);
+                assert_eq!(bounds.size(), Size::new(size, size));
+                let native_svg::Data::Bytes(bytes) = draw.handle.data() else {
+                    panic!("icons must be self contained");
+                };
+                let document = std::str::from_utf8(bytes).unwrap();
+                assert!(document.contains("width='24' height='24' viewBox='0 0 24 24'"));
+                assert!(document.contains("stroke='#0c2238'"));
+                assert!(document.contains("stroke-width='2.2'"));
+                assert!(document.contains("M5 12h14"));
+                assert!(document.contains("M12 5v14"));
+                assert!(!document.contains("<text"));
+            }
+        }
+    }
 }

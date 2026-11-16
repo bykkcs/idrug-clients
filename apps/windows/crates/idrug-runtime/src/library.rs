@@ -269,9 +269,12 @@ impl Library {
     }
     pub fn profile(&self, id: &str) -> Result<Profile, LibraryError> {
         self.with_state(|state| {
+            let fallback_resources = state.sources.iter().find_map(|s| s.resources.as_ref());
             for source in &state.sources {
                 if let Some(entry) = source.entries.iter().find(|e| e.id == id) {
-                    return entry.document.profile(source.resources.as_ref());
+                    return entry
+                        .document
+                        .profile(source.resources.as_ref().or(fallback_resources));
                 }
             }
             Err(LibraryError::Stale)

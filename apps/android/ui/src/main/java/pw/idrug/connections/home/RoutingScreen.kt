@@ -516,7 +516,7 @@ private fun WebsiteRoutingPicker(
                 RoutingChoiceRows(
                     options = WebsiteRoutingMode.entries,
                     selected = mode,
-                    enabled = enabled && !serverManaged,
+                    enabled = enabled,
                     title = { websiteRoutingModeTitle(it) },
                     onSelect = onMode
                 )
@@ -532,7 +532,7 @@ private fun WebsiteRoutingPicker(
                                 index = index,
                                 count = WebsiteRoutingMode.entries.size
                             ),
-                            enabled = enabled && !serverManaged,
+                            enabled = enabled,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = IDrugSize.touchTarget),

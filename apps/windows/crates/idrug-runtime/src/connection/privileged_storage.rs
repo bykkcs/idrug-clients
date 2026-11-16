@@ -4,7 +4,6 @@ use super::{
     ConnectionError, Result,
 };
 use std::{
-    io::Write,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::null_mut,
@@ -40,10 +39,36 @@ fn create(path: &Path) -> Result<()> {
         };
         let name = wide(path.as_os_str());
         let ok = CreateDirectoryW(name.as_ptr(), &sa);
-        LocalFree(sd);
         if ok == 0 && !path.is_dir() {
+            LocalFree(sd);
             return Err(ConnectionError::Storage);
         }
+        if verify_directory(path).is_ok() {
+            LocalFree(sd);
+            return Ok(());
+        }
+        // Repair existing directory ACLs/owner if created by an earlier installer or OS default
+        let mut owner = null_mut();
+        let mut defaulted_owner = 0;
+        let mut dacl = null_mut();
+        let mut present = 0;
+        let mut defaulted_dacl = 0;
+        if GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted_owner) != 0
+            && GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted_dacl) != 0
+        {
+            let _ = SetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner,
+                null_mut(),
+                dacl,
+                null_mut(),
+            );
+        }
+        LocalFree(sd);
         verify_directory(path)
     }
 }
@@ -127,10 +152,7 @@ fn verify_directory(path: &Path) -> Result<()> {
         result
     }
 }
-pub(super) fn stage(
-    bundle: &CoreBundle,
-    document: &serde_json::Value,
-) -> Result<(WorkDir, CoreBundle, PathBuf)> {
+fn program_data_root() -> Result<PathBuf> {
     let program_data = unsafe {
         let mut path = null_mut();
         if SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, null_mut(), &mut path) < 0 {
@@ -146,45 +168,23 @@ pub(super) fn stage(
         CoTaskMemFree(path.cast());
         result
     };
-    let root = program_data.join("iDRUG Connections");
+    Ok(program_data.join("iDRUG Connections"))
+}
+pub(super) fn prestage(bundle: &CoreBundle) -> Result<CoreBundle> {
+    let root = program_data_root()?;
     create(&root)?;
     let cores_dir = root.join("cores");
     create(&cores_dir)?;
-    for name in [
-        "xray.exe",
-        "sing-box.exe",
-        "idrug-probe.exe",
-        "wintun.dll",
-        "geoip.dat",
-        "geosite.dat",
-    ] {
-        let src = bundle.path(name);
-        let dst = cores_dir.join(name);
-        let src_meta = std::fs::metadata(&src).map_err(|_| ConnectionError::Integrity)?;
-        let needs_copy = match std::fs::metadata(&dst) {
-            Ok(dst_meta) => dst_meta.len() != src_meta.len(),
-            Err(_) => true,
-        };
-        if needs_copy {
-            let temp_path = cores_dir.join(format!("{name}.tmp"));
-            let mut input = std::fs::File::open(&src).map_err(|_| ConnectionError::Integrity)?;
-            let mut output = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&temp_path)
-                .map_err(|_| ConnectionError::Storage)?;
-            std::io::copy(&mut input, &mut output).map_err(|_| ConnectionError::Storage)?;
-            output
-                .flush()
-                .and_then(|_| output.sync_all())
-                .map_err(|_| ConnectionError::Storage)?;
-            drop(output);
-            std::fs::rename(&temp_path, &dst).map_err(|_| ConnectionError::Storage)?;
-        }
-    }
-    let protected = CoreBundle::new(cores_dir)?;
-    protected.verify()?;
+    bundle.stage_into(&cores_dir)?;
+    CoreBundle::new(cores_dir)
+}
+pub(super) fn stage_config(
+    protected: &CoreBundle,
+    document: &serde_json::Value,
+) -> Result<(WorkDir, PathBuf)> {
+    let root = program_data_root()?;
+    verify_directory(&root)?;
+    verify_directory(&protected.root)?;
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|_| ConnectionError::Random)?;
     let session_path = root.join(format!(
@@ -197,5 +197,5 @@ pub(super) fn stage(
     create(&session_path)?;
     let work = WorkDir { path: session_path };
     let config = work.write("tun.json", document)?;
-    Ok((work, protected, config))
+    Ok((work, config))
 }

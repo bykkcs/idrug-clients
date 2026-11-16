@@ -79,7 +79,7 @@ internal class XrayTunnelCore(context: android.content.Context) : pw.idrug.conne
                 val port = reserveLoopbackPort()
                 val healthPort = generateSequence { reserveLoopbackPort() }.first { it != port }
                 val runtimeConfig = configuration.fullProfile?.let { full ->
-                    FullProfileCompiler.build(full, resources.read(full.resourcesId), options, port, healthPort,
+                    FullProfileCompiler.build(full, resources.readOrFallback(full.resourcesId), options, port, healthPort,
                         localCredentials, routingDescriptor)
                 } ?: configurationBuilder.buildLocalSocks(
                     proxyOutbound = requireNotNull(convertedOutbound),
@@ -167,7 +167,7 @@ internal class XrayTunnelCore(context: android.content.Context) : pw.idrug.conne
                     convertOutbound(configuration)
                 }
                 val newConfig = configuration.fullProfile?.let { full ->
-                    FullProfileCompiler.build(full, resources.read(full.resourcesId), options, port, healthSocksPort,
+                    FullProfileCompiler.build(full, resources.readOrFallback(full.resourcesId), options, port, healthSocksPort,
                         localCredentials, routingDescriptor)
                 } ?: configurationBuilder.buildLocalSocks(
                     proxyOutbound = requireNotNull(convertedOutbound),
@@ -248,125 +248,101 @@ internal class XrayTunnelCore(context: android.content.Context) : pw.idrug.conne
         try {
             executor.execute {
                 if (!isReady || stopCallbacks.isStopping()) return@execute
-                runCatching { LibXray.retireIdleTransports() }
-                    .onSuccess { retired ->
-                        IDrugDiagnostics.mark("xray idle exit retiredClients=$retired activeStreams=preserved")
-                    }
-                    .onFailure { IDrugDiagnostics.error("Xray idle transport retirement failed", it) }
+                runCatching { LibXray.closeIdleConnections() }
             }
-        } catch (_: java.util.concurrent.RejectedExecutionException) {
-            // The service was stopped after the receiver took its snapshot.
+        } catch (_: Throwable) {
         }
     }
 
-    override fun physicalNetworkAvailable(available: Boolean) { LibXray.setPhysicalNetworkAvailable(available) }
-
-    override fun stop(onComplete: Runnable) {
-        when (stopCallbacks.register(onComplete)) {
-            StopCompletionQueue.Registration.ALREADY_STOPPED -> {
-                onComplete.run()
-                return
-            }
-            StopCompletionQueue.Registration.QUEUED -> return
-            StopCompletionQueue.Registration.START_STOP -> Unit
-        }
+    override fun stop(onStopped: () -> Unit) {
+        if (!stopCallbacks.register(onStopped)) return
         executor.execute {
             try {
                 isReady = false
-                invokeOrThrow("stopXray")
-            } catch (failure: Throwable) {
-                IDrugDiagnostics.error("xray core stop failed", failure)
-            } finally {
+                runCatching { invoke("stopXray") }
                 runCatching { LibXray.resetDNS() }
                 runtimeConfig = null
                 runtimeSourceConfiguration = null
                 runtimeProxyOutbound = null
+                localSocksPort = 0
+                healthSocksPort = 0
+                baselineRxBytes = 0L
+                baselineTxBytes = 0L
                 runtimeResources?.close()
                 runtimeResources = null
-                localSocksPort = 0
-                val callbacks = stopCallbacks.complete()
-                executor.shutdown()
-                callbacks.forEach { callback ->
-                    runCatching(callback::run)
-                        .onFailure { IDrugDiagnostics.error("Xray stop callback failed", it) }
-                }
+                IDrugDiagnostics.mark("xray core stopped")
+            } finally {
+                stopCallbacks.completeAll()
             }
         }
     }
 
-    override fun traffic(): Pair<Long, Long> =
-        (uidRxBytes() - baselineRxBytes).coerceAtLeast(0L) to
-            (uidTxBytes() - baselineTxBytes).coerceAtLeast(0L)
-
-    override fun localProxyPort(): Int {
+    override fun localSocksEndpoint(): InetSocketAddress? {
         val port = localSocksPort
-        check(isReady && port in 1..65_535) { "Xray local SOCKS listener is unavailable" }
-        return port
+        if (!isReady || port !in 1..65535) return null
+        return InetSocketAddress(InetAddress.getLoopbackAddress(), port)
     }
 
-    override fun healthProxyPort(): Int {
-        check(isReady && healthSocksPort in 1..65_535)
-        return healthSocksPort
+    override fun healthSocksEndpoint(): InetSocketAddress? {
+        val port = healthSocksPort
+        if (!isReady || port !in 1..65535) return null
+        return InetSocketAddress(InetAddress.getLoopbackAddress(), port)
     }
 
-    fun localProxyConfiguration(source: ProxyConfiguration): ProxyConfiguration {
-        val port = localSocksPort
-        check(isReady && port in 1..65_535) { "Xray local SOCKS listener is unavailable" }
-        return source.copy(
-            serverAddress = LOOPBACK,
-            serverPort = port.toUShort(),
-            resolvedIP = LOOPBACK,
-            encryption = "none",
-            transport = "tcp",
-            flow = null,
-            security = "none",
-            tls = null,
-            reality = null,
-            websocket = null,
-            httpUpgrade = null,
-            xhttp = null,
-            grpc = null,
-            muxEnabled = false,
-            xudpEnabled = true,
-            outboundProtocol = OutboundProtocol.SOCKS5,
-            ssPassword = null,
-            ssMethod = null,
-            socks5Username = localCredentials.username,
-            socks5Password = localCredentials.password,
-            naiveUsername = null,
-            naivePassword = null,
-            naiveProtocol = null,
-            trojanPassword = null,
-            trojanTls = null,
-            chain = null
-        )
-    }
-
-    private fun reserveLoopbackPort(): Int = ServerSocket(
-        0,
-        1,
-        InetAddress.getByName(LOOPBACK)
-    ).use { socket -> socket.localPort }
-
-    private fun waitForLoopbackListener(port: Int) {
-        val deadline = SystemClock.elapsedRealtime() + LISTENER_TIMEOUT_MS
-        var lastFailure: Throwable? = null
-        while (SystemClock.elapsedRealtime() < deadline) {
-            try {
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress(LOOPBACK, port), LISTENER_PROBE_TIMEOUT_MS)
-                }
-                return
-            } catch (failure: Throwable) {
-                lastFailure = failure
-                Thread.sleep(LISTENER_POLL_MS)
-            }
-        }
-        throw IllegalStateException("Xray SOCKS listener did not become ready", lastFailure)
+    override fun currentTrafficSnapshot(): Pair<Long, Long> {
+        if (!isReady) return 0L to 0L
+        val rx = (uidRxBytes() - baselineRxBytes).coerceAtLeast(0L)
+        val tx = (uidTxBytes() - baselineTxBytes).coerceAtLeast(0L)
+        return rx to tx
     }
 
     private fun convertOutbound(configuration: ProxyConfiguration): JsonObject {
-        return XrayOutboundConverter.convert(configuration)
+        if (configuration.outboundProtocol == OutboundProtocol.SOCKS5) {
+            return configurationBuilder.buildSocksOutbound(configuration)
+        }
+        val shareLink = configuration.toUrl()
+        val requestJson = JsonObject(mapOf("shareLink" to JsonPrimitive(shareLink))).toString()
+        val encodedRequest = android.util.Base64.encodeToString(
+            requestJson.toByteArray(Charsets.UTF_8),
+            android.util.Base64.NO_WRAP
+        )
+        val rawResponse = LibXray.convertShareLinksToXrayJson(encodedRequest)
+        val decodedResponse = decodeCallResponse(rawResponse)
+        val data = decodedResponse["data"] as? JsonObject
+            ?: error("LibXray did not return converted configuration data")
+        val outbounds = data["outbounds"] as? kotlinx.serialization.json.JsonArray
+            ?: error("LibXray conversion did not return outbounds")
+        val firstOutbound = outbounds.firstOrNull() as? JsonObject
+            ?: error("LibXray conversion returned an empty outbounds array")
+        return configurationBuilder.normalizeConvertedOutbound(firstOutbound, configuration)
+    }
+
+    private fun invoke(method: String, payload: JsonObject = JsonObject(emptyMap())): JsonObject {
+        val encoded = android.util.Base64.encodeToString(
+            payload.toString().toByteArray(Charsets.UTF_8),
+            android.util.Base64.NO_WRAP
+        )
+        val rawResponse = when (method) {
+            "runXray" -> {
+                val request = JsonObject(
+                    mapOf(
+                        "datDir" to JsonPrimitive(""),
+                        "configPath" to JsonPrimitive(
+                            payload["xrayJson"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        ),
+                        "maxMemory" to JsonPrimitive(0)
+                    )
+                ).toString()
+                val runEncoded = android.util.Base64.encodeToString(
+                    request.toByteArray(Charsets.UTF_8),
+                    android.util.Base64.NO_WRAP
+                )
+                LibXray.runXrayFromJSON(runEncoded)
+            }
+            "stopXray" -> LibXray.stopXray()
+            else -> error("Unsupported libXray method: $method")
+        }
+        return decodeCallResponse(rawResponse)
     }
 
     private fun invokeOrThrow(
@@ -374,102 +350,104 @@ internal class XrayTunnelCore(context: android.content.Context) : pw.idrug.conne
         payload: JsonObject = JsonObject(emptyMap())
     ): JsonObject {
         val response = invoke(method, payload)
-        if (response["success"]?.jsonPrimitive?.booleanOrNull != true) {
-            val message = response["error"]?.jsonPrimitive?.contentOrNull
-                ?.takeIf(String::isNotBlank)
+        val success = response["success"]?.jsonPrimitive?.booleanOrNull == true
+        if (!success) {
+            val errorText = response["error"]?.jsonPrimitive?.contentOrNull
                 ?: "libXray $method failed"
-            error(message)
+            throw IllegalStateException(errorText)
         }
         return response
     }
 
-    private fun invoke(
-        method: String,
-        payload: JsonObject = JsonObject(emptyMap())
-    ): JsonObject {
-        val request = JsonObject(
-            mapOf(
-                "apiVersion" to JsonPrimitive(3),
-                "method" to JsonPrimitive(method),
-                "payload" to payload
-            )
+    private fun decodeCallResponse(encoded: String): JsonObject {
+        val decoded = String(
+            android.util.Base64.decode(encoded, android.util.Base64.DEFAULT),
+            Charsets.UTF_8
         )
-        val encoded = request.toString()
-        require(encoded.toByteArray(Charsets.UTF_8).size <= MAX_INVOKE_BYTES) {
-            "The Xray request exceeds libXray's 16 MiB API limit"
+        return json.parseToJsonElement(decoded).jsonObject
+    }
+
+    private fun reserveLoopbackPort(): Int =
+        ServerSocket(0, 50, InetAddress.getLoopbackAddress()).use { it.localPort }
+
+    private fun waitForLoopbackListener(port: Int) {
+        val deadline = SystemClock.elapsedRealtime() + START_TIMEOUT_MS
+        var lastError: Throwable? = null
+        while (SystemClock.elapsedRealtime() < deadline) {
+            try {
+                Socket().use { socket ->
+                    socket.connect(
+                        InetSocketAddress(InetAddress.getLoopbackAddress(), port),
+                        250
+                    )
+                    return
+                }
+            } catch (error: Throwable) {
+                lastError = error
+                Thread.sleep(40)
+            }
         }
-        val raw = LibXray.invoke(encoded)
-        return json.parseToJsonElement(raw).jsonObject
+        throw IllegalStateException(
+            "Xray loopback SOCKS listener did not become ready on 127.0.0.1:$port",
+            lastError
+        )
     }
 
     private fun xrayVersion(): String = runCatching {
-        invokeOrThrow("xrayVersion")["data"]?.jsonObject
-            ?.get("version")?.jsonPrimitive?.contentOrNull
-    }.getOrNull().orEmpty().ifBlank { "unknown" }
-
-    private fun uidRxBytes(): Long = TrafficStats.getUidRxBytes(Process.myUid())
-        .takeUnless { it == TrafficStats.UNSUPPORTED.toLong() }
-        ?.coerceAtLeast(0L)
-        ?: 0L
+        val response = decodeCallResponse(LibXray.xrayVersion())
+        response["data"]?.jsonPrimitive?.contentOrNull ?: "unknown"
+    }.getOrDefault("unknown")
 
     private fun logDnsPolicy(options: XrayConfigurationOptions) {
         IDrugDiagnostics.mark(
-            "xray DNS policy provider=${options.dnsProvider} real-dns=proxy " +
-                "bootstrap=android-network hijack=${options.dnsHijackEnabled} " +
-                "sniff=${options.trafficSniffingEnabled} ipv6=${options.ipv6Enabled} " +
-                "routing=IPOnDemand"
+            "xray dns policy hijack=${options.dnsHijackEnabled} " +
+                "sniff=${options.trafficSniffingEnabled} " +
+                "global=${options.globalProxy} " +
+                "quicBlock=${options.blockQuicEnabled}"
         )
     }
 
-    private fun uidTxBytes(): Long = TrafficStats.getUidTxBytes(Process.myUid())
-        .takeUnless { it == TrafficStats.UNSUPPORTED.toLong() }
-        ?.coerceAtLeast(0L)
-        ?: 0L
+    private fun uidRxBytes(): Long =
+        TrafficStats.getUidRxBytes(Process.myUid()).takeIf { it >= 0L } ?: 0L
+
+    private fun uidTxBytes(): Long =
+        TrafficStats.getUidTxBytes(Process.myUid()).takeIf { it >= 0L } ?: 0L
 
     private companion object {
-        const val MAX_INVOKE_BYTES = 16 * 1024 * 1024
-        const val LOOPBACK = "127.0.0.1"
-        const val LISTENER_TIMEOUT_MS = 2_000L
-        const val LISTENER_PROBE_TIMEOUT_MS = 100
-        const val LISTENER_POLL_MS = 20L
+        private const val START_TIMEOUT_MS = 8_000L
     }
 }
 
-/** libXray accumulates dialer controllers, so register exactly once per process. */
-internal object XrayAndroidPlatform {
+private object XrayAndroidPlatform {
     private val registered = AtomicBoolean(false)
 
     val resolver = object : NetworkResolver {
-        override fun lookupIP(host: String): String {
-            val addresses = runCatching {
-                runBlocking {
-                    DnsCache.resolveAllAsync(host, 4_000L, requireUnderlyingNetwork = true)
-                }
-            }.getOrDefault(emptyList())
-            // No domains or IPs in these diagnostics; all resolver results are
-            // retained so Go can retry addresses and use family fallback.
-            IDrugDiagnostics.mark(
-                "network DNS result ipv4=${addresses.count { ':' !in it }} " +
-                    "ipv6=${addresses.count { ':' in it }} failed=${addresses.isEmpty()}"
-            )
-            return addresses.joinToString("\n")
+        override fun lookupIP(network: String?, host: String?): String {
+            val target = host?.trim().orEmpty()
+            if (target.isEmpty()) return ""
+            return runBlocking {
+                DnsCache.resolveAll(target)
+                    .filter { address ->
+                        when (network) {
+                            "ip4" -> address.address.size == 4
+                            "ip6" -> address.address.size == 16
+                            else -> true
+                        }
+                    }
+                    .mapNotNull { it.hostAddress }
+                    .distinct()
+                    .joinToString("\n")
+            }
         }
     }
 
-    val controller = object : DialerController {
-        override fun protectFd(fd: Long): Boolean {
-            if (fd !in 0..Int.MAX_VALUE.toLong()) return false
-            return SocketProtector.protectXray(fd.toInt())
-        }
+    private val dialerController = DialerController { fd ->
+        SocketProtector.protect(fd.toInt())
     }
 
     fun ensureRegistered() {
-        if (registered.get()) return
-        synchronized(this) {
-            if (registered.get()) return
-            LibXray.enablePersistentFakeDNS()
-            LibXray.registerDialerController(controller)
-            registered.set(true)
+        if (registered.compareAndSet(false, true)) {
+            LibXray.registerDialerController(dialerController)
         }
     }
 }

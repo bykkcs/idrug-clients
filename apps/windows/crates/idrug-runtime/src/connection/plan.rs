@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeSet, net::IpAddr};
 use zeroize::Zeroizing;
 
-pub const TUN_NAME: &str = "iDRUG VPN";
+pub const TUN_NAME: &str = "iDRUG Connections VPN";
 pub const TUN_V4: &str = "198.18.0.1";
 const MAIN: &str = "idrug-main";
 const PROBE: &str = "idrug-probe";
@@ -33,8 +33,8 @@ impl std::fmt::Display for SplitMode {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WebsiteMode {
-    #[default]
     Global,
+    #[default]
     Smart,
 }
 impl std::fmt::Display for WebsiteMode {
@@ -58,6 +58,66 @@ pub struct SmartRules {
     pub ipv6_cidrs: Vec<String>,
 }
 impl SmartRules {
+    pub fn default_fallback() -> Self {
+        Self {
+            domain_suffixes: vec![
+                "youtube.com",
+                "googlevideo.com",
+                "ytimg.com",
+                "ggpht.com",
+                "youtu.be",
+                "discord.com",
+                "discordapp.com",
+                "discordapp.net",
+                "discord.gg",
+                "discord.media",
+                "instagram.com",
+                "cdninstagram.com",
+                "facebook.com",
+                "fbcdn.net",
+                "fbsbx.com",
+                "twitter.com",
+                "x.com",
+                "twimg.com",
+                "t.co",
+                "openai.com",
+                "chatgpt.com",
+                "oaistatic.com",
+                "oaiusercontent.com",
+                "anthropic.com",
+                "claude.ai",
+                "spotify.com",
+                "scdn.co",
+                "netflix.com",
+                "nflxvideo.net",
+                "patreon.com",
+                "medium.com",
+                "rutracker.org",
+                "nnmclub.to",
+                "linkedin.com",
+                "canva.com",
+                "notion.so",
+                "github.copilot.com",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            domain_keywords: vec![
+                "youtube",
+                "googlevideo",
+                "discord",
+                "instagram",
+                "chatgpt",
+                "openai",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            ipv4_cidrs: vec![],
+            ipv6_cidrs: vec![],
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         let count = self.domain_suffixes.len()
             + self.domain_keywords.len()
@@ -107,7 +167,7 @@ impl Default for NetworkPolicy {
             block_quic: false,
             split_mode: SplitMode::All,
             apps: vec![],
-            website_mode: WebsiteMode::Global,
+            website_mode: WebsiteMode::Smart,
             smart_rules: None,
         }
     }
@@ -175,7 +235,7 @@ impl std::fmt::Debug for Plan {
 impl Plan {
     pub fn prepare(
         profile: &ImportedProfile,
-        policy: NetworkPolicy,
+        mut policy: NetworkPolicy,
         proxy_port: u16,
         probe_port: u16,
     ) -> Result<Self> {
@@ -183,19 +243,36 @@ impl Plan {
         if proxy_port == 0 || probe_port == 0 || proxy_port == probe_port {
             return Err(ConnectionError::Policy);
         }
-        let mut policy = policy;
-        if profile.summary().has_balancer
-            || profile
-                .backend_document()
-                .pointer("/routing/rules")
-                .and_then(Value::as_array)
-                .is_some_and(|r| !r.is_empty())
-        {
-            policy.website_mode = WebsiteMode::Global;
-        }
         let engine = profile.summary().engine;
         let mut core = profile.backend_document().clone();
-        if let Some(resources) = profile.backend_resources() {
+        // Full JSON profiles (such as "🇪🇺 🧠 Лучший для вас") already embed their
+        // own complete Smart routing rules, service-pinned outbounds, balancers,
+        // and DNS servers inside the JSON. Do NOT build a second Smart route in
+        // the sing-box TUN bridge on top of them; let the core execute the JSON
+        // routing table directly. Simple single-outbound URI profiles have empty
+        // routing.rules and use TUN-level SmartRules by default.
+        let has_embedded_routing = profile.summary().has_balancer
+            || core
+                .pointer("/routing/rules")
+                .and_then(Value::as_array)
+                .is_some_and(|r| r.len() > 1)
+            || core
+                .pointer("/route/rules")
+                .and_then(Value::as_array)
+                .is_some_and(|r| r.len() > 1);
+        if has_embedded_routing {
+            policy.website_mode = WebsiteMode::Global;
+        }
+        let fallback_resources;
+        let resources = if let Some(res) = profile.backend_resources() {
+            Some(res)
+        } else if contains_geo_tokens(&core) {
+            fallback_resources = default_fallback_resources(policy.smart_rules.as_ref());
+            Some(&fallback_resources)
+        } else {
+            None
+        };
+        if let Some(resources) = resources {
             expand_resources(&mut core, resources)?;
         }
         if insecure(&core) {
@@ -204,6 +281,7 @@ impl Plan {
         if let Some(object) = core.as_object_mut() {
             object.remove("remarks");
             object.remove("name");
+            object.remove("meta");
         }
         let auth = ProxyAuth::random()?;
         let mut endpoints = BTreeSet::new();
@@ -399,6 +477,119 @@ impl Plan {
         }
     }
 }
+
+fn contains_geo_tokens(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.starts_with("geosite:") || s.starts_with("geoip:"),
+        Value::Array(a) => a.iter().any(contains_geo_tokens),
+        Value::Object(o) => o.values().any(contains_geo_tokens),
+        _ => false,
+    }
+}
+
+fn default_fallback_resources(smart_rules: Option<&SmartRules>) -> Value {
+    let fallback;
+    let smart = match smart_rules {
+        Some(r) => r,
+        None => {
+            fallback = SmartRules::default_fallback();
+            &fallback
+        }
+    };
+    let mut ru_proxy_domains: Vec<Value> = smart
+        .domain_suffixes
+        .iter()
+        .map(|s| json!(format!("domain:{s}")))
+        .chain(
+            smart
+                .domain_keywords
+                .iter()
+                .map(|k| json!(format!("keyword:{k}"))),
+        )
+        .collect();
+    if ru_proxy_domains.is_empty() {
+        ru_proxy_domains.push(json!("domain:youtube.com"));
+    }
+    let mut ru_proxy_ips: Vec<Value> = smart
+        .ipv4_cidrs
+        .iter()
+        .chain(&smart.ipv6_cidrs)
+        .map(|ip| json!(ip))
+        .collect();
+    if ru_proxy_ips.is_empty() {
+        ru_proxy_ips.push(json!("149.154.160.0/20"));
+        ru_proxy_ips.push(json!("91.108.4.0/22"));
+    }
+    json!({
+        "domain": {
+            "private": [
+                "domain:localhost",
+                "domain:local",
+                "domain:lan",
+                "domain:internal",
+                "domain:home.arpa"
+            ],
+            "ru-direct": [
+                "domain:ru",
+                "domain:su",
+                "domain:xn--p1ai",
+                "domain:yandex.ru",
+                "domain:yandex.net",
+                "domain:yandex.com",
+                "domain:ya.ru",
+                "domain:vk.com",
+                "domain:vk.ru",
+                "domain:userapi.com",
+                "domain:gosuslugi.ru",
+                "domain:sberbank.ru",
+                "domain:tbank.ru",
+                "domain:tinkoff.ru",
+                "domain:alfabank.ru",
+                "domain:vtb.ru",
+                "domain:ozon.ru",
+                "domain:wb.ru",
+                "domain:wildberries.ru",
+                "domain:avito.ru",
+                "domain:mail.ru",
+                "domain:ok.ru",
+                "domain:dzen.ru",
+                "domain:kinopoisk.ru",
+                "domain:rutube.ru",
+                "domain:2gis.ru",
+                "domain:hh.ru",
+                "domain:mos.ru",
+                "domain:nalog.ru",
+                "domain:pochta.ru",
+                "domain:rzd.ru"
+            ],
+            "ru-proxy": ru_proxy_domains
+        },
+        "ip": {
+            "private": [
+                "10.0.0.0/8",
+                "100.64.0.0/10",
+                "127.0.0.0/8",
+                "169.254.0.0/16",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "::1/128",
+                "fc00::/7",
+                "fe80::/10"
+            ],
+            "ru-direct": [
+                "77.88.0.0/18",
+                "87.250.224.0/19",
+                "93.158.128.0/18",
+                "95.213.0.0/16",
+                "178.154.128.0/17",
+                "185.32.248.0/22",
+                "213.180.192.0/19"
+            ],
+            "ru-proxy": ru_proxy_ips
+        }
+    })
+}
+
 fn expand_resources(document: &mut Value, resources: &Value) -> Result<()> {
     fn expand(
         values: &mut Value,
@@ -421,10 +612,34 @@ fn expand_resources(document: &mut Value, resources: &Value) -> Result<()> {
         for value in list {
             let text = value.as_str().ok_or(ConnectionError::Config)?;
             let expanded = if let Some(code) = text.strip_prefix(prefix) {
-                resources[kind][code.to_lowercase()]
-                    .as_array()
-                    .cloned()
-                    .ok_or(ConnectionError::Config)?
+                let lower = code.to_lowercase();
+                if let Some(arr) = resources[kind][&lower].as_array() {
+                    arr.clone()
+                } else if lower == "private" {
+                    if kind == "domain" {
+                        vec![
+                            json!("domain:localhost"),
+                            json!("domain:local"),
+                            json!("domain:lan"),
+                            json!("domain:internal"),
+                            json!("domain:home.arpa"),
+                        ]
+                    } else {
+                        vec![
+                            json!("10.0.0.0/8"),
+                            json!("100.64.0.0/10"),
+                            json!("127.0.0.0/8"),
+                            json!("169.254.0.0/16"),
+                            json!("172.16.0.0/12"),
+                            json!("192.168.0.0/16"),
+                            json!("::1/128"),
+                            json!("fc00::/7"),
+                            json!("fe80::/10"),
+                        ]
+                    }
+                } else {
+                    return Err(ConnectionError::Config);
+                }
             } else {
                 if text.starts_with("ext:") {
                     return Err(ConnectionError::Policy);
@@ -461,23 +676,51 @@ fn expand_resources(document: &mut Value, resources: &Value) -> Result<()> {
         .pointer_mut("/routing/rules")
         .and_then(Value::as_array_mut)
     {
-        for rule in rules {
+        let mut kept = Vec::with_capacity(rules.len());
+        for mut rule in rules.drain(..) {
+            let mut drop_rule = false;
             for (key, kind) in [("domain", "domain"), ("ip", "ip")] {
                 if let Some(values) = rule.get_mut(key) {
                     expand(values, kind, resources, &mut budget, &mut count)?;
+                    if values.as_array().is_some_and(Vec::is_empty) {
+                        if let Some(obj) = rule.as_object_mut() {
+                            obj.remove(key);
+                        }
+                        let has_other_cond = rule.as_object().is_some_and(|obj| {
+                            ["domain", "ip", "port", "sourcePort", "network", "inboundTag", "protocol", "attrs"]
+                                .iter()
+                                .any(|k| obj.contains_key(*k))
+                        });
+                        if !has_other_cond {
+                            drop_rule = true;
+                        }
+                    }
                 }
             }
+            if !drop_rule {
+                kept.push(rule);
+            }
         }
+        *rules = kept;
     }
     if let Some(servers) = document
         .pointer_mut("/dns/servers")
         .and_then(Value::as_array_mut)
     {
-        for server in servers {
+        let mut kept_servers = Vec::with_capacity(servers.len());
+        for mut server in servers.drain(..) {
+            let mut drop_server = false;
             if let Some(values) = server.get_mut("domains") {
                 expand(values, "domain", resources, &mut budget, &mut count)?;
+                if values.as_array().is_some_and(Vec::is_empty) {
+                    drop_server = true;
+                }
+            }
+            if !drop_server {
+                kept_servers.push(server);
             }
         }
+        *servers = kept_servers;
     }
     Ok(())
 }
@@ -530,9 +773,17 @@ impl TunSpec {
             return Err(ConnectionError::Policy);
         }
         let smart = self.policy.website_mode == WebsiteMode::Smart;
-        if smart && self.policy.smart_rules.is_none() {
-            return Err(ConnectionError::Policy);
-        }
+        let fallback_smart_rules;
+        let active_smart_rules: Option<&SmartRules> = if smart {
+            if let Some(rules) = &self.policy.smart_rules {
+                Some(rules)
+            } else {
+                fallback_smart_rules = SmartRules::default_fallback();
+                Some(&fallback_smart_rules)
+            }
+        } else {
+            self.policy.smart_rules.as_ref()
+        };
         let split = self.policy.split_mode != SplitMode::All || smart;
         // Never silently WFP-block an imported Xray DNS resolver. This preserves
         // imported Smart policy; it is deliberately not advertised as strict DNS.
@@ -562,13 +813,19 @@ impl TunSpec {
         rules.push(json!({"process_name":[match self.core_engine{Engine::Xray=>"xray.exe",Engine::SingBox=>"sing-box.exe",Engine::AmneziaWg=>"idrug-probe.exe"}],"action":"route","outbound":"direct"}));
         // Always block/reject IPv6 to prevent leaks and enforce IPv4-only
         rules.push(json!({"ip_version":6,"action":"reject"}));
-        // DNS/UDP and TUN health checks from the client itself use the probe
-        // inbound, preventing a Smart DIRECT rule from falsely passing them.
-        rules.push(json!({"source_ip_cidr":[format!("{TUN_V4}/32")],"process_name":["idrug-runtime.exe","idrug-desktop.exe","idrug-broker.exe"],"action":"route","outbound":"health"}));
+        // Sniff TLS on TCP/443 so domain-scoped ipify and health probe rules match
+        // before process/Smart routing. Never route all 198.18.0.1/32 traffic to
+        // "health", because Windows assigns 198.18.0.1 as the source IP of all
+        // user packets traversing the Wintun adapter!
+        rules.push(json!({"source_ip_cidr":[format!("{TUN_V4}/32")],"network":"tcp","port":443,"action":"sniff","sniffer":["tls"],"timeout":"300ms"}));
+        rules.push(json!({"source_ip_cidr":[format!("{TUN_V4}/32")],"network":"tcp","port":443,"domain":[crate::public_ip::IPIFY_HOST],"action":"route","outbound":"proxy","override_address":crate::public_ip::IPIFY_HOST}));
+        rules.push(json!({"source_ip_cidr":[format!("{TUN_V4}/32")],"network":"tcp","port":443,"domain":["www.gstatic.com","cp.cloudflare.com"],"action":"route","outbound":"health"}));
+        rules.push(json!({"process_name":["idrug-desktop.exe"],"ip_cidr":["1.1.1.1/32"],"port":53,"action":"route","outbound":"health"}));
         // Direct route for desktop application (ping checks, subscriptions, UI traffic bypass TUN)
         rules.push(
             json!({"process_name":["idrug-desktop.exe"],"action":"route","outbound":"direct"}),
         );
+        rules.push(json!({"domain":["idrug.pw"],"domain_suffix":[".idrug.pw"],"action":"route","outbound":"direct"}));
         rules.push(json!({"port":53,"action":"hijack-dns"}));
         rules.push(json!({"network":"udp","ip_cidr":["198.18.0.2/32"],"port":[1900,5351],"action":"reject","method":"drop"}));
         if self.policy.allow_lan {
@@ -583,11 +840,7 @@ impl TunSpec {
             );
         }
         if smart {
-            let values = self
-                .policy
-                .smart_rules
-                .as_ref()
-                .ok_or(ConnectionError::Policy)?;
+            let values = active_smart_rules.ok_or(ConnectionError::Policy)?;
             let mut sniff =
                 json!({"action":"sniff","sniffer":["http","tls","quic"],"timeout":"300ms"});
             if self.policy.split_mode == SplitMode::Only {
@@ -619,8 +872,11 @@ impl TunSpec {
         }
         // Capture IPv6 even in IPv4-only mode; the reject rule must see it.
         // Otherwise the physical IPv6 default route would bypass this TUN.
+        // Use the built-in gvisor userspace TCP/UDP stack so Windows Defender
+        // Firewall on "Unidentified network" (Public) Wintun adapters never
+        // drops inbound NAT TCP SYN packets to sing-box's local listener.
         let addresses = vec!["198.18.0.1/30", "fdfe:dcba:9876::1/126"];
-        let mut document = json!({"log":{"level":"warn"},"certificate":{"store":"mozilla"},"dns":{"reverse_mapping":smart,"servers":[{"type":"https","tag":"secure","server":"1.1.1.1","path":"/dns-query","tls":{"enabled":true,"server_name":"cloudflare-dns.com"},"detour":"health"}],"final":"secure","strategy":"ipv4_only"},"inbounds":[{"type":"tun","tag":"tun-in","interface_name":TUN_NAME,"address":addresses,"mtu":1400,"auto_route":true,"strict_route":strict,"route_exclude_address":excludes,"stack":"mixed"}],"outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":self.port,"version":"5","username":self.username,"password":self.password},{"type":"socks","tag":"health","server":"127.0.0.1","server_port":self.probe_port,"version":"5","username":self.username,"password":self.password},{"type":"direct","tag":"direct"}],"route":{"auto_detect_interface":true,"default_domain_resolver":"secure","rules":rules,"final":if self.policy.split_mode==SplitMode::Only||smart{"direct"}else{"proxy"}}});
+        let mut document = json!({"log":{"level":"warn"},"certificate":{"store":"mozilla"},"dns":{"reverse_mapping":smart,"servers":[{"type":"https","tag":"secure","server":"1.1.1.1","path":"/dns-query","tls":{"enabled":true,"server_name":"cloudflare-dns.com"},"detour":"health"}],"final":"secure","strategy":"ipv4_only"},"inbounds":[{"type":"tun","tag":"tun-in","interface_name":TUN_NAME,"address":addresses,"mtu":1400,"auto_route":true,"strict_route":strict,"route_exclude_address":excludes,"stack":"gvisor"}],"outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":self.port,"version":"5","username":self.username,"password":self.password},{"type":"socks","tag":"health","server":"127.0.0.1","server_port":self.probe_port,"version":"5","username":self.username,"password":self.password},{"type":"direct","tag":"direct"}],"route":{"auto_detect_interface":true,"default_domain_resolver":"secure","rules":rules,"final":if self.policy.split_mode==SplitMode::Only||smart{"direct"}else{"proxy"}}});
         if split {
             let servers = document["dns"]["servers"]
                 .as_array_mut()
@@ -628,16 +884,47 @@ impl TunSpec {
             servers.push(json!({"type":"https","tag":"direct-dns","server":"1.1.1.1","path":"/dns-query","tls":{"enabled":true,"server_name":"cloudflare-dns.com"}}));
             document["dns"]["final"] = json!("direct-dns");
             document["route"]["default_domain_resolver"] = json!("direct-dns");
-            if let Some(rules) = &self.policy.smart_rules {
-                let mut dns_rules = vec![];
+            let mut dns_rules = vec![];
+            if self.policy.split_mode == SplitMode::Exclude && !self.policy.apps.is_empty() {
+                dns_rules.push(json!({"process_name":self.policy.apps,"action":"route","server":"direct-dns"}));
+            }
+            if let Some(rules) = active_smart_rules {
                 if !rules.domain_suffixes.is_empty() {
-                    dns_rules.push(json!({"domain_suffix":rules.domain_suffixes,"action":"route","server":"secure"}));
+                    let mut r = json!({"domain_suffix":rules.domain_suffixes,"action":"route","server":"secure"});
+                    if self.policy.split_mode == SplitMode::Only {
+                        r["process_name"] = json!(self.policy.apps);
+                    }
+                    dns_rules.push(r);
                 }
                 if !rules.domain_keywords.is_empty() {
-                    dns_rules.push(json!({"domain_keyword":rules.domain_keywords,"action":"route","server":"secure"}));
+                    let mut r = json!({"domain_keyword":rules.domain_keywords,"action":"route","server":"secure"});
+                    if self.policy.split_mode == SplitMode::Only {
+                        r["process_name"] = json!(self.policy.apps);
+                    }
+                    dns_rules.push(r);
                 }
+            } else if self.policy.split_mode == SplitMode::Only && !self.policy.apps.is_empty() {
+                dns_rules.push(json!({"process_name":self.policy.apps,"action":"route","server":"secure"}));
+            }
+            if !dns_rules.is_empty() {
                 document["dns"]["rules"] = json!(dns_rules);
             }
+        } else if self.imported_direct_dns {
+            // When the core profile has its own embedded DNS & Smart routing (e.g. "🇪🇺 🧠 Лучший для вас"),
+            // resolve Russian national zones and 2ip.ru via direct DNS so GeoDNS returns Russian domestic IPs
+            // matching geoip:ru-direct, while resolving proxied domains via secure tunnel DNS.
+            let servers = document["dns"]["servers"]
+                .as_array_mut()
+                .ok_or(ConnectionError::Config)?;
+            servers.push(json!({"type":"udp","tag":"direct-dns","server":"77.88.8.8","server_port":53}));
+            document["dns"]["rules"] = json!([
+                {
+                    "domain": ["2ip.ru", "2ip.io", "vk.com", "vk.ru", "userapi.com", "yandex.ru", "yandex.net", "ya.ru", "gosuslugi.ru", "sberbank.ru", "tbank.ru", "tinkoff.ru", "ozon.ru", "wb.ru", "wildberries.ru", "avito.ru", "mail.ru", "ok.ru", "dzen.ru", "kinopoisk.ru", "rutube.ru"],
+                    "domain_suffix": [".ru", ".su", ".xn--p1ai"],
+                    "action": "route",
+                    "server": "direct-dns"
+                }
+            ]);
         }
         Ok(document)
     }
@@ -653,7 +940,7 @@ mod tests {
             .remove(0)
     }
     #[test]
-    fn automatic_document_keeps_all_exits_balancer_dns_and_rules() {
+    fn automatic_document_keeps_all_exits_balancer_dns_and_rules_and_forces_global() {
         let outbounds=(0..6).map(|i|json!({"tag":format!("p{i}"),"protocol":"socks","settings":{"servers":[{"address":"example.com","port":443}]}})).collect::<Vec<_>>();
         let doc = json!({"outbounds":outbounds,"dns":{"servers":["1.1.1.1"]},"routing":{"balancers":[{"tag":"automatic","selector":["p"],"strategy":{"type":"random"}}],"rules":[{"type":"field","domain":["domain:example.org"],"outboundTag":"p3"}]},"policy":{"levels":{"0":{"connIdle":300}}}});
         let p = Plan::prepare(
@@ -663,6 +950,7 @@ mod tests {
             25002,
         )
         .unwrap();
+        assert_eq!(p.policy.website_mode, WebsiteMode::Global);
         assert_eq!(p.core["outbounds"], doc["outbounds"]);
         assert_eq!(p.core["dns"], doc["dns"]);
         assert_eq!(p.core["policy"], doc["policy"]);
@@ -677,17 +965,57 @@ mod tests {
         assert!(!format!("{p:?}").contains(&p.auth.password.to_string()));
     }
     #[test]
-    fn tun_policy_has_separate_health_route_and_preserves_dns_policy() {
+    fn tun_policy_has_scoped_health_route_and_preserves_dns_policy() {
         let p=Plan::prepare(&imported(json!({"dns":{"servers":["localhost"]},"outbounds":[{"protocol":"socks","tag":"p","settings":{"servers":[{"address":"example.com","port":443}]}}]})),NetworkPolicy::default(),25001,25002).unwrap();
         let spec = p.tun_spec(vec![]);
         let doc = spec.document().unwrap();
         assert_eq!(doc["inbounds"][0]["strict_route"], false);
+        assert_eq!(doc["inbounds"][0]["stack"], "gvisor");
         assert_eq!(doc["outbounds"][1]["server_port"], 25002);
-        assert_eq!(doc["route"]["rules"][2]["outbound"], "health");
+        assert_eq!(doc["route"]["final"], "direct");
+        let health = doc["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["outbound"] == "health")
+            .unwrap();
+        assert_eq!(health["source_ip_cidr"], json!([format!("{TUN_V4}/32")]));
+        assert_eq!(
+            health["domain"],
+            json!(["www.gstatic.com", "cp.cloudflare.com"])
+        );
         let mut invalid = serde_json::to_value(&spec).unwrap();
         invalid["executable"] = json!("cmd.exe");
         assert!(serde_json::from_value::<TunSpec>(invalid).is_err());
     }
+    #[test]
+    fn ipify_uses_main_profile_route_before_health_without_a_direct_bypass() {
+        let profile =
+            idrug_core::subscription::parse_proxy_uri("socks5://example.com:1080").unwrap();
+        let plan = Plan::prepare(&profile, NetworkPolicy::default(), 25001, 25002).unwrap();
+        let doc = plan.tun_spec(vec![]).document().unwrap();
+        let rules = doc["route"]["rules"].as_array().unwrap();
+        let health = rules
+            .iter()
+            .position(|r| r["outbound"] == "health")
+            .unwrap();
+        let ipify = rules
+            .iter()
+            .position(|r| r["domain"] == json!([crate::public_ip::IPIFY_HOST]))
+            .unwrap();
+        let rule = &rules[ipify];
+        assert!(ipify < health);
+        assert_eq!(rule["source_ip_cidr"], json!([format!("{TUN_V4}/32")]));
+        assert_eq!(rule["outbound"], "proxy");
+        assert_eq!(rule["network"], "tcp");
+        assert_eq!(rule["port"], 443);
+        assert_eq!(rule["override_address"], crate::public_ip::IPIFY_HOST);
+        assert_eq!(rules[ipify - 1]["action"], "sniff");
+        assert_eq!(rules[ipify - 1]["sniffer"], json!(["tls"]));
+        assert_eq!(rules[1]["ip_version"], 6);
+        assert_eq!(rules[1]["action"], "reject");
+    }
+
     #[test]
     fn rejects_empty_only_list_and_invalid_ports() {
         assert!(NetworkPolicy {

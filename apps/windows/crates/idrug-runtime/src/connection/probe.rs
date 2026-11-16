@@ -18,11 +18,11 @@ use tokio::{
     time::Instant,
 };
 
-const TIMEOUT: Duration = Duration::from_secs(3);
-const DNS_TIMEOUT: Duration = Duration::from_secs(3);
-const DNS_TCP_TIMEOUT: Duration = Duration::from_secs(2);
+const TIMEOUT: Duration = Duration::from_secs(6);
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_TCP_TIMEOUT: Duration = Duration::from_secs(4);
 const DNS_RETRY_AFTER: Duration = Duration::from_secs(1);
-const MONITOR_TIMEOUT: Duration = Duration::from_secs(8);
+const MONITOR_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_CACHE_TTL: Duration = Duration::from_secs(300);
 const TARGETS: [&str; 2] = ["www.gstatic.com", "cp.cloudflare.com"];
 const DNS_HOST: &str = "www.gstatic.com";
@@ -71,7 +71,7 @@ impl MonitoringReport {
 }
 
 #[derive(Clone, Debug)]
-struct DnsAnswer {
+pub(crate) struct DnsAnswer {
     ips: Vec<IpAddr>,
     ttl: Duration,
 }
@@ -89,6 +89,9 @@ pub(crate) struct Monitor {
 impl Monitor {
     pub fn invalidate(&mut self) {
         self.addresses = None;
+    }
+    pub(crate) fn remember_answer(&mut self, answer: DnsAnswer) {
+        self.remember(&answer);
     }
     fn cached_addresses(&self) -> Option<Vec<IpAddr>> {
         self.addresses
@@ -195,6 +198,19 @@ impl Monitor {
     }
 }
 
+async fn check_proxy_target(client: &reqwest::Client, host: &str) -> Result<()> {
+    let response = client
+        .get(format!("https://{host}/generate_204"))
+        .send()
+        .await
+        .map_err(|_| ConnectionError::ProxyUnavailable)?;
+    if response.status() == 204 && response.content_length().unwrap_or(0) == 0 {
+        Ok(())
+    } else {
+        Err(ConnectionError::ProxyUnavailable)
+    }
+}
+
 pub(crate) async fn proxy(plan: &Plan) -> Result<()> {
     let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{}", plan.probe_port))
         .map_err(|_| ConnectionError::Probe)?
@@ -206,29 +222,40 @@ pub(crate) async fn proxy(plan: &Plan) -> Result<()> {
         .timeout(TIMEOUT)
         .build()
         .map_err(|_| ConnectionError::Probe)?;
-    for host in TARGETS {
-        if let Ok(response) = client
-            .get(format!("https://{host}/generate_204"))
-            .send()
-            .await
-        {
-            if response.status() == 204 && response.content_length().unwrap_or(0) == 0 {
+    let mut a = Box::pin(check_proxy_target(&client, TARGETS[0]));
+    let mut b = Box::pin(check_proxy_target(&client, TARGETS[1]));
+    tokio::select! {
+        res = &mut a => {
+            if res.is_ok() {
                 return Ok(());
             }
+            b.await
+        }
+        res = &mut b => {
+            if res.is_ok() {
+                return Ok(());
+            }
+            a.await
         }
     }
-    Err(ConnectionError::ProxyUnavailable)
 }
 
 pub(crate) async fn socks_udp(plan: &Plan) -> Result<()> {
     socks_udp_at(plan.probe_port, &plan.auth.username, &plan.auth.password).await
 }
+pub(crate) async fn socks_dns_answer(plan: &Plan) -> Result<DnsAnswer> {
+    socks_udp_answer_at(plan.probe_port, &plan.auth.username, &plan.auth.password).await
+}
 async fn socks_udp_at(port: u16, username: &str, password: &str) -> Result<()> {
+    socks_udp_answer_at(port, username, password)
+        .await
+        .map(|_| ())
+}
+async fn socks_udp_answer_at(port: u16, username: &str, password: &str) -> Result<DnsAnswer> {
     let deadline = Instant::now() + DNS_TIMEOUT;
     tokio::time::timeout_at(deadline, async {
-        if username.len() > 255 || password.len() > 255 {
-            return Err(ConnectionError::Probe);
-        }
+        let username_len = u8::try_from(username.len()).map_err(|_| ConnectionError::Probe)?;
+        let password_len = u8::try_from(password.len()).map_err(|_| ConnectionError::Probe)?;
         let mut tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
             .map_err(|_| ConnectionError::Probe)?;
@@ -242,9 +269,9 @@ async fn socks_udp_at(port: u16, username: &str, password: &str) -> Result<()> {
         if header != [5, 2] {
             return Err(ConnectionError::Probe);
         }
-        let mut auth = vec![1, username.len() as u8];
+        let mut auth = vec![1, username_len];
         auth.extend(username.as_bytes());
-        auth.push(password.len() as u8);
+        auth.push(password_len);
         auth.extend(password.as_bytes());
         tcp.write_all(&auth)
             .await
@@ -304,10 +331,20 @@ async fn socks_udp_at(port: u16, username: &str, password: &str) -> Result<()> {
         // Keep `tcp` alive until UDP exchange completes: it owns the association.
         let result = udp_exchange(&socket, &packet, true, id, DNS_HOST, 1, deadline).await;
         drop(tcp);
-        result.map(|_| ())
+        result
     })
     .await
     .map_err(|_| ConnectionError::Timeout)?
+}
+
+/// Validate the current adapter and effective route without sending traffic.
+pub(super) async fn require_route() -> Result<()> {
+    let (adapter, route) = platform_route().await?;
+    if adapter && route {
+        Ok(())
+    } else {
+        Err(ConnectionError::TunUnavailable)
+    }
 }
 
 pub(crate) async fn tun() -> Result<Evidence> {

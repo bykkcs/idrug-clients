@@ -9,10 +9,13 @@ private struct HealthPolicyState: Sendable {
     var failedDataPaths: UInt32 = 0
     var lastSuccessUnixMs: UInt64? = nil
     var lastTickAt: Date? = nil
+    var startedAt: Date = Date()
     var diagnosticEpisode: Bool = false
     
     static let normalIntervalNs: UInt64 = 12_000_000_000
-    static let confirmIntervalNs: UInt64 = 1_000_000_000
+    static let confirmIntervalNs: UInt64 = 2_000_000_000
+    static let graceConfirmIntervalNs: UInt64 = 3_000_000_000
+    static let startupGraceSeconds: TimeInterval = 35.0
     static let resumeLagSeconds: TimeInterval = 10.0
     
     mutating func beginCheck(now: Date) -> (staleAfterPause: Bool, nowMs: UInt64) {
@@ -48,16 +51,22 @@ private struct HealthPolicyState: Sendable {
         staleAfterPause: Bool,
         issues: [HealthIssue]
     ) -> (health: Health, nextIntervalNs: UInt64, reconnect: Bool) {
+        if staleAfterPause {
+            startedAt = Date()
+        }
         failedDataPaths = failedDataPaths &+ 1
+        let inGrace = Date().timeIntervalSince(startedAt) < Self.startupGraceSeconds
+        let threshold: UInt32 = inGrace ? 4 : 3
+        let nextNs = inGrace ? Self.graceConfirmIntervalNs : Self.confirmIntervalNs
         let state: HealthState = staleAfterPause ? .stale : (failedDataPaths == 1 ? .checking : .degraded)
-        let reconnect = failedDataPaths >= 2
+        let reconnect = failedDataPaths >= threshold
         let health = Health(
             state: state,
             checkedAtUnixMs: nowMs,
             lastSuccessUnixMs: lastSuccessUnixMs,
             issues: issues
         )
-        return (health, Self.confirmIntervalNs, reconnect)
+        return (health, nextNs, reconnect)
     }
 }
 
@@ -640,8 +649,8 @@ public final class ConnectionManager: ObservableObject {
                 group.addTask {
                     guard let url = URL(string: uStr) else { return (false, nil) }
                     let config = URLSessionConfiguration.ephemeral
-                    config.timeoutIntervalForRequest = 2.8
-                    config.timeoutIntervalForResource = 3.0
+                    config.timeoutIntervalForRequest = 6.0
+                    config.timeoutIntervalForResource = 7.0
                     if checkProxyPortEvidenceStatic(port: port) {
                         config.connectionProxyDictionary = [
                             kCFNetworkProxiesHTTPEnable as String: true,

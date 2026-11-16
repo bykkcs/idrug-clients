@@ -322,25 +322,24 @@ impl Widget<Message, Theme, iced::Renderer> for Control<'_> {
                     shell.request_redraw();
                 }
             }
-            Event::Keyboard(iced::keyboard::Event::KeyReleased { key, .. }) => {
+            Event::Keyboard(iced::keyboard::Event::KeyReleased { key, .. })
                 if state.keyboard_pressed
                     && matches!(
                         key,
                         iced::keyboard::Key::Named(
                             iced::keyboard::key::Named::Enter | iced::keyboard::key::Named::Space
                         )
-                    )
-                {
-                    state.keyboard_pressed = false;
-                    state.pressed = false;
-                    if state.focused {
-                        if let Some(action) = &self.action {
-                            shell.publish(action.clone());
-                        }
+                    ) =>
+            {
+                state.keyboard_pressed = false;
+                state.pressed = false;
+                if state.focused {
+                    if let Some(action) = &self.action {
+                        shell.publish(action.clone());
                     }
-                    shell.capture_event();
-                    shell.request_redraw();
                 }
+                shell.capture_event();
+                shell.request_redraw();
             }
             _ => {}
         }

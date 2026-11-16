@@ -571,7 +571,11 @@ impl Desktop {
     }
     fn material_icon(&self, name: &str, message: Message, size: f32) -> Element<'static, Message> {
         let m = Material::new(self.light);
-        let glyph = if name == "dots" { 15. } else { 18. };
+        let glyph = if name == "dots" || name == "dots-vertical" {
+            16.
+        } else {
+            18.
+        };
         let control = button(
             container(icons::icon(name, m.muted, glyph))
                 .center_x(size)
@@ -598,11 +602,12 @@ impl Desktop {
         let m = Material::new(self.light);
         let mut content = row![].spacing(8).align_y(alignment::Vertical::Center);
         if let Some(icon) = icon {
-            content = content.push(icons::icon(
-                icon,
-                if filled { m.on_secondary } else { m.text },
-                18.,
-            ));
+            let color = if filled { m.on_secondary } else { m.text };
+            content = if icon == "plus" {
+                content.push(icons::native_plus(color, 18.))
+            } else {
+                content.push(icons::icon(icon, color, 18.))
+            };
         }
         content = content.push(
             text(label.to_owned())
@@ -699,6 +704,42 @@ impl Desktop {
     }
     fn location_columns(&self) -> usize {
         (((self.viewport.width - 104. - 12. - 64. - 10. + 10.) / 230.).floor() as usize).clamp(1, 4)
+    }
+    fn render_sectioned_grid(&self, entries: &[Entry]) -> Element<'static, Message> {
+        let m = Material::new(self.light);
+        let sections = partition_sections(entries);
+        let cols = self.location_columns();
+        let mut root = column![].spacing(18).width(Fill);
+        for (section_title, section_entries) in sections {
+            let mut section_col = column![
+                container(
+                    text(section_title)
+                        .size(16)
+                        .font(semibold())
+                        .color(m.primary)
+                )
+                .padding(Padding {
+                    left: 4.,
+                    top: 2.,
+                    bottom: 2.,
+                    right: 0.,
+                })
+            ]
+            .spacing(10)
+            .width(Fill);
+            for chunk in section_entries.chunks(cols) {
+                let mut cards = row![].spacing(10);
+                for entry in chunk {
+                    cards = cards.push(self.material_card(entry));
+                }
+                for _ in chunk.len()..cols {
+                    cards = cards.push(space().width(Fill));
+                }
+                section_col = section_col.push(cards);
+            }
+            root = root.push(section_col);
+        }
+        root.into()
     }
     fn connections_material(&self) -> Element<'_, Message> {
         let m = Material::new(self.light);
@@ -809,7 +850,7 @@ impl Desktop {
                 "Войдите через idrug.pw"
             }
         } else if let Some(sel) = selected {
-            display_name(&sel.name)
+            &sel.location_name
         } else {
             "Выберите локацию ниже"
         };
@@ -831,7 +872,7 @@ impl Desktop {
             space().height(16),
             row![
                 icons::icon(if !has_entries { "link" } else { "globe" }, hero_color, 18.),
-                text(location_text).font(semibold()).size(13)
+                text(location_text.to_owned()).font(semibold()).size(13)
             ]
             .spacing(8)
             .align_y(alignment::Vertical::Center)
@@ -914,9 +955,9 @@ impl Desktop {
                     column![
                         row![
                             text(if has_quality_warning(&self.status) {
-                                "IP (последний подтверждённый)"
+                                "IP ipify (последний подтверждённый)"
                             } else {
-                                "IP-адрес"
+                                "IP (ipify)"
                             })
                             .size(13)
                             .color(m.muted)
@@ -1011,60 +1052,50 @@ impl Desktop {
         ]
         .height(40)
         .align_y(alignment::Vertical::Center);
-        let mut grid = column![].spacing(10);
-        for chunk in official.chunks(self.location_columns()) {
-            let mut cards = row![].spacing(10);
-            for entry in chunk {
-                cards = cards.push(self.material_card(entry));
-            }
-            for _ in chunk.len()..self.location_columns() {
-                cards = cards.push(space().width(Fill));
-            }
-            grid = grid.push(cards);
-        }
-        if official.is_empty() {
-            grid = grid.push(
-                container(
-                    column![
-                        row![
-                            container(icons::icon("shield", m.primary, 32.))
-                                .center_x(56)
-                                .center_y(56)
-                                .style(move |_| m.panel(m.secondary, 20.)),
-                            column![
-                                text("Официальные локации iDRUG").size(18).font(medium()),
-                                text("Войдите через сайт или добавьте свой ключ, чтобы получить доступ ко всем серверам.")
-                                    .size(13)
-                                    .color(m.muted)
-                            ]
-                            .spacing(4)
-                            .width(Fill)
+        let grid: Element<'_, Message> = if official.is_empty() {
+            container(
+                column![
+                    row![
+                        container(icons::icon("shield", m.primary, 32.))
+                            .center_x(56)
+                            .center_y(56)
+                            .style(move |_| m.panel(m.secondary, 20.)),
+                        column![
+                            text("Официальные локации iDRUG").size(18).font(medium()),
+                            text("Войдите через сайт или добавьте свой ключ, чтобы получить доступ ко всем серверам.")
+                                .size(13)
+                                .color(m.muted)
                         ]
-                        .spacing(16)
-                        .align_y(alignment::Vertical::Center),
-                        row![
-                            self.material_button(
-                                "Войти через idrug.pw",
-                                Some("login"),
-                                Message::Action(Action::Login),
-                                true
-                            ),
-                            self.material_button(
-                                "Добавить свой ключ / ссылку",
-                                Some("plus"),
-                                Message::OpenImport,
-                                false
-                            )
-                        ]
-                        .spacing(10)
+                        .spacing(4)
+                        .width(Fill)
                     ]
-                    .spacing(20),
-                )
-                .padding(24)
-                .width(Fill)
-                .style(move |_| m.panel(m.container, 28.)),
-            );
-        }
+                    .spacing(16)
+                    .align_y(alignment::Vertical::Center),
+                    row![
+                        self.material_button(
+                            "Войти через idrug.pw",
+                            Some("login"),
+                            Message::Action(Action::Login),
+                            true
+                        ),
+                        self.material_button(
+                            "Добавить свой ключ / ссылку",
+                            Some("plus"),
+                            Message::OpenImport,
+                            false
+                        )
+                    ]
+                    .spacing(10)
+                ]
+                .spacing(20),
+            )
+            .padding(24)
+            .width(Fill)
+            .style(move |_| m.panel(m.container, 28.))
+            .into()
+        } else {
+            self.render_sectioned_grid(&official)
+        };
         let mut locations = column![location_heading, grid].spacing(16);
         for source in self
             .sources
@@ -1102,16 +1133,7 @@ impl Desktop {
             .spacing(12)
             .align_y(alignment::Vertical::Center)]
             .spacing(16);
-            for chunk in entries.chunks(self.location_columns()) {
-                let mut cards = row![].spacing(10);
-                for entry in chunk {
-                    cards = cards.push(self.material_card(entry));
-                }
-                for _ in chunk.len()..self.location_columns() {
-                    cards = cards.push(space().width(Fill));
-                }
-                collection = collection.push(cards);
-            }
+            collection = collection.push(self.render_sectioned_grid(&entries));
             locations = locations.push(collection);
         }
         let gaming_active = self.gaming_requested && self.status.phase == Phase::Connected;
@@ -1176,120 +1198,103 @@ impl Desktop {
         } else {
             m.text
         };
-        let flag = flag(country(&entry.name), m);
+        let is_smart = is_smart_entry(entry);
+        let has_apple = entry.name.contains('🍏');
+        let c_code = country(&entry.name);
+
+        // Top-left icon: Brain for Smart cards, Flag or Blue Globe for Standard cards (matching mobile UI)
+        let leading: Element<'static, Message> = if is_smart {
+            brain_icon(34.)
+        } else if !c_code.is_empty() {
+            flag_sized(c_code, 34., m)
+        } else {
+            globe_icon(34.)
+        };
+
         let latency = self.latencies.get(&entry.id).copied();
         let dots_anim = match (self.motion_frame / 12) % 3 {
             0 => ".  ",
             1 => ".. ",
             _ => "...",
         };
-        let label = if self.measuring_latency {
+        let latency_label = if self.measuring_latency {
             if let Some(v) = latency {
-                format!("{v} мс")
+                format!("{v} ms")
             } else {
                 dots_anim.to_string()
             }
         } else {
             latency
-                .map(|v| format!("{v} мс"))
+                .map(|v| format!("{v} ms"))
                 .unwrap_or_else(|| "—".into())
         };
 
-        let (ping_dot_color, ping_text_color) = if self.measuring_latency && latency.is_none() {
-            (
-                m.primary,
-                if entry.selected {
-                    m.on_secondary
-                } else {
-                    m.primary
-                },
-            )
+        let ping_text_color = if self.measuring_latency && latency.is_none() {
+            if entry.selected {
+                m.on_secondary
+            } else {
+                m.primary
+            }
         } else {
             match latency {
-                Some(ms) if ms < 100 => (
-                    Color::from_rgb8(52, 168, 83),
+                Some(_) => {
                     if entry.selected {
                         m.on_secondary
                     } else {
-                        Color::from_rgb8(46, 125, 50)
-                    },
-                ),
-                Some(ms) if ms < 200 => (
-                    Color::from_rgb8(251, 188, 4),
-                    if entry.selected {
-                        m.on_secondary
-                    } else {
-                        Color::from_rgb8(245, 124, 0)
-                    },
-                ),
-                Some(_) => (
-                    m.error,
-                    if entry.selected {
-                        m.on_secondary
-                    } else {
-                        m.error
-                    },
-                ),
-                None => (m.outline, m.muted),
+                        m.primary
+                    }
+                }
+                None => m.muted,
             }
         };
 
-        let check_badge = if entry.selected {
-            Some(
-                container(icons::icon("check", m.on_primary, 12.))
-                    .center_x(18)
-                    .center_y(18)
-                    .style(move |_| m.panel(m.primary, 9.)),
-            )
-        } else {
-            None
-        };
+        let head = row![leading, space().width(Fill)]
+            .spacing(8)
+            .height(36)
+            .align_y(alignment::Vertical::Center);
 
-        let mut head = row![flag].spacing(8).align_y(alignment::Vertical::Center);
-        if let Some(badge) = check_badge {
-            head = head.push(badge);
+        // Middle title row:
+        // - For Smart cards: inline country flag + title (e.g. "[EU] Лучший для вас", "[RU] Москва · Мультихоп")
+        // - For Standard cards: title + inline green apple if Apple Reality (e.g. "Финляндия [🍏]", "Speleo TEST")
+        let mut title_row = row![].spacing(6).align_y(alignment::Vertical::Center);
+        if is_smart && !c_code.is_empty() {
+            title_row = title_row.push(flag_sized(c_code, 18., m));
         }
-        head = head
-            .push(space().width(Fill))
-            .push(
-                row![
-                    container(space().width(6).height(6))
-                        .style(move |_| m.panel(ping_dot_color, 3.)),
-                    text(label).size(12).color(ping_text_color)
-                ]
-                .spacing(5)
-                .align_y(alignment::Vertical::Center),
-            )
-            .height(36);
-
-        let subtitle = format!(
-            "{}{}",
-            if entry.protocol.eq_ignore_ascii_case("amneziawg") {
-                "AmneziaWG".into()
-            } else {
-                entry.protocol.to_uppercase()
-            },
-            if entry.selected {
-                " · выбрана"
-            } else {
-                ""
-            }
+        title_row = title_row.push(
+            text(entry.location_name.clone())
+                .font(semibold())
+                .size(15)
+                .color(color)
+                .line_height(1.25),
         );
+        if !is_smart && has_apple {
+            title_row = title_row.push(apple_icon(16.));
+        }
+
+        let subtitle = format_protocol_transport(entry);
+        let bottom_row = row![
+            text(subtitle)
+                .size(12)
+                .color(if entry.selected {
+                    m.on_secondary
+                } else {
+                    m.muted
+                })
+                .width(Fill),
+            text(latency_label).size(12).color(ping_text_color)
+        ]
+        .spacing(8)
+        .align_y(alignment::Vertical::Center);
+
         let content = column![
             head,
-            column![
-                text(entry.location_name.clone())
-                    .font(semibold())
-                    .size(16)
-                    .color(color)
-                    .line_height(1.3),
-                text(subtitle).size(12).color(m.muted)
-            ]
-            .spacing(3)
+            space().height(Fill),
+            column![title_row, bottom_row].spacing(6)
         ]
-        .spacing(12);
+        .height(Fill);
+
         let selected = entry.selected;
-        let selector = button(content).width(Fill).height(150).padding(18);
+        let selector = button(content).width(Fill).height(142).padding([14, 16]);
         let selector = expressive::control(
             selector,
             Some(Message::Select(entry.id.clone())),
@@ -1306,26 +1311,31 @@ impl Desktop {
                 ),
                 text_color: color,
                 border: Border {
-                    radius: 28.0.into(),
+                    radius: 24.0.into(),
                     ..Default::default()
                 },
                 ..Default::default()
             },
             expressive::Kind::Rounded,
         );
+        // Top-right 3-dots vertical button (matching mobile UI)
         let dots = self.material_icon(
-            if entry.favorite { "star" } else { "dots" },
+            if entry.favorite {
+                "star"
+            } else {
+                "dots-vertical"
+            },
             Message::CardMenu(entry.id.clone()),
-            40.,
+            36.,
         );
         let tile = stack![
             selector,
             container(dots)
                 .width(Fill)
-                .height(150)
+                .height(142)
                 .align_x(alignment::Horizontal::Right)
-                .align_y(alignment::Vertical::Bottom)
-                .padding(10)
+                .align_y(alignment::Vertical::Top)
+                .padding(8)
         ];
         tile.width(Fill).into()
     }
@@ -1384,19 +1394,161 @@ impl Desktop {
         .into()
     }
 }
+
+fn is_smart_entry(entry: &Entry) -> bool {
+    let lower = entry.name.to_lowercase();
+    entry.name.contains('🧠')
+        || entry.name.contains('🛟')
+        || entry.name.contains('🔀')
+        || lower.contains("лучший для вас")
+        || lower.contains("best for you")
+        || lower.contains("smart config")
+        || lower.contains("smart edge")
+        || entry.transport.starts_with("Auto")
+}
+
+fn is_auto_recommended(entry: &Entry) -> bool {
+    let lower = entry.name.to_lowercase();
+    lower.contains("лучший для вас")
+        || lower.contains("best for you")
+        || entry.transport.starts_with("Auto")
+}
+
+fn format_protocol_transport(entry: &Entry) -> String {
+    if entry.protocol.eq_ignore_ascii_case("amneziawg") {
+        return "AmneziaWG".into();
+    }
+    let proto = if entry.protocol.eq_ignore_ascii_case("vless") {
+        "VLESS".to_owned()
+    } else if entry.protocol.eq_ignore_ascii_case("trojan") {
+        "Trojan".to_owned()
+    } else if entry.protocol.eq_ignore_ascii_case("shadowsocks")
+        || entry.protocol.eq_ignore_ascii_case("ss")
+    {
+        "Shadowsocks".to_owned()
+    } else {
+        entry.protocol.to_uppercase()
+    };
+    let short_transport = if is_auto_recommended(entry) {
+        "Auto"
+    } else {
+        entry
+            .transport
+            .split(" · ")
+            .next()
+            .unwrap_or(&entry.transport)
+    };
+    if short_transport.is_empty() || short_transport.eq_ignore_ascii_case(&proto) {
+        proto
+    } else {
+        format!("{proto} · {short_transport}")
+    }
+}
+
+fn partition_sections(entries: &[Entry]) -> Vec<(&'static str, Vec<Entry>)> {
+    let mut smart = Vec::new();
+    let mut vless = Vec::new();
+    let mut awg = Vec::new();
+    let mut trojan = Vec::new();
+    let mut shadowsocks = Vec::new();
+    let mut other = Vec::new();
+
+    for entry in entries {
+        if is_smart_entry(entry) {
+            smart.push(entry.clone());
+        } else if entry.protocol.eq_ignore_ascii_case("vless") {
+            vless.push(entry.clone());
+        } else if entry.protocol.eq_ignore_ascii_case("amneziawg") {
+            awg.push(entry.clone());
+        } else if entry.protocol.eq_ignore_ascii_case("trojan") {
+            trojan.push(entry.clone());
+        } else if entry.protocol.eq_ignore_ascii_case("shadowsocks")
+            || entry.protocol.eq_ignore_ascii_case("ss")
+        {
+            shadowsocks.push(entry.clone());
+        } else {
+            other.push(entry.clone());
+        }
+    }
+
+    // Ensure "Лучший для вас" is always first inside Smart, preserving subscription order for the rest
+    smart.sort_by_key(|e| !is_auto_recommended(e));
+
+    let mut sections = Vec::new();
+    if !smart.is_empty() {
+        sections.push(("Smart", smart));
+    }
+    if !vless.is_empty() {
+        sections.push(("VLESS", vless));
+    }
+    if !awg.is_empty() {
+        sections.push(("AmneziaWG", awg));
+    }
+    if !trojan.is_empty() {
+        sections.push(("Trojan", trojan));
+    }
+    if !shadowsocks.is_empty() {
+        sections.push(("Shadowsocks", shadowsocks));
+    }
+    if !other.is_empty() {
+        sections.push(("Другие", other));
+    }
+    sections
+}
+
 fn country(name: &str) -> &'static str {
     for (term, code) in [
+        ("🇪🇺", "eu"),
+        ("🇷🇺", "ru"),
+        ("🇫🇮", "fi"),
+        ("🇩🇪", "de"),
+        ("🇨🇭", "ch"),
+        ("🇳🇴", "no"),
+        ("🇬🇧", "gb"),
+        ("🇧🇬", "bg"),
+        ("🇳🇱", "nl"),
+        ("🇫🇷", "fr"),
+        ("🇺🇸", "us"),
+        ("🇯🇵", "jp"),
+        ("🇪🇸", "es"),
+        ("🇸🇪", "se"),
+        ("🇨🇿", "cz"),
+        ("🇵🇱", "pl"),
+        ("🇹🇷", "tr"),
+        ("🇰🇿", "kz"),
+        ("Лучший для вас", "eu"),
+        ("Best for you", "eu"),
+        ("Европ", "eu"),
         ("Нидерланд", "nl"),
+        ("Амстердам", "nl"),
         ("Герман", "de"),
+        ("Франкфурт", "de"),
         ("Финлянд", "fi"),
+        ("Хельсин", "fi"),
         ("Франц", "fr"),
+        ("Париж", "fr"),
         ("США", "us"),
         ("Япони", "jp"),
         ("Москв", "ru"),
+        ("Росси", "ru"),
         ("Испан", "es"),
         ("Швеци", "se"),
         ("Швейцар", "ch"),
+        ("Цюрих", "ch"),
         ("Праг", "cz"),
+        ("Чехи", "cz"),
+        ("Норвег", "no"),
+        ("Осло", "no"),
+        ("Лондон", "gb"),
+        ("Великобрит", "gb"),
+        ("Англи", "gb"),
+        ("Болгар", "bg"),
+        ("София", "bg"),
+        ("Польш", "pl"),
+        ("Варшав", "pl"),
+        ("Турц", "tr"),
+        ("Стамбул", "tr"),
+        ("Казахстан", "kz"),
     ] {
         if name.contains(term) {
             return code;
@@ -1404,20 +1556,60 @@ fn country(name: &str) -> &'static str {
     }
     ""
 }
-fn display_name(name: &str) -> &str {
-    let country = country(name);
-    if !country.is_empty() {
-        if let Some((index, _)) = name
-            .char_indices()
-            .find(|(_, c)| matches!(*c,'А'..='Я'|'а'..='я'))
-        {
-            return &name[index..];
-        }
-    }
-    name
+
+fn brain_icon(size: f32) -> Element<'static, Message> {
+    const BRAIN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+        <path fill="#f48fb1" d="M31 12c-7.5 0-13.5 5.2-14.6 12.2C11.6 25.8 8 30.3 8 35.8c0 5.4 3.4 10 8.2 11.6 1.5 4.5 5.8 7.6 10.8 7.6 2.2 0 4-.8 4-3V15c0-1.7-1.3-3-3-3z"/>
+        <path fill="#f06292" d="M33 12c7.5 0 13.5 5.2 14.6 12.2 4.8 1.6 8.4 6.1 8.4 11.6 0 5.4-3.4 10-8.2 11.6-1.5 4.5-5.8 7.6-10.8 7.6-2.2 0-4-.8-4-3V15c0-1.7 1.3-3 3-3z"/>
+        <path fill="none" stroke="#ad1457" stroke-width="2.4" stroke-linecap="round" d="M32 14v39M22 22c3 0 6 2.5 6 6M16 32c4 0 8 2 8 6M20 44c3.5 0 6.5-2 7.5-5M42 22c-3 0-6 2.5-6 6M48 32c-4 0-8 2-8 6M44 44c-3.5 0-6.5-2-7.5-5"/>
+    </svg>"##;
+    svg(svg::Handle::from_memory(BRAIN_SVG))
+        .width(size)
+        .height(size)
+        .into()
 }
-fn flag(code: &str, m: Material) -> Element<'static, Message> {
+
+fn globe_icon(size: f32) -> Element<'static, Message> {
+    const GLOBE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+        <circle cx="32" cy="32" r="26" fill="#0288d1" fill-opacity="0.22" stroke="#29b6f6" stroke-width="3.2"/>
+        <ellipse cx="32" cy="32" rx="13" ry="26" fill="none" stroke="#29b6f6" stroke-width="2.8"/>
+        <line x1="6" y1="32" x2="58" y2="32" stroke="#29b6f6" stroke-width="2.8"/>
+        <path fill="none" stroke="#29b6f6" stroke-width="2.6" d="M11 20h42M11 44h42"/>
+    </svg>"##;
+    svg(svg::Handle::from_memory(GLOBE_SVG))
+        .width(size)
+        .height(size)
+        .into()
+}
+
+fn apple_icon(size: f32) -> Element<'static, Message> {
+    const APPLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+        <path fill="#7cb342" d="M36 6c4 0 8 3 8 8-4 0-8-3-8-8z"/>
+        <path fill="#8bc34a" d="M46 18c-5 0-9 3-14 3s-9-3-14-3C10 18 6 27 6 37c0 12 8 23 16 23 4 0 6-2 10-2s6 2 10 2c8 0 16-11 16-23 0-10-4-19-12-19z"/>
+    </svg>"##;
+    svg(svg::Handle::from_memory(APPLE_SVG))
+        .width(size)
+        .height(size)
+        .into()
+}
+
+fn flag_sized(code: &str, size: f32, m: Material) -> Element<'static, Message> {
+    const EU_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><circle cx="256" cy="256" r="256" fill="#003399"/><g fill="#ffcc00"><circle cx="256" cy="116" r="14"/><circle cx="256" cy="396" r="14"/><circle cx="116" cy="256" r="14"/><circle cx="396" cy="256" r="14"/><circle cx="186" cy="135" r="14"/><circle cx="326" cy="135" r="14"/><circle cx="135" cy="186" r="14"/><circle cx="377" cy="186" r="14"/><circle cx="135" cy="326" r="14"/><circle cx="377" cy="326" r="14"/><circle cx="186" cy="377" r="14"/><circle cx="326" cy="377" r="14"/></g></svg>"##;
+    const NO_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><mask id="a"><circle cx="256" cy="256" r="256" fill="#fff"/></mask><g mask="url(#a)"><rect width="512" height="512" fill="#ba0c2f"/><path fill="#fff" d="M136 0h96v512h-96zM0 208h512v96H0z"/><path fill="#00205b" d="M160 0h48v512h-48zM0 232h512v48H0z"/></g></svg>"##;
+    const GB_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><mask id="a"><circle cx="256" cy="256" r="256" fill="#fff"/></mask><g mask="url(#a)"><rect width="512" height="512" fill="#012169"/><path stroke="#fff" stroke-width="60" d="M0 0l512 512M512 0L0 512"/><path stroke="#c8102e" stroke-width="32" d="M0 0l512 512M512 0L0 512"/><path fill="#fff" d="M206 0h100v512H206zM0 206h512v100H0z"/><path fill="#c8102e" d="M226 0h60v512h-60zM0 226h512v60H0z"/></g></svg>"##;
+    const BG_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><mask id="a"><circle cx="256" cy="256" r="256" fill="#fff"/></mask><g mask="url(#a)"><rect width="512" height="171" fill="#fff"/><rect y="171" width="512" height="170" fill="#00966e"/><rect y="341" width="512" height="171" fill="#d62612"/></g></svg>"##;
+    const PL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><mask id="a"><circle cx="256" cy="256" r="256" fill="#fff"/></mask><g mask="url(#a)"><rect width="512" height="256" fill="#fff"/><rect y="256" width="512" height="256" fill="#dc143c"/></g></svg>"##;
+    const TR_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><circle cx="256" cy="256" r="256" fill="#e30a17"/><circle cx="220" cy="256" r="102" fill="#fff"/><circle cx="246" cy="256" r="82" fill="#e30a17"/><circle cx="330" cy="256" r="34" fill="#fff"/></svg>"##;
+    const KZ_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><circle cx="256" cy="256" r="256" fill="#00afca"/><circle cx="256" cy="256" r="88" fill="#fec50c"/></svg>"##;
+
     let bytes: Option<&'static [u8]> = match code {
+        "eu" => Some(EU_SVG),
+        "no" => Some(NO_SVG),
+        "gb" => Some(GB_SVG),
+        "bg" => Some(BG_SVG),
+        "pl" => Some(PL_SVG),
+        "tr" => Some(TR_SVG),
+        "kz" => Some(KZ_SVG),
         "nl" => Some(include_bytes!("../../../assets/flags/nl.svg")),
         "de" => Some(include_bytes!("../../../assets/flags/de.svg")),
         "fi" => Some(include_bytes!("../../../assets/flags/fi.svg")),
@@ -1433,17 +1625,18 @@ fn flag(code: &str, m: Material) -> Element<'static, Message> {
     };
     if let Some(bytes) = bytes {
         svg(svg::Handle::from_memory(bytes))
-            .width(36)
-            .height(36)
+            .width(size)
+            .height(size)
             .into()
     } else {
-        container(icons::icon("globe", m.primary, 24.))
-            .center_x(36)
-            .center_y(36)
-            .style(move |_| m.panel(m.highest, 36.))
+        container(icons::icon("globe", m.primary, size * 0.66))
+            .center_x(size)
+            .center_y(size)
+            .style(move |_| m.panel(m.highest, size))
             .into()
     }
 }
+
 pub(super) fn fixture_entries() -> Vec<Entry> {
     [
         ("nl", "Нидерланды"),

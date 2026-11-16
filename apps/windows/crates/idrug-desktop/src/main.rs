@@ -287,7 +287,7 @@ enum Message {
     Close,
     Quit,
     Show,
-    Closed(Result<(), String>),
+    Closed,
     Capture,
     Captured(window::Screenshot),
     Window(&'static str),
@@ -690,6 +690,10 @@ impl Desktop {
                         self.authenticated = app.account.signed_in();
                         self.gaming_ready = app.account.gaming_profile().is_ok();
                         self.payload = self.account_profile.clone();
+                        let bg_app = app.clone();
+                        tokio::spawn(async move {
+                            let _ = bg_app.sync_routing_rules().await;
+                        });
                         self.app = Some(app);
                         if let Ok((tray, events)) = idrug_runtime::tray::Tray::create() {
                             self.tray = Some(tray);
@@ -849,9 +853,17 @@ impl Desktop {
                 {
                     let epoch = self.ip_epoch;
                     self.ip_pending = Some(epoch);
-                    return Task::perform(idrug_runtime::public_ip::fetch(), move |result| {
-                        Message::PublicIp(epoch, result)
-                    });
+                    let connected = matches!(self.status.phase, Phase::Connected);
+                    return Task::perform(
+                        async move {
+                            if connected {
+                                idrug_runtime::public_ip::fetch_tunneled().await
+                            } else {
+                                idrug_runtime::public_ip::fetch().await
+                            }
+                        },
+                        move |result| Message::PublicIp(epoch, result),
+                    );
                 }
                 if self.notice != self.notice_snapshot {
                     self.notice_snapshot = self.notice.clone();
@@ -1511,16 +1523,19 @@ impl Desktop {
                 self.import_task = None;
                 if let Some(app) = self.app.clone() {
                     return Task::perform(
-                        async move { app.connection.disconnect().await.map_err(|e| e.to_string()) },
-                        Message::Closed,
+                        async move {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(1500),
+                                app.connection.disconnect(),
+                            )
+                            .await;
+                        },
+                        |_| Message::Closed,
                     );
                 }
                 return iced::exit();
             }
-            Message::Closed(Ok(())) => return iced::exit(),
-            Message::Closed(Err(e)) => {
-                self.notify_error(&format!("Не удалось подтвердить отключение: {e}"));
-            }
+            Message::Closed => return iced::exit(),
             Message::VisualReady => {
                 if self.animate_fixture {
                     self.status.phase = Phase::Verifying;
@@ -1686,7 +1701,7 @@ async fn execute(
                     targets.push((entry.id, profile));
                 }
             }
-            let active_id = if matches!(app.connection.status().phase, Phase::Connected) {
+            let active_id = if has_active_tunnel(&app.connection.status()) {
                 app.library.selected().ok().flatten()
             } else {
                 None
@@ -1781,6 +1796,7 @@ async fn execute(
             json!({"result":"Вы вышли из аккаунта"})
         }
         Refresh => {
+            let _ = app.sync_routing_rules().await;
             let mut profile = Value::Null;
             if app.account.signed_in() {
                 profile = app.account.refresh().await.map_err(|e| e.to_string())?;
@@ -1960,35 +1976,39 @@ async fn measure_latencies_concurrent(
         let is_active = active_id.as_deref() == Some(&id);
         set.spawn(async move {
             let _guard = permit.acquire_owned().await;
-            // 1. If this is the active connected profile, probe through the active tunnel
-            if is_active {
-                if let Some(ms) = idrug_runtime::connection::probe_active_tunnel().await {
-                    return (id, Some(ms));
-                }
-            }
-            // 2. Real tunnel probe via core bundle (matching Android & Electron)
-            if let Some(b) = bundle {
-                let test_dir = root.join("latency-tests").join(&id);
-                let request = connection::Request {
-                    profile: profile.clone(),
-                    policy: NetworkPolicy::default(),
-                };
-                if let Ok(Ok(ms)) = tokio::time::timeout(
-                    std::time::Duration::from_millis(3500),
-                    connection::latency_profile(b, test_dir, request),
-                )
-                .await
-                {
-                    return (id, Some(ms));
-                }
-            }
-            // 3. Fallback: direct TCP connect for VLESS if core probe failed
-            if let Some((host, port)) = profile.primary_endpoint() {
-                if let Some(ms) = ping_endpoint(&host, port).await {
-                    return (id, Some(ms));
-                }
-            }
-            (id, None)
+            // A failed active TUN must remain unavailable, even if a separate
+            // proxy or the remote endpoint can still be reached directly.
+            let latency = select_latency_probe(
+                is_active,
+                idrug_runtime::connection::probe_active_tunnel(),
+                async {
+                    // Inactive profiles: probe their own proxy, then endpoint reachability.
+                    if let Some(b) = bundle {
+                        let test_dir = root.join("latency-tests").join(&id);
+                        let request = connection::Request {
+                            profile: profile.clone(),
+                            policy: NetworkPolicy::default(),
+                        };
+                        if let Ok(Ok(ms)) = tokio::time::timeout(
+                            std::time::Duration::from_millis(3500),
+                            connection::latency_profile(b, test_dir, request),
+                        )
+                        .await
+                        {
+                            return Some(ms);
+                        }
+                    }
+                    // This fallback is never used for the active TUN.
+                    if let Some((host, port)) = profile.primary_endpoint() {
+                        if let Some(ms) = ping_endpoint(&host, port).await {
+                            return Some(ms);
+                        }
+                    }
+                    None
+                },
+            )
+            .await;
+            (id, latency)
         });
     }
 
@@ -1999,6 +2019,20 @@ async fn measure_latencies_concurrent(
         }
     }
     map
+}
+
+/// Poll exactly the selected measurement; in particular no fallthrough after
+/// an active-tunnel failure. Keeping this boundary explicit enables offline tests.
+async fn select_latency_probe(
+    active: bool,
+    tunnel: impl std::future::Future<Output = Option<u64>>,
+    inactive: impl std::future::Future<Output = Option<u64>>,
+) -> Option<u64> {
+    if active {
+        tunnel.await
+    } else {
+        inactive.await
+    }
 }
 
 async fn ping_endpoint(host: &str, port: u16) -> Option<u64> {
@@ -2026,6 +2060,41 @@ async fn ping_endpoint(host: &str, port: u16) -> Option<u64> {
 #[cfg(test)]
 mod ui_state_tests {
     use super::*;
+    #[tokio::test]
+    async fn failed_active_tunnel_never_polls_a_healthy_fallback() {
+        let result = select_latency_probe(true, async { None }, async {
+            panic!("must not replace failed TUN with independent proxy/TCP latency");
+        })
+        .await;
+        assert_eq!(result, None);
+        assert_eq!(
+            select_latency_probe(true, async { Some(123) }, async {
+                panic!("active TUN must be the only measurement");
+            })
+            .await,
+            Some(123)
+        );
+    }
+
+    #[tokio::test]
+    async fn inactive_profile_keeps_its_own_measurement_without_probing_tun() {
+        assert_eq!(
+            select_latency_probe(
+                false,
+                async {
+                    panic!("inactive profile must not measure the current tunnel");
+                },
+                async { Some(45) }
+            )
+            .await,
+            Some(45)
+        );
+        assert_eq!(
+            select_latency_probe(false, async { Some(10) }, async { None }).await,
+            None
+        );
+    }
+
     fn desktop() -> Desktop {
         let (s, load) = Desktop::boot();
         drop(load);

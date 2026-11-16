@@ -386,11 +386,38 @@ public enum ConfigGenerator {
             ])
         }
         
+        // Excluded applications must bypass VPN BEFORE any profile/Smart/DNS rules match.
+        if effectivePolicy.splitMode == .exclude && !cleanApps.isEmpty {
+            routeRules.append([
+                "process_name": cleanApps,
+                "action": "route",
+                "outbound": "direct"
+            ])
+            dnsRules.append([
+                "process_name": cleanApps,
+                "server": "dns-direct"
+            ])
+        }
+        
         // When running in single-core sing-box mode and the JSON profile has its own routing rules
         // (such as "🇪🇺 🧠 Лучший для вас"), apply the JSON profile's own routing & DNS rules directly!
+        // In .only mode, scope proxy-bound rules to cleanApps so non-selected apps bypass VPN via direct.
         if upstreamCoreEngine == nil && !customProfileRouteRules.isEmpty {
-            routeRules.append(contentsOf: customProfileRouteRules)
-            dnsRules.append(contentsOf: customProfileDnsRules)
+            if effectivePolicy.splitMode == .only {
+                if !cleanApps.isEmpty {
+                    for var r in customProfileRouteRules {
+                        r["process_name"] = cleanApps
+                        routeRules.append(r)
+                    }
+                    for var d in customProfileDnsRules {
+                        d["process_name"] = cleanApps
+                        dnsRules.append(d)
+                    }
+                }
+            } else {
+                routeRules.append(contentsOf: customProfileRouteRules)
+                dnsRules.append(contentsOf: customProfileDnsRules)
+            }
         } else if upstreamCoreEngine != nil && hasEmbeddedSmartRouting {
             // In dual-core mode with an embedded Smart JSON profile, Xray executes the JSON routing rules;
             // route Russian DNS via dns-direct so GeoDNS resolves Russian domestic IPs.
@@ -402,7 +429,7 @@ public enum ConfigGenerator {
         }
         
         // Generic Smart mode routing only for simple URI/AWG profiles that do not have embedded JSON routing
-        if useGenericSmartOverlay && effectivePolicy.splitMode != .only {
+        if useGenericSmartOverlay && (effectivePolicy.splitMode != .only || !cleanApps.isEmpty) {
             let smart = effectivePolicy.smartRules ?? SmartRules.cachedOrFallback()
             
             routeRules.append([
@@ -431,6 +458,10 @@ public enum ConfigGenerator {
                     domainRule["domain_keyword"] = smart.domainKeywords
                     dnsRule["domain_keyword"] = smart.domainKeywords
                 }
+                if effectivePolicy.splitMode == .only {
+                    domainRule["process_name"] = cleanApps
+                    dnsRule["process_name"] = cleanApps
+                }
                 routeRules.append(domainRule)
                 dnsRules.append(dnsRule)
             }
@@ -440,11 +471,15 @@ public enum ConfigGenerator {
                 cidrs.append(contentsOf: smart.ipv6Cidrs)
             }
             if !cidrs.isEmpty {
-                routeRules.append([
+                var ipRule: [String: Any] = [
                     "ip_cidr": cidrs,
                     "action": "route",
                     "outbound": primaryProxyTag
-                ])
+                ]
+                if effectivePolicy.splitMode == .only {
+                    ipRule["process_name"] = cleanApps
+                }
+                routeRules.append(ipRule)
             }
         }
         
@@ -452,7 +487,7 @@ public enum ConfigGenerator {
         let routeFinal: String
         switch effectivePolicy.splitMode {
         case .only:
-            if !cleanApps.isEmpty {
+            if !cleanApps.isEmpty && !useGenericSmartOverlay {
                 routeRules.append([
                     "process_name": cleanApps,
                     "action": "route",
@@ -467,17 +502,6 @@ public enum ConfigGenerator {
             dnsFinal = "dns-direct"
             
         case .exclude:
-            if !cleanApps.isEmpty {
-                routeRules.append([
-                    "process_name": cleanApps,
-                    "action": "route",
-                    "outbound": "direct"
-                ])
-                dnsRules.append([
-                    "process_name": cleanApps,
-                    "server": "dns-direct"
-                ])
-            }
             if useGenericSmartOverlay {
                 routeFinal = "direct"
                 dnsFinal = "dns-direct"

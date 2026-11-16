@@ -72,6 +72,24 @@ class FullProfileResources(private val directory: File) {
         return Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)).jsonObject.also(::validate)
     }
 
+    /** Reads the pinned resource revision, or falls back to the newest cached subscription resources or standalone defaults. */
+    fun readOrFallback(id: String?): JsonObject {
+        if (id != null) return read(id)!!
+        val latest = synchronized(writeLock) {
+            directory.listFiles().orEmpty()
+                .filter { it.isFile && it.name.matches(ID) && it.length() in 1..MAX_BYTES.toLong() }
+                .sortedByDescending { it.lastModified() }
+                .firstNotNullOfOrNull { file ->
+                    runCatching {
+                        val bytes = file.readBytes()
+                        check(digest(bytes) == file.name)
+                        Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)).jsonObject.also(::validate)
+                    }.getOrNull()
+                }
+        }
+        return latest ?: pw.idrug.connections.engine.xray.FullProfileCompiler.defaultStandaloneResources
+    }
+
     companion object {
         const val MAX_BYTES = 3 * 1024 * 1024
         private val writeLock = Any()

@@ -22,7 +22,12 @@ internal fun resolveUserWebsiteRoutingMode(
     ?: WebsiteRoutingMode.fromPreference(legacyEffectiveMode)
     ?: WebsiteRoutingMode.SMART
 
+/**
+ * Smart/auto-balancer profiles determine how proxied traffic is delivered across
+ * upstream nodes, not which websites use the tunnel. Always honor userMode
+ * (which defaults to SMART out of the box).
+ */
 internal fun effectiveWebsiteRoutingMode(
     userMode: WebsiteRoutingMode,
-    serverManaged: Boolean
-): WebsiteRoutingMode = if (serverManaged) WebsiteRoutingMode.GLOBAL else userMode
+    @Suppress("UNUSED_PARAMETER") serverManaged: Boolean = false
+): WebsiteRoutingMode = userMode

@@ -1,10 +1,12 @@
 //! Monitoring policy: current data-path proof is distinct from a diagnostic loss.
 use super::probe::MonitoringReport;
 use serde::Serialize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) const NORMAL_INTERVAL: Duration = Duration::from_secs(12);
 pub(super) const CONFIRM_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const GRACE_CONFIRM_INTERVAL: Duration = Duration::from_secs(3);
+pub(super) const STARTUP_GRACE: Duration = Duration::from_secs(35);
 const RESUME_LAG: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -52,13 +54,37 @@ pub(super) struct Decision {
     pub retry_after: Duration,
 }
 
-#[derive(Default)]
 pub(super) struct Policy {
     failed_data_paths: u8,
     diagnostic_episode: bool,
+    grace_duration: Option<Duration>,
+    grace_until: Option<Instant>,
+    steady_failure_threshold: u8,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            failed_data_paths: 0,
+            diagnostic_episode: false,
+            grace_duration: None,
+            grace_until: None,
+            steady_failure_threshold: 2,
+        }
+    }
 }
 
 impl Policy {
+    pub fn with_startup_grace(grace: Duration) -> Self {
+        Self {
+            failed_data_paths: 0,
+            diagnostic_episode: false,
+            grace_duration: Some(grace),
+            grace_until: Some(Instant::now() + grace),
+            steady_failure_threshold: 3,
+        }
+    }
+
     pub fn observe(&mut self, report: &MonitoringReport) -> Decision {
         if report.complete() {
             self.failed_data_paths = 0;
@@ -84,16 +110,30 @@ impl Policy {
             };
         }
         self.failed_data_paths = self.failed_data_paths.saturating_add(1);
+        let in_grace = self.grace_until.is_some_and(|until| Instant::now() < until);
+        let threshold = if in_grace {
+            4
+        } else {
+            self.steady_failure_threshold
+        };
+        let retry_after = if in_grace {
+            GRACE_CONFIRM_INTERVAL
+        } else {
+            CONFIRM_INTERVAL
+        };
         Decision {
             state: HealthState::Checking,
-            reconnect: self.failed_data_paths >= 2,
-            retry_after: CONFIRM_INTERVAL,
+            reconnect: self.failed_data_paths >= threshold,
+            retry_after,
         }
     }
 
     pub fn reset_after_resume(&mut self) {
         self.failed_data_paths = 0;
         self.diagnostic_episode = false;
+        if let Some(grace) = self.grace_duration {
+            self.grace_until = Some(Instant::now() + grace);
+        }
     }
 }
 

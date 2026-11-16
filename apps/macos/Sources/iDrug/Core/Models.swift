@@ -247,7 +247,7 @@ public struct NetworkPolicy: Codable, Sendable, Equatable {
         blockQuic: Bool = false,
         splitMode: SplitMode = .all,
         apps: [String] = [],
-        websiteMode: WebsiteMode = .global,
+        websiteMode: WebsiteMode = .smart,
         smartRules: SmartRules? = nil
     ) {
         self.ipv6 = ipv6

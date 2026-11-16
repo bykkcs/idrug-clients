@@ -22,6 +22,10 @@ public struct ConnectionsView: View {
         Presentation.groupEntries(appState.entries.filter { $0.kind == .official })
     }
     
+    private var officialSections: [LocationSection] {
+        Presentation.partitionSections(appState.entries.filter { $0.kind == .official })
+    }
+    
     public var body: some View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 24) {
@@ -36,22 +40,11 @@ public struct ConnectionsView: View {
                 // Locations Heading & Actions
                 locationsHeader
                 
-                // Locations Grid
-                if officialEntries.isEmpty {
+                // Locations Grid grouped by Section (Smart, VLESS, AmneziaWG)
+                if officialSections.isEmpty {
                     emptyOfficialCard
                 } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 280), spacing: 12)], spacing: 12) {
-                        ForEach(officialEntries) { entry in
-                            LocationCardView(
-                                entry: entry,
-                                latency: appState.latencies[entry.id],
-                                isMeasuring: appState.isMeasuringLatency,
-                                onSelect: { appState.selectEntry(id: entry.id) },
-                                onFavorite: { appState.toggleFavorite(id: entry.id) },
-                                onMenu: { appState.activeCardMenuEntryId = entry.id }
-                            )
-                        }
-                    }
+                    sectionedLocationsGrid(sections: officialSections)
                 }
                 
                 // Custom Sources Sections
@@ -79,19 +72,8 @@ public struct ConnectionsView: View {
                             }
                         }
                         
-                        let srcEntries = Presentation.groupEntries(appState.entries.filter { $0.sourceId == src.id })
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 280), spacing: 12)], spacing: 12) {
-                            ForEach(srcEntries) { entry in
-                                LocationCardView(
-                                    entry: entry,
-                                    latency: appState.latencies[entry.id],
-                                    isMeasuring: appState.isMeasuringLatency,
-                                    onSelect: { appState.selectEntry(id: entry.id) },
-                                    onFavorite: { appState.toggleFavorite(id: entry.id) },
-                                    onMenu: { appState.activeCardMenuEntryId = entry.id }
-                                )
-                            }
-                        }
+                        let srcSections = Presentation.partitionSections(appState.entries.filter { $0.sourceId == src.id })
+                        sectionedLocationsGrid(sections: srcSections)
                     }
                     .padding(.top, 10)
                 }
@@ -134,6 +116,33 @@ public struct ConnectionsView: View {
                 }
             }
             .padding(.bottom, 32)
+        }
+    }
+    
+    @ViewBuilder
+    private func sectionedLocationsGrid(sections: [LocationSection]) -> some View {
+        VStack(alignment: .leading, spacing: 20) {
+            ForEach(sections) { section in
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(section.title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(theme.primary)
+                        .padding(.leading, 4)
+                    
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 280), spacing: 12)], spacing: 12) {
+                        ForEach(section.entries) { entry in
+                            LocationCardView(
+                                entry: entry,
+                                latency: appState.latencies[entry.id],
+                                isMeasuring: appState.isMeasuringLatency,
+                                onSelect: { appState.selectEntry(id: entry.id) },
+                                onFavorite: { appState.toggleFavorite(id: entry.id) },
+                                onMenu: { appState.activeCardMenuEntryId = entry.id }
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
     
@@ -332,7 +341,7 @@ public struct ConnectionsView: View {
             return AccountManager.shared.isSignedIn ? "Добавьте подписку или ключ" : "Войдите через idrug.pw"
         }
         if let sel = selectedEntry {
-            return Presentation.displayName(for: sel.name)
+            return sel.locationName
         }
         return "Выберите локацию ниже"
     }

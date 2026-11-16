@@ -690,6 +690,10 @@ impl Desktop {
                         self.authenticated = app.account.signed_in();
                         self.gaming_ready = app.account.gaming_profile().is_ok();
                         self.payload = self.account_profile.clone();
+                        let bg_app = app.clone();
+                        tokio::spawn(async move {
+                            let _ = bg_app.sync_routing_rules().await;
+                        });
                         self.app = Some(app);
                         if let Ok((tray, events)) = idrug_runtime::tray::Tray::create() {
                             self.tray = Some(tray);
@@ -1792,6 +1796,7 @@ async fn execute(
             json!({"result":"Вы вышли из аккаунта"})
         }
         Refresh => {
+            let _ = app.sync_routing_rules().await;
             let mut profile = Value::Null;
             if app.account.signed_in() {
                 profile = app.account.refresh().await.map_err(|e| e.to_string())?;

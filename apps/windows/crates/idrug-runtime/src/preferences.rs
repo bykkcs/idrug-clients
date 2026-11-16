@@ -43,10 +43,10 @@ pub fn profiles(store: &Store) -> Result<Vec<SplitProfile>, String> {
                     .filter_map(|v| v.as_str())
                     .map(str::to_owned)
                     .collect(),
-                website_mode: if item["websiteMode"] == "smart" {
-                    crate::connection::plan::WebsiteMode::Smart
-                } else {
+                website_mode: if item["websiteMode"] == "global" {
                     crate::connection::plan::WebsiteMode::Global
+                } else {
+                    crate::connection::plan::WebsiteMode::Smart
                 },
                 ..NetworkPolicy::default()
             };

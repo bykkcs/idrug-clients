@@ -103,7 +103,10 @@ object SubscriptionProfileParser {
 
     private fun parseJsonObject(element: JsonObject): List<ProxyConfiguration> {
         if (element["outbounds"] is JsonArray) return listOf(FullProxyProfile.fromJson(element).also {
-            pw.idrug.connections.engine.xray.FullProfileCompiler.validate(it.fullProfile!!, null)
+            pw.idrug.connections.engine.xray.FullProfileCompiler.validate(
+                it.fullProfile!!,
+                pw.idrug.connections.engine.xray.FullProfileCompiler.defaultStandaloneResources
+            )
         })
         if (!element["type"]?.jsonPrimitive?.contentOrNull.equals("amneziawg", ignoreCase = true)) {
             return emptyList()

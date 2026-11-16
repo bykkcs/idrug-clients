@@ -207,6 +207,15 @@ public final class AppState: ObservableObject {
             ]
         }
         
+        if store.getBool("smartDefaultMigratedV12") != true {
+            for i in 0..<self.splitProfiles.count {
+                if self.splitProfiles[i].id == "all" {
+                    self.splitProfiles[i].policy.websiteMode = .smart
+                }
+            }
+            store.set("smartDefaultMigratedV12", value: true)
+        }
+        
         let activeId = store.getString("activeSplitProfileId") ?? "all"
         self.selectedSplitProfile = splitProfiles.first(where: { $0.id == activeId }) ?? splitProfiles.first
         if let sel = self.selectedSplitProfile {

@@ -101,6 +101,8 @@ impl Application {
                     .map_err(|e| e.to_string())?;
             }
         }
+        // Ensure existing installations migrate default "all" profile from Global to Smart
+        migrate_smart_default(&mut store);
         let store = Arc::new(Mutex::new(store));
         let library = Library::new(store.clone()).map_err(|e| e.to_string())?;
         migrate_library(&store, &library)?;
@@ -146,6 +148,35 @@ impl Application {
         })
     }
 }
+
+fn migrate_smart_default(store: &mut Store) {
+    if store.get("smartDefaultMigratedV12") == Some(json!(true)) {
+        return;
+    }
+    let mut updates = BTreeMap::from([("smartDefaultMigratedV12".into(), json!(true))]);
+    if let Some(mut pol) = store
+        .get("networkPolicy")
+        .and_then(|v| serde_json::from_value::<crate::connection::NetworkPolicy>(v).ok())
+    {
+        pol.website_mode = crate::connection::plan::WebsiteMode::Smart;
+        pol.smart_rules = None;
+        updates.insert("networkPolicy".into(), json!(pol));
+    }
+    if let Some(mut list) = store
+        .get("nativeSplitProfiles")
+        .and_then(|v| serde_json::from_value::<Vec<crate::preferences::SplitProfile>>(v).ok())
+    {
+        for p in &mut list {
+            if p.id == "all" {
+                p.policy.website_mode = crate::connection::plan::WebsiteMode::Smart;
+                p.policy.smart_rules = None;
+            }
+        }
+        updates.insert("nativeSplitProfiles".into(), json!(list));
+    }
+    let _ = store.set_many(updates);
+}
+
 fn migrate_library(store: &Arc<Mutex<Store>>, library: &Library) -> Result<(), String> {
     let s = store.lock().map_err(|_| "Хранилище недоступно")?;
     if s.get("rustLibraryMigrated") == Some(json!(true)) {
@@ -305,14 +336,47 @@ impl Application {
 }
 
 impl Application {
+    pub async fn sync_routing_rules(
+        &self,
+    ) -> Result<crate::connection::plan::SmartRules, String> {
+        use crate::{
+            connection::plan::SmartRules,
+            http::{Method, Request, Transport},
+        };
+        let response = HttpsTransport::new()
+            .map_err(|e| e.to_string())?
+            .execute(Request {
+                url: url::Url::parse("https://idrug.pw/api/v1/routing/rules")
+                    .map_err(|_| "Некорректный адрес правил")?,
+                method: Method::Get,
+                headers: BTreeMap::new(),
+                body: None,
+                timeout: std::time::Duration::from_secs(20),
+                limit: crate::http::MAX_RESPONSE,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        if response.status != 200 {
+            return Err("Правила Smart временно недоступны.".into());
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&response.body).map_err(|_| "Некорректные правила Smart")?;
+        let parsed: SmartRules = serde_json::from_value(value["proxyCurrent"].clone())
+            .map_err(|_| "Некорректные правила Smart")?;
+        parsed.validate().map_err(|e| e.to_string())?;
+        self.store
+            .lock()
+            .map_err(|_| "Хранилище занято")?
+            .set_many(BTreeMap::from([("routingRules".into(), value)]))
+            .map_err(|e| e.to_string())?;
+        Ok(parsed)
+    }
+
     pub async fn connection_policy(
         &self,
         mut policy: crate::connection::NetworkPolicy,
     ) -> Result<crate::connection::NetworkPolicy, String> {
-        use crate::{
-            connection::plan::{SmartRules, WebsiteMode},
-            http::{Method, Request, Transport},
-        };
+        use crate::connection::plan::{SmartRules, WebsiteMode};
         if policy.website_mode != WebsiteMode::Smart {
             return Ok(policy);
         }
@@ -323,40 +387,18 @@ impl Application {
             .get("routingRules");
         let mut rules = cached
             .as_ref()
-            .and_then(|v| v.get("proxyCurrent"))
+            .and_then(|v| v.get("proxyCurrent").or(Some(v)))
             .cloned()
             .and_then(|v| serde_json::from_value::<SmartRules>(v).ok())
-            .filter(|r| r.validate().is_ok());
+            .filter(|r| {
+                r.validate().is_ok()
+                    && (!r.domain_suffixes.is_empty() || !r.domain_keywords.is_empty())
+            });
         if rules.is_none() {
-            let response = HttpsTransport::new()
-                .map_err(|e| e.to_string())?
-                .execute(Request {
-                    url: url::Url::parse("https://idrug.pw/api/v1/routing/rules")
-                        .map_err(|_| "Некорректный адрес правил")?,
-                    method: Method::Get,
-                    headers: BTreeMap::new(),
-                    body: None,
-                    timeout: std::time::Duration::from_secs(20),
-                    limit: crate::http::MAX_RESPONSE,
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-            if response.status != 200 {
-                return Err(
-                    "Правила Smart временно недоступны. Выберите полную маршрутизацию.".into(),
-                );
-            }
-            let value: serde_json::Value =
-                serde_json::from_slice(&response.body).map_err(|_| "Некорректные правила Smart")?;
-            let parsed: SmartRules = serde_json::from_value(value["proxyCurrent"].clone())
-                .map_err(|_| "Некорректные правила Smart")?;
-            parsed.validate().map_err(|e| e.to_string())?;
-            self.store
-                .lock()
-                .map_err(|_| "Хранилище занято")?
-                .set_many(BTreeMap::from([("routingRules".into(), value)]))
-                .map_err(|e| e.to_string())?;
-            rules = Some(parsed);
+            rules = match self.sync_routing_rules().await {
+                Ok(fresh) => Some(fresh),
+                Err(_) => Some(SmartRules::default_fallback()),
+            };
         }
         policy.smart_rules = rules;
         Ok(policy)

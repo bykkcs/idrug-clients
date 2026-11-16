@@ -77,10 +77,12 @@ private fun ProxyConfiguration.sameSubscriptionEndpoint(other: ProxyConfiguratio
 
 private fun legacyServerManagedRoutingLabel(name: String): Boolean {
     val label = name.substringBefore("|").trim()
-    if ("🔀" in label) return true
+    if ("🔀" in label || "🧠" in label) return true
     val words = label.lowercase(Locale.ROOT)
         .split(NON_WORD_CHARACTERS)
         .filter(String::isNotBlank)
+    val joined = words.joinToString(" ")
+    if (joined.contains("лучший для вас") || joined.contains("best for you")) return true
     return words.any { word ->
         word == "smart" || word == "смарт" || word.startsWith("умн")
     }

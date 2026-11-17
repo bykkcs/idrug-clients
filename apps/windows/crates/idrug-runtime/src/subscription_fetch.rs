@@ -92,51 +92,74 @@ pub async fn fetch(url: &str, headers: BTreeMap<String, String>) -> Result<Vec<u
             request = request.header(k, v);
         }
         let response = request.send().await.map_err(|_| HttpError::Network)?;
-        if response.status().is_redirection() {
-            return Err(HttpError::Redirect);
-        }
-        if !response.status().is_success() {
-            let headers = response.headers();
-            let mut is_device_limit = false;
-            for h in [
-                "x-error-code",
-                "x-problem-code",
-                "x-status",
-                "x-idrug-error",
-            ] {
-                if let Some(val) = headers.get(h).and_then(|v| v.to_str().ok()) {
-                    let val_lower = val.to_lowercase();
-                    if val_lower.contains("device_limit")
-                        || val_lower.contains("hwid_limit")
-                        || val_lower.contains("too_many_devices")
-                    {
-                        is_device_limit = true;
-                        break;
-                    }
-                }
-            }
-            if !is_device_limit {
-                {
-                    let body = bounded_body(response, 64 * 1024).await?;
-                    let text = String::from_utf8_lossy(&body).to_lowercase();
-                    if text.contains("device_limit")
-                        || text.contains("hwid_limit")
-                        || text.contains("too_many_devices")
-                        || text.contains("лимит устройств")
-                    {
-                        is_device_limit = true;
-                    }
-                }
-            }
-            if is_device_limit {
-                return Err(HttpError::DeviceLimit);
-            }
-            return Err(HttpError::Network);
-        }
-        bounded_body(response, idrug_core::config::MAX_IMPORT_BYTES).await
+        subscription_response(response).await
     })
     .await
     .map_err(|_| HttpError::Network)?
+}
+
+// Backend problem codes are authoritative; never display an untrusted response body.
+fn device_failure(text: &str) -> Option<HttpError> {
+    let text = text.to_lowercase();
+    if [
+        "device_limit",
+        "hwid_limit",
+        "too_many_devices",
+        "лимит устройств",
+    ]
+    .iter()
+    .any(|code| text.contains(code))
+    {
+        Some(HttpError::DeviceLimit)
+    } else if ["device_revoked", "device_unlinked", "hwid_revoked"]
+        .iter()
+        .any(|code| text.contains(code))
+    {
+        Some(HttpError::DeviceRevoked)
+    } else if [
+        "hwid_required",
+        "hwid_header_required",
+        "hwid_invalid",
+        "device_id_required",
+        "device_id_invalid",
+    ]
+    .iter()
+    .any(|code| text.contains(code))
+    {
+        Some(HttpError::DeviceIdentity)
+    } else {
+        None
+    }
+}
+
+async fn subscription_response(response: reqwest::Response) -> Result<Vec<u8>, HttpError> {
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(HttpError::Redirect);
+    }
+    if status.is_success() {
+        return bounded_body(response, idrug_core::config::MAX_IMPORT_BYTES).await;
+    }
+    for name in [
+        "x-idrug-error-code",
+        "x-idrug-sub-status",
+        "x-error-code",
+        "x-problem-code",
+        "x-status",
+        "x-idrug-error",
+    ] {
+        if let Some(error) = response
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(device_failure)
+        {
+            return Err(error);
+        }
+    }
+    let body = bounded_body(response, 64 * 1024).await?;
+    Err(device_failure(&String::from_utf8_lossy(&body))
+        .unwrap_or(HttpError::SubscriptionRejected(status.as_u16())))
 }
 
 // Applies equally to untrusted success and error bodies, including chunked replies.
@@ -158,14 +181,16 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn reply(raw: &'static [u8]) -> reqwest::Response {
+    async fn reply(raw: &[u8]) -> reqwest::Response {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let raw = raw.to_vec();
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0; 4096];
             let _ = socket.read(&mut buf).await;
-            socket.write_all(raw).await.unwrap();
+            socket.write_all(&raw).await.unwrap();
         });
         reqwest::Client::builder()
             .no_proxy()
@@ -200,5 +225,69 @@ mod tests {
     async fn bounded_error_body_preserves_device_limit_text() {
         let response = reply(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 12\r\nConnection: close\r\n\r\ndevice_limit").await;
         assert_eq!(bounded_body(response, 12).await.unwrap(), b"device_limit");
+    }
+    #[tokio::test]
+    async fn header_precedence_and_json_problem_fixtures() {
+        let response = reply(b"HTTP/1.1 403 Forbidden\r\nX-iDrug-Error-Code: DEVICE_REVOKED\r\nX-iDrug-Sub-Status: device_limit\r\nContent-Length: 12\r\nConnection: close\r\n\r\ndevice_limit").await;
+        assert_eq!(
+            subscription_response(response).await,
+            Err(HttpError::DeviceRevoked)
+        );
+        let body = br#"{"code":"DEVICE_LIMIT_EXCEEDED"}"#;
+        let raw = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            String::from_utf8_lossy(body)
+        );
+        assert_eq!(
+            subscription_response(reply(raw.as_bytes()).await).await,
+            Err(HttpError::DeviceLimit)
+        );
+        let response = reply(b"HTTP/1.1 403 Forbidden\r\nX-iDrug-Sub-Status: device_limit\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        assert_eq!(
+            subscription_response(response).await,
+            Err(HttpError::DeviceLimit)
+        );
+    }
+    #[tokio::test]
+    async fn subscription_status_and_problem_fixtures() {
+        for (header, expected) in [
+            ("DEVICE_LIMIT_EXCEEDED", HttpError::DeviceLimit),
+            ("DEVICE_REVOKED", HttpError::DeviceRevoked),
+            ("HWID_REQUIRED", HttpError::DeviceIdentity),
+            ("HWID_INVALID", HttpError::DeviceIdentity),
+        ] {
+            let raw = format!("HTTP/1.1 403 Forbidden\r\nX-iDrug-Error-Code: {header}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            assert_eq!(
+                subscription_response(reply(raw.as_bytes()).await).await,
+                Err(expected)
+            );
+        }
+        assert_eq!(subscription_response(reply(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 12\r\nConnection: close\r\n\r\ndevice_limit").await).await, Err(HttpError::DeviceLimit));
+        assert_eq!(
+            subscription_response(
+                reply(
+                    b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .await
+            )
+            .await,
+            Err(HttpError::SubscriptionRejected(503))
+        );
+        assert_eq!(
+            subscription_response(
+                reply(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").await
+            )
+            .await,
+            Ok(b"[]".to_vec())
+        );
+        assert_eq!(
+            subscription_response(
+                reply(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nx")
+                    .await
+            )
+            .await,
+            Err(HttpError::Network)
+        );
     }
 }

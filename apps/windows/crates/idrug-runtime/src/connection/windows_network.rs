@@ -28,7 +28,7 @@ pub(crate) struct Route {
     pub prefix: u8,
     pub metric: u32,
 }
-pub(crate) fn snapshot() -> Result<(Vec<Adapter>, Vec<Route>)> {
+pub(crate) fn adapters_snapshot() -> Result<Vec<Adapter>> {
     let mut bytes = 16_384u32;
     let mut buffer = Vec::<usize>::new();
     for _ in 0..4 {
@@ -85,9 +85,13 @@ pub(crate) fn snapshot() -> Result<(Vec<Adapter>, Vec<Route>)> {
             });
             current = a.Next;
         }
-        return Ok((adapters, routes()?));
+        return Ok(adapters);
     }
     Err(ConnectionError::Probe)
+}
+pub(crate) fn snapshot() -> Result<(Vec<Adapter>, Vec<Route>)> {
+    let adapters = adapters_snapshot()?;
+    Ok((adapters, routes()?))
 }
 unsafe fn wide_name(p: *const u16) -> String {
     if p.is_null() {
@@ -161,8 +165,60 @@ fn routes() -> Result<Vec<Route>> {
         })
         .collect())
 }
+fn is_tun_adapter(a: &Adapter, ip: IpAddr) -> bool {
+    let lower = a.name.to_lowercase();
+    let name_match = lower.contains("idrug")
+        || lower.contains("wintun")
+        || lower.starts_with("подключение по локальной сети")
+        || lower.starts_with("беспроводная сеть")
+        || lower.starts_with("сетевое подключение")
+        || lower.starts_with("local area connection")
+        || lower.starts_with("ethernet");
+    (name_match || a.name == TUN_NAME || a.name.starts_with(TUN_NAME)) && a.addresses.contains(&ip)
+}
+
+/// Observe readiness independently of the routing policy. This is the prerequisite
+/// for acknowledging an elevated TUN start; traffic checks remain separate.
+pub(crate) fn tun_ready() -> Result<bool> {
+    let adapters = adapters_snapshot()?;
+    Ok(tun_ready_snapshot(&adapters))
+}
+
+/// Confirms both the live Wintun address and the active IPv4 route table entry
+/// without emitting intermediate mismatch warnings while sing-box is still
+/// committing auto-route prefixes.
+pub(crate) fn tun_and_route_ready() -> Result<bool> {
+    let adapters = adapters_snapshot()?;
+    let Ok(ip) = TUN_V4.parse::<IpAddr>() else {
+        return Ok(false);
+    };
+    let Some(adapter) = adapters.iter().find(|a| is_tun_adapter(a, ip) && a.up) else {
+        return Ok(false);
+    };
+    Ok(best_interface(Ipv4Addr::new(1, 1, 1, 1).into()).is_ok_and(|v4| v4 == adapter.index))
+}
+
+fn tun_ready_snapshot(adapters: &[Adapter]) -> bool {
+    let Ok(ip) = TUN_V4.parse::<IpAddr>() else {
+        return false;
+    };
+    adapters
+        .iter()
+        .any(|a| is_tun_adapter(a, ip) && a.up)
+}
+
+pub(crate) fn tun_exists() -> Result<bool> {
+    let adapters = adapters_snapshot()?;
+    let Ok(ip) = TUN_V4.parse::<IpAddr>() else {
+        return Ok(false);
+    };
+    Ok(adapters.iter().any(|a| {
+        a.name == TUN_NAME || a.name.starts_with(TUN_NAME) || is_tun_adapter(a, ip)
+    }))
+}
+
 pub(crate) fn verify() -> Result<(bool, bool)> {
-    let (adapters, _) = snapshot()?;
+    let adapters = adapters_snapshot()?;
     verify_snapshot(&adapters, best_interface)
 }
 // Auto-route minus exclusions is a set of smaller prefixes, not necessarily /0
@@ -171,16 +227,13 @@ fn verify_snapshot(
     adapters: &[Adapter],
     mut route: impl FnMut(IpAddr) -> Result<u32>,
 ) -> Result<(bool, bool)> {
+    let Ok(ip) = TUN_V4.parse::<IpAddr>() else {
+        return Err(ConnectionError::Probe);
+    };
     let adapter = adapters
         .iter()
-        .find(|a| a.name == TUN_NAME && a.up)
+        .find(|a| is_tun_adapter(a, ip) && a.up)
         .ok_or(ConnectionError::TunUnavailable)?;
-    if !adapter
-        .addresses
-        .contains(&TUN_V4.parse().map_err(|_| ConnectionError::Probe)?)
-    {
-        return Err(ConnectionError::TunUnavailable);
-    }
     let v4 = route(Ipv4Addr::new(1, 1, 1, 1).into())?;
     if v4 != adapter.index {
         crate::diagnostics::event(
@@ -243,6 +296,20 @@ mod tests {
         );
         assert!(verify_snapshot(&adapters, |_| Ok(7)).is_err());
     }
+    #[test]
+    fn readiness_requires_live_named_adapter_and_expected_address() {
+        assert!(tun_ready_snapshot(&[adapter()]));
+        let mut down = adapter();
+        down.up = false;
+        assert!(!tun_ready_snapshot(&[down]));
+        let mut wrong = adapter();
+        wrong.addresses.clear();
+        assert!(!tun_ready_snapshot(&[wrong]));
+        let mut other = adapter();
+        other.name = "Foreign VPN".into();
+        assert!(!tun_ready_snapshot(&[other]));
+    }
+
     #[test]
     fn matching_route_does_not_hide_wrong_or_inactive_adapter() {
         let mut a = adapter();

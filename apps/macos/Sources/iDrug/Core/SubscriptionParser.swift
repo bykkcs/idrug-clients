@@ -29,6 +29,24 @@ public enum SubscriptionParser {
     public static let maxImportBytes = 32 * 1024 * 1024
     public static let maxProfiles = 200
     
+    private static let xhttpExtraKeys: [String] = [
+        "downloadSettings", "noGRPCHeader", "noSSEHeader", "scMaxBufferedPosts",
+        "scMaxEachPostBytes", "scMinPostsIntervalMs", "scStreamUpServerSecs",
+        "seqKey", "seqPlacement", "serverMaxHeaderBytes", "sessionIDKey",
+        "sessionIDLength", "sessionIDPlacement", "sessionIDTable", "sessionKey",
+        "sessionPlacement", "uplinkChunkSize", "uplinkDataKey", "uplinkDataPlacement",
+        "uplinkHTTPMethod", "xPaddingBytes", "xPaddingHeader", "xPaddingKey",
+        "xPaddingMethod", "xPaddingObfsMode", "xPaddingPlacement", "xmux"
+    ]
+    
+    private static let awgAllowedKeys: Set<String> = [
+        "PrivateKey", "Address", "DNS", "MTU", "ListenPort",
+        "Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4",
+        "H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4", "I5",
+        "J1", "J2", "J3", "Itime",
+        "PublicKey", "PresharedKey", "AllowedIPs", "Endpoint", "PersistentKeepalive"
+    ]
+    
     public static func parseSubscription(data: Data) throws -> SubscriptionBatch {
         guard data.count <= maxImportBytes else {
             throw SubscriptionError.tooLarge
@@ -69,19 +87,21 @@ public enum SubscriptionParser {
             
             if let dict = jsonObject as? [String: Any] {
                 if dict["type"] as? String == "idrug-full-profiles" {
-                    guard (dict["version"] as? Int) == 1,
+                    let ver = (dict["version"] as? Int) ?? Int((dict["version"] as? String) ?? "")
+                    guard ver == 1,
                           let res = dict["resources"] as? [String: Any],
                           let profs = dict["profiles"] as? [Any] else {
                         throw SubscriptionError.invalid
                     }
                     resources = res
+                    Store.shared.set("cachedFullProfileResources", value: res)
                     entries = profs
-                } else if dict["outbounds"] != nil {
-                    entries = [dict]
                 } else {
+                    resources = Store.shared.get("cachedFullProfileResources") as? [String: Any]
                     entries = [dict]
                 }
             } else if let arr = jsonObject as? [Any] {
+                resources = Store.shared.get("cachedFullProfileResources") as? [String: Any]
                 entries = arr
             }
             
@@ -194,24 +214,9 @@ public enum SubscriptionParser {
         return Data(base64Encoded: base64)
     }
     
-    // MARK: - VLESS Parser
+    // MARK: - Stream Settings Builder (shared by VLESS & Trojan)
     
-    public static func parseVless(_ raw: String) throws -> ImportedProfile {
-        guard raw.count <= 8192,
-              let url = URL(string: raw),
-              url.scheme?.lowercased() == "vless",
-              url.password == nil,
-              let host = url.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
-              !host.isEmpty, host.count <= 253 else {
-            throw SubscriptionError.invalid
-        }
-        
-        let port = url.port ?? 443
-        guard port > 0, port <= 65535 else { throw SubscriptionError.invalid }
-        
-        let rawUser = url.user?.removingPercentEncoding ?? ""
-        let userId = try normalizeId(rawUser)
-        
+    private static func parseQueryParams(_ url: URL) -> [String: String] {
         var queryParams: [String: String] = [:]
         if let query = url.query {
             for item in query.components(separatedBy: "&") {
@@ -223,7 +228,52 @@ public enum SubscriptionParser {
                 }
             }
         }
+        return queryParams
+    }
+    
+    private static func parseExtraValue(_ raw: String) throws -> Any {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 16384 else {
+            throw SubscriptionError.invalid
+        }
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+            guard let data = trimmed.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) else {
+                throw SubscriptionError.invalid
+            }
+            return obj
+        }
+        if trimmed.caseInsensitiveCompare("true") == .orderedSame { return true }
+        if trimmed.caseInsensitiveCompare("false") == .orderedSame { return false }
+        if let intVal = Int64(trimmed) { return intVal }
+        return trimmed
+    }
+    
+    private static func extractXhttpExtra(from queryParams: [String: String]) throws -> [String: Any]? {
+        var extraObj: [String: Any] = [:]
+        if let rawExtra = queryParams["extra"], !rawExtra.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard rawExtra.count <= 16384,
+                  let data = rawExtra.data(using: .utf8),
+                  let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw SubscriptionError.invalid
+            }
+            extraObj = parsed
+        }
         
+        for key in xhttpExtraKeys {
+            if let value = queryParams[key], !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                extraObj[key] = try parseExtraValue(value)
+            }
+        }
+        
+        return extraObj.isEmpty ? nil : extraObj
+    }
+    
+    private static func buildStreamSettings(
+        queryParams: [String: String],
+        host: String,
+        defaultSecurity: String
+    ) throws -> [String: Any] {
         func getParam(_ keys: [String], fallback: String) -> String {
             for k in keys {
                 if let v = queryParams[k] { return v }
@@ -236,13 +286,13 @@ public enum SubscriptionParser {
         switch net {
         case "tcp", "raw": network = "raw"
         case "websocket", "ws": network = "ws"
-        case "xhttp": network = "xhttp"
+        case "xhttp", "splithttp": network = "xhttp"
         case "grpc": network = "grpc"
         case "http-upgrade", "httpupgrade": network = "httpupgrade"
         default: throw SubscriptionError.unsupported
         }
         
-        let security = getParam(["security"], fallback: "none").lowercased()
+        let security = getParam(["security"], fallback: defaultSecurity).lowercased()
         guard ["none", "tls", "reality"].contains(security) else {
             throw SubscriptionError.unsupported
         }
@@ -253,7 +303,7 @@ public enum SubscriptionParser {
         let mode = getParam(["mode"], fallback: "auto")
         let fp = getParam(["fp", "fingerprint"], fallback: "chrome")
         
-        var streamSettings: [String: Any] = [
+        var stream: [String: Any] = [
             "network": network,
             "security": security,
             "sockopt": [
@@ -265,68 +315,108 @@ public enum SubscriptionParser {
         
         if security == "reality" {
             let pbk = getParam(["pbk", "publicKey"], fallback: "")
-            if pbk.isEmpty || sni.isEmpty { throw SubscriptionError.invalid }
-            streamSettings["realitySettings"] = [
+            guard !pbk.isEmpty, !sni.isEmpty else {
+                throw SubscriptionError.invalid
+            }
+            stream["realitySettings"] = [
                 "serverName": sni,
                 "publicKey": pbk,
-                "fingerprint": fp,
+                "fingerprint": fp.isEmpty ? "chrome" : fp,
                 "shortId": getParam(["sid", "shortId"], fallback: ""),
                 "spiderX": getParam(["spx", "spiderX"], fallback: "/")
             ]
         } else if security == "tls" {
             var tls: [String: Any] = [
                 "serverName": sni.isEmpty ? host : sni,
-                "fingerprint": fp
+                "fingerprint": fp.isEmpty ? "chrome" : fp
             ]
             let alpn = getParam(["alpn"], fallback: "")
             if !alpn.isEmpty {
-                tls["alpn"] = alpn.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                let parts = alpn.components(separatedBy: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                if !parts.isEmpty {
+                    tls["alpn"] = Array(parts.prefix(8))
+                }
             }
-            streamSettings["tlsSettings"] = tls
+            stream["tlsSettings"] = tls
         }
         
         switch network {
         case "raw":
-            streamSettings["rawSettings"] = ["header": ["type": "none"]]
+            stream["rawSettings"] = ["header": ["type": "none"]]
         case "ws":
-            streamSettings["wsSettings"] = [
-                "path": path,
-                "headers": reqHost.isEmpty ? [:] : ["Host": reqHost]
+            let headers: [String: String] = reqHost.isEmpty ? [:] : ["Host": reqHost]
+            stream["wsSettings"] = [
+                "path": path.isEmpty ? "/" : path,
+                "headers": headers
             ]
         case "grpc":
-            let serviceName = getParam(["serviceName", "service_name"], fallback: path).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            streamSettings["grpcSettings"] = [
-                "serviceName": serviceName,
+            let svc = getParam(["serviceName", "service_name"], fallback: path)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            stream["grpcSettings"] = [
+                "serviceName": svc,
                 "authority": getParam(["authority", "host"], fallback: ""),
-                "multiMode": mode == "multi"
+                "multiMode": (mode == "multi")
             ]
         case "httpupgrade":
-            streamSettings["httpupgradeSettings"] = ["path": path, "host": reqHost]
+            stream["httpupgradeSettings"] = [
+                "path": path.isEmpty ? "/" : path,
+                "host": reqHost
+            ]
         case "xhttp":
-            var xhttp: [String: Any] = ["path": path, "host": reqHost, "mode": mode]
-            if let extra = queryParams["extra"],
-               let extraData = extra.data(using: .utf8),
-               let extraObj = try? JSONSerialization.jsonObject(with: extraData) as? [String: Any] {
-                xhttp["extra"] = extraObj
+            var xhttpSettings: [String: Any] = [
+                "path": path.isEmpty ? "/" : path,
+                "host": reqHost,
+                "mode": mode.isEmpty ? "auto" : mode
+            ]
+            if let extraObj = try extractXhttpExtra(from: queryParams) {
+                xhttpSettings["extra"] = extraObj
             }
-            streamSettings["xhttpSettings"] = xhttp
+            stream["xhttpSettings"] = xhttpSettings
         default:
             break
         }
         
-        var user: [String: Any] = [
-            "id": userId,
-            "encryption": getParam(["encryption"], fallback: "none")
-        ]
-        let flow = getParam(["flow"], fallback: "")
-        if !flow.isEmpty {
-            user["flow"] = flow
+        return stream
+    }
+    
+    // MARK: - VLESS Parser
+    
+    public static func parseVless(_ raw: String) throws -> ImportedProfile {
+        guard raw.count <= 8192, let url = URL(string: raw), url.scheme?.lowercased() == "vless" else {
+            throw SubscriptionError.invalid
+        }
+        guard url.password == nil else {
+            throw SubscriptionError.invalid
+        }
+        guard let host = url.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
+              !host.isEmpty, host.count <= 253 else {
+            throw SubscriptionError.invalid
+        }
+        let port = url.port ?? 443
+        guard port > 0 && port <= 65535 else {
+            throw SubscriptionError.invalid
         }
         
-        let name = url.fragment?.removingPercentEncoding ?? host
+        let rawUser = url.user?.removingPercentEncoding ?? url.user ?? ""
+        let uuid = try normalizeUuid(rawUser)
+        let queryParams = parseQueryParams(url)
+        let stream = try buildStreamSettings(queryParams: queryParams, host: host, defaultSecurity: "none")
+        
+        var userDict: [String: Any] = [
+            "id": uuid,
+            "encryption": queryParams["encryption"] ?? "none"
+        ]
+        if let flow = queryParams["flow"], !flow.isEmpty {
+            userDict["flow"] = flow
+        }
+        
+        let name = (url.fragment?.removingPercentEncoding ?? url.fragment ?? host)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         
         let doc: [String: Any] = [
-            "remarks": name,
+            "remarks": name.isEmpty ? host : name,
             "log": ["loglevel": "warning"],
             "inbounds": [],
             "outbounds": [
@@ -338,11 +428,11 @@ public enum SubscriptionParser {
                             [
                                 "address": host,
                                 "port": port,
-                                "users": [user]
+                                "users": [userDict]
                             ]
                         ]
                     ],
-                    "streamSettings": streamSettings
+                    "streamSettings": stream
                 ],
                 ["tag": "direct", "protocol": "freedom"],
                 ["tag": "block", "protocol": "blackhole"]
@@ -353,39 +443,50 @@ public enum SubscriptionParser {
         return try ConfigParser.inspect(document: doc, index: 0)
     }
     
-    // MARK: - Trojan & Shadowsocks Parser
+    // MARK: - Trojan, Shadowsocks (SIP002), and SOCKS5 Parser
     
     public static func parseProxyUri(_ raw: String) throws -> ImportedProfile {
-        var text = raw
-        if text.lowercased().hasPrefix("ss://") {
-            let body = String(text.dropFirst(5))
-            if !body.components(separatedBy: "#").first.map({ $0.contains("@") })! {
+        guard raw.count <= 16384 else {
+            throw SubscriptionError.tooLarge
+        }
+        
+        var normalized = raw
+        if raw.lowercased().hasPrefix("ss://") {
+            let body = String(raw.dropFirst(5))
+            let beforeHash = body.components(separatedBy: "#").first ?? ""
+            if !beforeHash.contains("@") {
                 let parts = body.components(separatedBy: "#")
                 let encoded = parts[0]
-                let name = parts.count > 1 ? parts[1] : "Shadowsocks"
-                if let decoded = decodeBase64(encoded), let str = String(data: decoded, encoding: .utf8) {
-                    text = "ss://\(str)#\(name)"
+                let frag = parts.count > 1 ? parts[1...].joined(separator: "#") : "Shadowsocks"
+                guard let decodedData = decodeBase64(encoded),
+                      let decodedStr = String(data: decodedData, encoding: .utf8) else {
+                    throw SubscriptionError.invalid
                 }
+                normalized = "ss://\(decodedStr)#\(frag)"
             }
         }
         
-        guard let url = URL(string: text),
+        guard let url = URL(string: normalized),
+              let scheme = url.scheme?.lowercased(),
               let host = url.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
-              !host.isEmpty, host.count <= 253 else {
+              !host.isEmpty, host.count <= 253,
+              let port = url.port, port > 0 && port <= 65535 else {
             throw SubscriptionError.invalid
         }
         
-        let scheme = url.scheme?.lowercased() ?? ""
-        let port = url.port ?? (scheme == "trojan" ? 443 : 1080)
-        let user = url.user?.removingPercentEncoding ?? ""
-        let password = url.password?.removingPercentEncoding ?? ""
+        let name = (url.fragment?.removingPercentEncoding ?? url.fragment ?? host)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let queryParams = parseQueryParams(url)
         
-        var outbound: [String: Any] = [:]
-        
-        if scheme == "trojan" {
-            if user.isEmpty || !password.isEmpty {
+        let outbound: [String: Any]
+        switch scheme {
+        case "trojan":
+            let passSource = url.password != nil ? "\(url.user ?? ""):\(url.password ?? "")" : (url.user ?? "")
+            let password = passSource.removingPercentEncoding ?? passSource
+            guard !password.isEmpty, password.count <= 512 else {
                 throw SubscriptionError.invalid
             }
+            let stream = try buildStreamSettings(queryParams: queryParams, host: host, defaultSecurity: "tls")
             outbound = [
                 "tag": "proxy",
                 "protocol": "trojan",
@@ -394,40 +495,42 @@ public enum SubscriptionParser {
                         [
                             "address": host,
                             "port": port,
-                            "password": user
+                            "password": password
                         ]
                     ]
                 ],
-                "streamSettings": [
-                    "network": "tcp",
-                    "security": "tls",
-                    "tlsSettings": ["serverName": host]
-                ]
+                "streamSettings": stream
             ]
-        } else if scheme == "ss" {
-            let credential: String
-            if !password.isEmpty {
-                credential = "\(user):\(password)"
-            } else if let dec = decodeBase64(user), let str = String(data: dec, encoding: .utf8) {
-                credential = str
+            
+        case "ss":
+            var method = ""
+            var password = ""
+            if let pw = url.password {
+                method = url.user?.removingPercentEncoding ?? url.user ?? ""
+                password = pw.removingPercentEncoding ?? pw
             } else {
-                throw SubscriptionError.invalid
+                let userDecoded = url.user?.removingPercentEncoding ?? url.user ?? ""
+                guard let data = decodeBase64(userDecoded),
+                      let str = String(data: data, encoding: .utf8),
+                      let colonIdx = str.firstIndex(of: ":") else {
+                    throw SubscriptionError.invalid
+                }
+                method = String(str[..<colonIdx])
+                password = String(str[str.index(after: colonIdx)...])
             }
             
-            let parts = credential.components(separatedBy: ":")
-            guard parts.count >= 2 else { throw SubscriptionError.invalid }
-            let method = parts[0]
-            let pass = parts[1...].joined(separator: ":")
-            
-            let allowedMethods: Set<String> = [
-                "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305", "chacha20-ietf-poly1305",
-                "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305"
+            let allowedCiphers: Set<String> = [
+                "2022-blake3-aes-128-gcm",
+                "2022-blake3-aes-256-gcm",
+                "2022-blake3-chacha20-poly1305",
+                "aes-128-gcm",
+                "aes-256-gcm",
+                "chacha20-ietf-poly1305",
+                "xchacha20-ietf-poly1305"
             ]
-            guard allowedMethods.contains(method.lowercased()) else {
+            guard allowedCiphers.contains(method.lowercased()), !password.isEmpty, password.count <= 512 else {
                 throw SubscriptionError.unsupported
             }
-            
-            let finalMethod = method.lowercased() == "chacha20-poly1305" ? "chacha20-ietf-poly1305" : method
             outbound = [
                 "tag": "proxy",
                 "protocol": "shadowsocks",
@@ -436,35 +539,48 @@ public enum SubscriptionParser {
                         [
                             "address": host,
                             "port": port,
-                            "method": finalMethod,
-                            "password": pass
+                            "method": method.lowercased(),
+                            "password": password
                         ]
                     ]
                 ]
             ]
-        } else if scheme == "socks" || scheme == "socks5" {
-            var server: [String: Any] = ["address": host, "port": port]
-            if !user.isEmpty {
-                server["users"] = [["user": user, "pass": password]]
+            
+        case "socks", "socks5":
+            let user = url.user?.removingPercentEncoding ?? url.user ?? ""
+            let pass = url.password?.removingPercentEncoding ?? url.password ?? ""
+            var server: [String: Any] = [
+                "address": host,
+                "port": port
+            ]
+            if !user.isEmpty || !pass.isEmpty {
+                guard !user.isEmpty, !pass.isEmpty else {
+                    throw SubscriptionError.invalid
+                }
+                server["users"] = [["user": user, "pass": pass]]
             }
             outbound = [
                 "tag": "proxy",
                 "protocol": "socks",
-                "settings": ["servers": [server]]
+                "settings": [
+                    "servers": [server]
+                ]
             ]
-        } else {
+            
+        default:
             throw SubscriptionError.unsupported
         }
         
-        let name = url.fragment?.removingPercentEncoding ?? host
         let doc: [String: Any] = [
-            "remarks": name,
+            "remarks": name.isEmpty ? host : name,
+            "log": ["loglevel": "warning"],
+            "inbounds": [],
             "outbounds": [
                 outbound,
                 ["tag": "direct", "protocol": "freedom"],
                 ["tag": "block", "protocol": "blackhole"]
             ],
-            "routing": ["rules": []]
+            "routing": ["domainStrategy": "AsIs", "rules": []]
         ]
         
         return try ConfigParser.inspect(document: doc, index: 0)
@@ -473,81 +589,143 @@ public enum SubscriptionParser {
     // MARK: - AmneziaWG Parser
     
     public static func parseAwgUri(_ raw: String) throws -> AwgProfile {
-        guard URL(string: raw) != nil else { throw SubscriptionError.invalid }
-        let rest = String(raw.drop(while: { $0 != ":" }).dropFirst(3))
-        let parts = rest.components(separatedBy: "#")
-        guard let encoded = parts.first,
-              let data = decodeBase64(encoded),
-              let ini = String(data: data, encoding: .utf8) else {
+        guard raw.count <= 32768 else {
+            throw SubscriptionError.tooLarge
+        }
+        let lower = raw.lowercased()
+        let body: String
+        if lower.hasPrefix("amneziawg://") {
+            body = String(raw.dropFirst("amneziawg://".count))
+        } else if lower.hasPrefix("awg://") {
+            body = String(raw.dropFirst("awg://".count))
+        } else {
             throw SubscriptionError.invalid
         }
-        let name = (parts.count > 1 ? parts[1].removingPercentEncoding : nil) ?? "AmneziaWG"
-        return try parseAwgIni(raw: ini, name: name)
+        
+        let parts = body.components(separatedBy: "#")
+        let encoded = parts[0].trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let fallbackName = parts.count > 1 ? (parts[1...].joined(separator: "#").removingPercentEncoding ?? "AmneziaWG") : "AmneziaWG"
+        
+        let payload = encoded.removingPercentEncoding ?? encoded
+        if let decodedData = decodeBase64(payload),
+           let decodedStr = String(data: decodedData, encoding: .utf8) {
+            if decodedStr.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
+                if let jsonObj = try? JSONSerialization.jsonObject(with: decodedData) as? [String: Any],
+                   let cfg = (jsonObj["config"] as? String) ?? (jsonObj["wg_config"] as? String) {
+                    let name = (jsonObj["name"] as? String) ?? (jsonObj["description"] as? String) ?? fallbackName
+                    return try parseAwgIni(raw: cfg, name: name)
+                }
+            }
+            return try parseAwgIni(raw: decodedStr, name: fallbackName)
+        }
+        throw SubscriptionError.invalid
     }
     
     public static func parseAwgIni(raw: String, name: String) throws -> AwgProfile {
-        guard raw.count <= 65536, !raw.contains("\0") else {
+        guard raw.count <= 65536 else {
             throw SubscriptionError.tooLarge
         }
         
-        var fields: [String: String] = [:]
-        var normalizedIni = ""
+        var section = ""
+        var hasPrivateKey = false
+        var hasAddress = false
+        var hasPublicKey = false
+        var endpointHost = ""
+        var endpointPort: UInt16 = 0
+        var sanitizedLines: [String] = []
         
-        let lines = raw.components(separatedBy: .newlines)
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-            
-            if trimmed.hasPrefix("[") {
-                let s = trimmed == "[Device]" ? "[Interface]" : trimmed
-                guard s == "[Interface]" || s == "[Peer]" else {
+        for rawLine in raw.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") {
+                continue
+            }
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                section = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces).lowercased()
+                guard section == "interface" || section == "peer" || section == "device" else {
                     throw SubscriptionError.invalid
                 }
-                normalizedIni += s + "\n"
+                sanitizedLines.append(section == "peer" ? "[Peer]" : "[Interface]")
                 continue
             }
             
-            let parts = trimmed.components(separatedBy: "=")
-            guard parts.count >= 2 else { throw SubscriptionError.invalid }
+            let parts = line.components(separatedBy: "=")
+            guard parts.count >= 2 else {
+                throw SubscriptionError.invalid
+            }
             let key = parts[0].trimmingCharacters(in: .whitespaces)
-            let val = parts[1...].joined(separator: "=").components(separatedBy: "#")[0].trimmingCharacters(in: .whitespaces)
+            let value = parts[1...].joined(separator: "=").trimmingCharacters(in: .whitespaces)
             
-            fields[key] = val
-            normalizedIni += "\(key) = \(val)\n"
+            guard awgAllowedKeys.contains(key), !value.isEmpty else {
+                // Ignore harmless metadata keys or reject dangerous ones
+                if ["PostUp", "PostDown", "PreUp", "PreDown", "Table", "SaveConfig"].contains(key) {
+                    continue
+                }
+                if !awgAllowedKeys.contains(key) {
+                    continue
+                }
+                throw SubscriptionError.invalid
+            }
+            
+            if key == "PrivateKey" { hasPrivateKey = true }
+            if key == "Address" { hasAddress = true }
+            if key == "PublicKey" { hasPublicKey = true }
+            if key == "Endpoint" {
+                let (h, p) = try splitHostPort(value)
+                endpointHost = h
+                endpointPort = p
+            }
+            sanitizedLines.append("\(key) = \(value)")
         }
         
-        guard let endpointStr = fields["Endpoint"] else {
+        guard hasPrivateKey, hasAddress, hasPublicKey, !endpointHost.isEmpty, endpointPort > 0 else {
             throw SubscriptionError.invalid
         }
         
-        let epParts = endpointStr.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).components(separatedBy: ":")
-        guard epParts.count >= 2,
-              let portNum = UInt16(epParts.last!),
-              portNum > 0 else {
-            throw SubscriptionError.invalid
-        }
-        let host = epParts[0..<epParts.count - 1].joined(separator: ":")
-        
-        return AwgProfile(name: name, host: host, port: portNum, ini: normalizedIni)
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "AmneziaWG · \(endpointHost)" : name
+        return AwgProfile(
+            name: cleanName,
+            host: endpointHost,
+            port: endpointPort,
+            ini: sanitizedLines.joined(separator: "\n") + "\n"
+        )
     }
     
-    private static func normalizeId(_ id: String) throws -> String {
-        let compact = id.replacingOccurrences(of: "-", with: "")
-        if compact.count == 32 && compact.allSatisfy({ $0.isHexDigit }) {
-            let c = Array(compact)
-            return "\(String(c[0..<8]))-\(String(c[8..<12]))-\(String(c[12..<16]))-\(String(c[16..<20]))-\(String(c[20..<32]))"
+    // MARK: - Validation Helpers
+    
+    private static func normalizeUuid(_ raw: String) throws -> String {
+        let hex: String = raw.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map { String($0) }.joined().lowercased()
+        guard hex.count == 32, hex.allSatisfy({ $0.isHexDigit }) else {
+            throw SubscriptionError.invalid
         }
-        if !id.isEmpty && id.count <= 30 {
-            var data = Data(repeating: 0, count: 16)
-            data.append(contentsOf: id.utf8)
-            let hash = Insecure.SHA1.hash(data: data)
-            var bytes = Array(hash.prefix(16))
-            bytes[6] = (bytes[6] & 0x0f) | 0x50
-            bytes[8] = (bytes[8] & 0x3f) | 0x80
-            let hex = bytes.map { String(format: "%02x", $0) }.joined()
-            let c = Array(hex)
-            return "\(String(c[0..<8]))-\(String(c[8..<12]))-\(String(c[12..<16]))-\(String(c[16..<20]))-\(String(c[20..<32]))"
+        let p1 = hex.prefix(8)
+        let p2 = hex.dropFirst(8).prefix(4)
+        let p3 = hex.dropFirst(12).prefix(4)
+        let p4 = hex.dropFirst(16).prefix(4)
+        let p5 = hex.dropFirst(20).prefix(12)
+        return "\(p1)-\(p2)-\(p3)-\(p4)-\(p5)"
+    }
+    
+    private static func splitHostPort(_ endpoint: String) throws -> (String, UInt16) {
+        if endpoint.hasPrefix("[") {
+            guard let closeIdx = endpoint.firstIndex(of: "]") else {
+                throw SubscriptionError.invalid
+            }
+            let host = String(endpoint[endpoint.index(after: endpoint.startIndex)..<closeIdx])
+            let rest = String(endpoint[endpoint.index(after: closeIdx)...])
+            guard rest.hasPrefix(":"), let port = UInt16(rest.dropFirst()), port > 0 else {
+                throw SubscriptionError.invalid
+            }
+            return (host, port)
+        } else {
+            guard let colonIdx = endpoint.lastIndex(of: ":") else {
+                throw SubscriptionError.invalid
+            }
+            let host = String(endpoint[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+            let portStr = String(endpoint[endpoint.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
+            guard !host.isEmpty, let port = UInt16(portStr), port > 0 else {
+                throw SubscriptionError.invalid
+            }
+            return (host, port)
         }
-        throw SubscriptionError.invalid
     }
 }

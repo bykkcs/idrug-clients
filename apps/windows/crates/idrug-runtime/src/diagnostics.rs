@@ -87,13 +87,11 @@ pub fn register_config(value: &Value) {
                     visit(v, out);
                 }
             }
-            Value::String(s) => {
-                if s.contains("[Interface]") {
-                    for line in s.lines() {
-                        if let Some((k, v)) = line.split_once('=') {
-                            if k.to_lowercase().contains("key") {
-                                out.push(v.trim().to_owned());
-                            }
+            Value::String(s) if s.contains("[Interface]") => {
+                for line in s.lines() {
+                    if let Some((k, v)) = line.split_once('=') {
+                        if k.to_lowercase().contains("key") {
+                            out.push(v.trim().to_owned());
                         }
                     }
                 }

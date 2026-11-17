@@ -173,7 +173,7 @@ public struct SettingsView: View {
             divider
             
             VStack(alignment: .leading, spacing: 6) {
-                Text("iDRUG Connections 0.1.6")
+                Text("iDRUG Connections \(AppConstants.appVersion)")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(theme.text)
                 Text("Установлена актуальная версия")

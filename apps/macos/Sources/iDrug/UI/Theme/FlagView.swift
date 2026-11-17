@@ -30,6 +30,59 @@ public struct FlagView: View {
     @ViewBuilder
     private var flagContent: some View {
         switch code {
+        case "eu":
+            ZStack {
+                Color(red: 0.0, green: 0.2, blue: 0.6)
+                Circle()
+                    .strokeBorder(Color(red: 1.0, green: 0.8, blue: 0.0), style: StrokeStyle(lineWidth: size * 0.06, dash: [size * 0.04, size * 0.06]))
+                    .frame(width: size * 0.42, height: size * 0.42)
+            }
+        case "no":
+            ZStack {
+                Color(red: 0.73, green: 0.05, blue: 0.18)
+                Rectangle().fill(Color.white).frame(height: size * 0.22)
+                HStack {
+                    Spacer().frame(width: size * 0.28)
+                    Rectangle().fill(Color.white).frame(width: size * 0.22)
+                    Spacer()
+                }
+                Rectangle().fill(Color(red: 0.0, green: 0.13, blue: 0.36)).frame(height: size * 0.11)
+                HStack {
+                    Spacer().frame(width: size * 0.335)
+                    Rectangle().fill(Color(red: 0.0, green: 0.13, blue: 0.36)).frame(width: size * 0.11)
+                    Spacer()
+                }
+            }
+        case "gb", "uk":
+            ZStack {
+                Color(red: 0.0, green: 0.14, blue: 0.49)
+                Rectangle().fill(Color.white).frame(height: size * 0.24)
+                Rectangle().fill(Color.white).frame(width: size * 0.24)
+                Rectangle().fill(Color(red: 0.81, green: 0.08, blue: 0.17)).frame(height: size * 0.14)
+                Rectangle().fill(Color(red: 0.81, green: 0.08, blue: 0.17)).frame(width: size * 0.14)
+            }
+        case "bg":
+            VStack(spacing: 0) {
+                Color.white
+                Color(red: 0.0, green: 0.59, blue: 0.43)
+                Color(red: 0.84, green: 0.15, blue: 0.07)
+            }
+        case "pl":
+            VStack(spacing: 0) {
+                Color.white
+                Color(red: 0.86, green: 0.08, blue: 0.24)
+            }
+        case "tr":
+            ZStack {
+                Color(red: 0.89, green: 0.04, blue: 0.09)
+                Circle().fill(Color.white).frame(width: size * 0.36)
+                Circle().fill(Color(red: 0.89, green: 0.04, blue: 0.09)).frame(width: size * 0.28).offset(x: size * 0.05)
+            }
+        case "kz":
+            ZStack {
+                Color(red: 0.0, green: 0.69, blue: 0.79)
+                Circle().fill(Color(red: 1.0, green: 0.77, blue: 0.05)).frame(width: size * 0.3)
+            }
         case "nl":
             VStack(spacing: 0) {
                 Color(red: 0.68, green: 0.11, blue: 0.15)

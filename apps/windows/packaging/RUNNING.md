@@ -1,4 +1,4 @@
-# iDRUG Connections 0.1.10 — кандидат релиза
+# iDRUG Connections 0.1.12 — кандидат релиза
 
 Windows 10/11 x64. Нативное высокопроизводительное приложение; Electron и Node.js не требуются.
 

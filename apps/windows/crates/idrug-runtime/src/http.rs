@@ -44,6 +44,12 @@ pub enum HttpError {
     InvalidUrl,
     #[error("Превышен лимит устройств для этой подписки")]
     DeviceLimit,
+    #[error("Это устройство отключено от подписки. Проверьте устройства в разделе «Аккаунт».")]
+    DeviceRevoked,
+    #[error("Сервис не принял идентификатор устройства. Обновите приложение или обратитесь в поддержку.")]
+    DeviceIdentity,
+    #[error("Сервис отклонил обновление подписки (HTTP {0}). Попробуйте позже или обратитесь в поддержку.")]
+    SubscriptionRejected(u16),
 }
 pub type Reply<'a> = Pin<Box<dyn Future<Output = Result<Response, HttpError>> + Send + 'a>>;
 pub trait Transport: Send + Sync {

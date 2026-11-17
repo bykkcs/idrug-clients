@@ -7,11 +7,11 @@ public struct ConnectionsView: View {
     @Environment(\.materialTheme) var theme
     
     private var isConnected: Bool {
-        connection.status.phase == .connected
+        connection.status.phase == .connected && !connection.isGamingMode
     }
     
-    private var isBusy: Bool {
-        connection.status.phase == .preparing || connection.status.phase == .verifying || connection.status.phase == .recovering
+    private var effectivePhase: Phase {
+        connection.isGamingMode ? .idle : connection.status.phase
     }
     
     private var selectedEntry: Entry? {
@@ -20,6 +20,10 @@ public struct ConnectionsView: View {
     
     private var officialEntries: [Entry] {
         Presentation.groupEntries(appState.entries.filter { $0.kind == .official })
+    }
+    
+    private var officialSections: [LocationSection] {
+        Presentation.partitionSections(appState.entries.filter { $0.kind == .official })
     }
     
     public var body: some View {
@@ -36,22 +40,11 @@ public struct ConnectionsView: View {
                 // Locations Heading & Actions
                 locationsHeader
                 
-                // Locations Grid
-                if officialEntries.isEmpty {
+                // Locations Grid grouped by Section (Smart, VLESS, AmneziaWG)
+                if officialSections.isEmpty {
                     emptyOfficialCard
                 } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 280), spacing: 12)], spacing: 12) {
-                        ForEach(officialEntries) { entry in
-                            LocationCardView(
-                                entry: entry,
-                                latency: appState.latencies[entry.id],
-                                isMeasuring: appState.isMeasuringLatency,
-                                onSelect: { appState.selectEntry(id: entry.id) },
-                                onFavorite: { appState.toggleFavorite(id: entry.id) },
-                                onMenu: { appState.activeCardMenuEntryId = entry.id }
-                            )
-                        }
-                    }
+                    sectionedLocationsGrid(sections: officialSections)
                 }
                 
                 // Custom Sources Sections
@@ -67,8 +60,10 @@ public struct ConnectionsView: View {
                                     .foregroundColor(theme.text)
                             }
                             Spacer()
-                            MaterialButton("Обновить", icon: "refresh") {
-                                appState.refreshAll()
+                            if src.refreshable {
+                                MaterialButton("Обновить", icon: "refresh") {
+                                    appState.refreshAll()
+                                }
                             }
                             MaterialIconButton("trash", size: 36) {
                                 ProfileLibrary.shared.removeSource(id: src.id)
@@ -77,19 +72,8 @@ public struct ConnectionsView: View {
                             }
                         }
                         
-                        let srcEntries = Presentation.groupEntries(appState.entries.filter { $0.sourceId == src.id })
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 280), spacing: 12)], spacing: 12) {
-                            ForEach(srcEntries) { entry in
-                                LocationCardView(
-                                    entry: entry,
-                                    latency: appState.latencies[entry.id],
-                                    isMeasuring: appState.isMeasuringLatency,
-                                    onSelect: { appState.selectEntry(id: entry.id) },
-                                    onFavorite: { appState.toggleFavorite(id: entry.id) },
-                                    onMenu: { appState.activeCardMenuEntryId = entry.id }
-                                )
-                            }
-                        }
+                        let srcSections = Presentation.partitionSections(appState.entries.filter { $0.sourceId == src.id })
+                        sectionedLocationsGrid(sections: srcSections)
                     }
                     .padding(.top, 10)
                 }
@@ -98,7 +82,7 @@ public struct ConnectionsView: View {
                 HStack(spacing: 12) {
                     quickCard(
                         icon: "apps",
-                        title: "Весь компьютер",
+                        title: appState.selectedSplitProfile?.name ?? "Весь компьютер",
                         subtitle: isConnected ? "Активен" : "Настроить приложения",
                         active: isConnected,
                         page: .apps
@@ -107,18 +91,18 @@ public struct ConnectionsView: View {
                     quickCard(
                         icon: "game",
                         title: "Для игр · Москва",
-                        subtitle: "Отдельное подключение",
-                        active: false,
+                        subtitle: appState.isGamingActive ? "Активен" : "Отдельное подключение",
+                        active: appState.isGamingActive,
                         page: .gaming
                     )
                 }
                 .padding(.top, 8)
                 
                 // Connection Error Banner if any
-                if let err = connection.status.error {
+                if let err = connection.status.error, !connection.isGamingMode {
                     HStack(spacing: 12) {
                         IconView("info", color: theme.error, size: 20)
-                        Text(err)
+                        Text(ErrorSanitizer.sanitize(err))
                             .font(.system(size: 13))
                             .foregroundColor(theme.error)
                         Spacer()
@@ -132,6 +116,33 @@ public struct ConnectionsView: View {
                 }
             }
             .padding(.bottom, 32)
+        }
+    }
+    
+    @ViewBuilder
+    private func sectionedLocationsGrid(sections: [LocationSection]) -> some View {
+        VStack(alignment: .leading, spacing: 20) {
+            ForEach(sections) { section in
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(section.title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(theme.primary)
+                        .padding(.leading, 4)
+                    
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 280), spacing: 12)], spacing: 12) {
+                        ForEach(section.entries) { entry in
+                            LocationCardView(
+                                entry: entry,
+                                latency: appState.latencies[entry.id],
+                                isMeasuring: appState.isMeasuringLatency,
+                                onSelect: { appState.selectEntry(id: entry.id) },
+                                onFavorite: { appState.toggleFavorite(id: entry.id) },
+                                onMenu: { appState.activeCardMenuEntryId = entry.id }
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
     
@@ -172,7 +183,7 @@ public struct ConnectionsView: View {
                 
                 // Power Button
                 PowerButton(
-                    phase: connection.status.phase,
+                    phase: effectivePhase,
                     customLabel: appState.entries.isEmpty ? (AccountManager.shared.isSignedIn ? "Добавить" : "Войти") : nil,
                     customIcon: appState.entries.isEmpty ? (AccountManager.shared.isSignedIn ? "plus" : "login") : nil
                 ) {
@@ -230,6 +241,31 @@ public struct ConnectionsView: View {
                             .foregroundColor(theme.text)
                     }
                     
+                    if let activeEp = connection.status.activeEndpoint, isConnected {
+                        HStack {
+                            Text("Узел соединения")
+                                .font(.system(size: 13))
+                                .foregroundColor(theme.muted)
+                            Spacer()
+                            Text(activeEp)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(theme.text)
+                        }
+                    }
+                    
+                    if let notice = connection.status.transportNotice, isConnected {
+                        HStack(alignment: .top, spacing: 8) {
+                            IconView("info", color: theme.primary, size: 14)
+                            Text(notice)
+                                .font(.system(size: 11))
+                                .foregroundColor(theme.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .background(theme.surface)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    
                     HStack {
                         MaterialButton("Настроить приложения", icon: "apps") {
                             appState.currentPage = .apps
@@ -250,7 +286,7 @@ public struct ConnectionsView: View {
         if appState.entries.isEmpty {
             return theme.primary
         }
-        switch connection.status.phase {
+        switch effectivePhase {
         case .connected: return theme.primary
         case .preparing, .verifying, .recovering: return Color(red: 0.98, green: 0.74, blue: 0.01)
         case .failed: return theme.error
@@ -263,7 +299,7 @@ public struct ConnectionsView: View {
             return "iDRUG · Быстрый старт"
         }
         let proto = selectedEntry?.protocol.uppercased() ?? "VPN"
-        switch connection.status.phase {
+        switch effectivePhase {
         case .connected: return "\(proto) · Подключено"
         case .preparing, .verifying, .recovering: return "\(proto) · Подключение"
         case .stopping: return "\(proto) · Отключение"
@@ -276,7 +312,7 @@ public struct ConnectionsView: View {
         if appState.entries.isEmpty {
             return "Добро пожаловать в iDRUG"
         }
-        switch connection.status.phase {
+        switch effectivePhase {
         case .idle: return "VPN выключен"
         case .connected: return "VPN включён"
         case .preparing, .verifying: return "Подключаемся"
@@ -290,9 +326,9 @@ public struct ConnectionsView: View {
         if appState.entries.isEmpty {
             return "Войдите через сайт или добавьте подписку, чтобы начать пользоваться быстрым VPN."
         }
-        switch connection.status.phase {
+        switch effectivePhase {
         case .idle: return "Интернет работает напрямую"
-        case .connected: return "Подключено к защищённому серверу"
+        case .connected: return connection.status.health.summary ?? "Подключено к защищённому серверу"
         case .preparing, .verifying: return "Проверяем доступ к серверу"
         case .recovering: return "Восстанавливаем соединение"
         case .stopping: return "Завершаем соединение"
@@ -305,7 +341,7 @@ public struct ConnectionsView: View {
             return AccountManager.shared.isSignedIn ? "Добавьте подписку или ключ" : "Войдите через idrug.pw"
         }
         if let sel = selectedEntry {
-            return Presentation.displayName(for: sel.name)
+            return sel.locationName
         }
         return "Выберите локацию ниже"
     }

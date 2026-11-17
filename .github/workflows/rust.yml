@@ -27,3 +27,16 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Offline fixture and unit tests (no VPN)
         run: cargo test --workspace --locked
+
+  windows-native:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: apps/windows
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Compile native Windows client and elevated broker
+        run: cargo check --workspace --locked
+      - name: Windows-only IPC, network and runtime regression tests
+        run: cargo test -p idrug-runtime --lib --locked

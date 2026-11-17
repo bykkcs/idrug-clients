@@ -10,6 +10,49 @@ internal object FullProfileCompiler {
     const val DNS = "idrug-full-dns"
     private const val MAX_EXPANDED_RULE_ENTRIES = 250_000
 
+    /** Fallback geo-resources when a full JSON profile is imported standalone without an idrug-full-profiles envelope. */
+    val defaultStandaloneResources: JsonObject = buildJsonObject {
+        putJsonObject("domain") {
+            put("private", JsonArray(listOf(
+                "domain:localhost", "domain:local", "domain:lan", "domain:internal", "domain:home.arpa"
+            ).map(::JsonPrimitive)))
+            put("ru-direct", JsonArray(listOf(
+                "domain:ru", "domain:su", "domain:xn--p1ai",
+                "domain:yandex.ru", "domain:yandex.net", "domain:yandex.com", "domain:ya.ru",
+                "domain:vk.com", "domain:vk.ru", "domain:userapi.com", "domain:gosuslugi.ru",
+                "domain:sberbank.ru", "domain:tbank.ru", "domain:tinkoff.ru", "domain:alfabank.ru",
+                "domain:vtb.ru", "domain:ozon.ru", "domain:wb.ru", "domain:wildberries.ru",
+                "domain:avito.ru", "domain:mail.ru", "domain:ok.ru", "domain:dzen.ru",
+                "domain:kinopoisk.ru", "domain:rutube.ru", "domain:2gis.ru", "domain:hh.ru",
+                "domain:mos.ru", "domain:nalog.ru", "domain:pochta.ru", "domain:rzd.ru"
+            ).map(::JsonPrimitive)))
+            put("ru-proxy", JsonArray(listOf(
+                "domain:youtube.com", "domain:googlevideo.com", "domain:ytimg.com", "domain:youtu.be",
+                "domain:discord.com", "domain:discordapp.com", "domain:discordapp.net", "domain:discord.gg",
+                "domain:instagram.com", "domain:cdninstagram.com", "domain:facebook.com", "domain:fbcdn.net",
+                "domain:twitter.com", "domain:x.com", "domain:twimg.com", "domain:t.co",
+                "domain:openai.com", "domain:chatgpt.com", "domain:oaistatic.com", "domain:oaiusercontent.com",
+                "domain:anthropic.com", "domain:claude.ai", "domain:spotify.com", "domain:netflix.com",
+                "domain:patreon.com", "domain:medium.com", "domain:rutracker.org", "domain:linkedin.com",
+                "domain:canva.com", "domain:notion.so"
+            ).map(::JsonPrimitive)))
+        }
+        putJsonObject("ip") {
+            put("private", JsonArray(listOf(
+                "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+                "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7", "fe80::/10"
+            ).map(::JsonPrimitive)))
+            put("ru-direct", JsonArray(listOf(
+                "77.88.0.0/18", "87.250.224.0/19", "93.158.128.0/18",
+                "95.213.0.0/16", "178.154.128.0/17", "185.32.248.0/22", "213.180.192.0/19"
+            ).map(::JsonPrimitive)))
+            put("ru-proxy", JsonArray(listOf(
+                "149.154.160.0/20", "91.108.4.0/22", "91.108.8.0/22",
+                "91.108.12.0/22", "91.108.16.0/22", "91.108.56.0/22"
+            ).map(::JsonPrimitive)))
+        }
+    }
+
     /** Shared import/start contract: never publish a revision this adapter cannot run. */
     fun validate(profile: FullProxyProfile, resources: JsonObject?): JsonObject {
         val expanded = expand(profile, resources)
@@ -94,7 +137,11 @@ internal object FullProfileCompiler {
                 val text = value.jsonPrimitive.content
                 val prefix = if (kind == "domain") "geosite:" else "geoip:"
                 if (text.startsWith(prefix)) {
-                    val rows = (resources?.get(kind) as? JsonObject)?.get(text.removePrefix(prefix)) as? JsonArray
+                    val code = text.removePrefix(prefix)
+                    val rows = (resources?.get(kind) as? JsonObject)?.get(code) as? JsonArray
+                        ?: if (resources != null && code == "private") {
+                            (defaultStandaloneResources[kind] as? JsonObject)?.get("private") as? JsonArray
+                        } else null
                     require(rows != null) { "Нет геоправил ${text.take(100)}. Обновите подписку" }
                     reserveEntries(rows.size)
                     addAll(rows)
@@ -165,7 +212,8 @@ internal object FullProfileCompiler {
         if (!options.ipv6Enabled) prefix += buildJsonObject {
             put("type", "field"); put("ip", JsonArray(listOf(JsonPrimitive("::/0")))); put("outboundTag", block)
         }
-        XrayConfigurationBuilder().explicitUserRules(descriptor).forEach { rule ->
+        val builder = XrayConfigurationBuilder()
+        builder.explicitUserRules(descriptor).forEach { rule ->
             val value = rule.jsonObject.toMutableMap()
             when (value.remove("outboundTag")?.jsonPrimitive?.content) {
                 "proxy" -> value[targetKey] = target
@@ -175,6 +223,11 @@ internal object FullProfileCompiler {
             }
             prefix += JsonObject(value)
         }
+        // Full JSON profiles (such as "🇪🇺 🧠 Лучший для вас") already contain their complete
+        // Smart routing table inside routing.rules (service-pinned outbounds, ru-proxy, ru-direct,
+        // and balancer fallback). Execute the JSON profile's own rules directly without building
+        // a duplicate route table on top.
+        val rules = prefix + routing.getValue("rules").jsonArray
         fun inbound(listenPort: Int, tag: String) = buildJsonObject {
             put("tag", tag); put("protocol", "socks"); put("listen", "127.0.0.1"); put("port", listenPort)
             putJsonObject("settings") {
@@ -194,7 +247,7 @@ internal object FullProfileCompiler {
         root["inbounds"] = JsonArray(listOf(inbound(port, INBOUND), inbound(healthPort, HEALTH)))
         root["outbounds"] = JsonArray(outbounds)
         root["fakeDns"] = persistentFakeDnsPools()
-        root["routing"] = JsonObject(routing + ("rules" to JsonArray(prefix + routing.getValue("rules").jsonArray)))
+        root["routing"] = JsonObject(routing + ("rules" to JsonArray(rules)))
         if (profile.automatic) root["stats"] = JsonObject(emptyMap())
         return JsonObject(root).toString()
     }

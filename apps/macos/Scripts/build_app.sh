@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-echo "=== Сборка iDRUG Connections для macOS ==="
+echo "=== Сборка iDRUG Connections v0.1.12 для macOS ==="
 cd "${ROOT_DIR}"
 
 APP_NAME="iDRUG Connections"
@@ -13,6 +13,13 @@ APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
 CONTENTS="${APP_BUNDLE}/Contents"
 MACOS="${CONTENTS}/MacOS"
 RESOURCES="${CONTENTS}/Resources"
+
+# 0. Опциональная сборка нативного AmneziaWG роутера idrug-probe (если есть Go и исходники монорепозитория)
+PROBE_SRC_DIR="${ROOT_DIR}/../windows/engine-build/native/idrug-probe"
+if [ ! -f "Sources/iDrug/Resources/cores/idrug-probe" ] && [ -d "${PROBE_SRC_DIR}" ] && command -v go >/dev/null 2>&1; then
+    echo "--> Сборка нативного AmneziaWG роутера idrug-probe для macOS..."
+    (cd "${PROBE_SRC_DIR}" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${ROOT_DIR}/Sources/iDrug/Resources/cores/idrug-probe" .) || true
+fi
 
 # 1. Компиляция в release режиме
 echo "--> Компиляция Swift пакета (release)..."
@@ -43,10 +50,24 @@ fi
 
 if [ -d "Sources/iDrug/Resources/cores" ]; then
     cp -R "Sources/iDrug/Resources/cores" "${RESOURCES}/"
-    chmod +x "${RESOURCES}/cores/"*
+    for f in "${RESOURCES}/cores/"*; do
+        if [ -f "$f" ] && [[ "$f" != *.dat ]]; then
+            chmod +x "$f"
+        fi
+    done
 fi
 
-# Копирование ресурных бандлов SPM, если сгенерированы
+# Копирование привилегированного хелпера и plist для безопасного управления VPN (MAC-03)
+mkdir -p "${RESOURCES}/helpers"
+if [ -f ".build/release/idrug-vpn-helper" ]; then
+    cp ".build/release/idrug-vpn-helper" "${RESOURCES}/helpers/idrug-vpn-helper"
+    chmod +x "${RESOURCES}/helpers/idrug-vpn-helper"
+fi
+if [ -f "Sources/iDrug/Resources/pw.idrug.vpn.helper.plist" ]; then
+    cp "Sources/iDrug/Resources/pw.idrug.vpn.helper.plist" "${RESOURCES}/"
+fi
+
+# Копирование ресурсных бандлов SPM, если сгенерированы
 if [ -d ".build/release/iDrug_iDrug.bundle" ]; then
     cp -R ".build/release/iDrug_iDrug.bundle" "${RESOURCES}/"
 fi

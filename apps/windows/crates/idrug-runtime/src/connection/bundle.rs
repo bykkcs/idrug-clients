@@ -11,11 +11,20 @@ pub struct CoreBundle {
 }
 impl CoreBundle {
     pub fn new(root: PathBuf) -> Result<Self> {
-        Ok(Self {
-            root: root
-                .canonicalize()
-                .map_err(|_| ConnectionError::Integrity)?,
-        })
+        let canonical = root
+            .canonicalize()
+            .map_err(|_| ConnectionError::Integrity)?;
+        #[cfg(windows)]
+        let canonical = if let Some(s) = canonical.to_str() {
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                PathBuf::from(stripped)
+            } else {
+                canonical
+            }
+        } else {
+            canonical
+        };
+        Ok(Self { root: canonical })
     }
     pub fn discover() -> Result<Self> {
         let exe = std::env::current_exe().map_err(|_| ConnectionError::Integrity)?;
@@ -39,25 +48,34 @@ impl CoreBundle {
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../../../../resources/windows-cores.json"))
                 .map_err(|_| ConnectionError::Integrity)?;
-        for (name, key) in [
+        let entries = [
             ("xray.exe", "/xray/sha256"),
             ("sing-box.exe", "/singBox/sha256"),
             ("wintun.dll", "/wintunSha256"),
             ("idrug-probe.exe", "/probeSha256"),
             ("geoip.dat", "/geoipSha256"),
             ("geosite.dat", "/geositeSha256"),
-        ] {
-            let expected = manifest
-                .pointer(key)
-                .and_then(|v| v.as_str())
-                .ok_or(ConnectionError::Integrity)?;
-            if let Some(destination) = destination {
-                stage_file(&self.path(name), &destination.join(name), expected)?;
-            } else {
-                verify_file(&self.path(name), expected)?;
+        ];
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(entries.len());
+            for (name, key) in entries {
+                let expected = manifest
+                    .pointer(key)
+                    .and_then(|v| v.as_str())
+                    .ok_or(ConnectionError::Integrity)?;
+                handles.push(scope.spawn(move || -> Result<()> {
+                    if let Some(destination) = destination {
+                        stage_file(&self.path(name), &destination.join(name), expected)
+                    } else {
+                        verify_file(&self.path(name), expected)
+                    }
+                }));
             }
-        }
-        Ok(())
+            for handle in handles {
+                handle.join().map_err(|_| ConnectionError::Integrity)??;
+            }
+            Ok(())
+        })
     }
 }
 fn verify_file(path: &Path, expected: &str) -> Result<()> {

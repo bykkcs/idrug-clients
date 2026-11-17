@@ -2,47 +2,89 @@ import Foundation
 import Darwin
 
 public enum ProcessCleanupManager {
-    /// Kills any stale proxy/VPN core processes and frees given ports.
-    public static func cleanup(ports: [UInt16] = [10808, 10809, 20808]) {
-        // 1. Terminate any orphan core processes
-        let coreNames = ["sing-box", "xray", "v2ray"]
-        for name in coreNames {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-            proc.arguments = ["-9", "-x", name]
-            try? proc.run()
-            proc.waitUntilExit()
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var currentChildPid: pid_t?
+    
+    private static var pidFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = appSupport.appendingPathComponent("idrug-connections", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("singbox.pid")
+    }
+    
+    /// Register the PID of a core process spawned by this application.
+    public static func registerManagedChild(pid: pid_t) {
+        lock.lock()
+        defer { lock.unlock() }
+        currentChildPid = pid
+        try? "\(pid)".write(to: pidFileURL, atomically: true, encoding: .utf8)
+    }
+    
+    /// Unregister when our core process cleanly exits.
+    public static func unregisterManagedChild(pid: pid_t) {
+        lock.lock()
+        defer { lock.unlock() }
+        if currentChildPid == pid {
+            currentChildPid = nil
+        }
+        try? FileManager.default.removeItem(at: pidFileURL)
+    }
+    
+    /// Safely terminates ONLY our own recorded core process. Never kills third-party VPNs or proxies.
+    public static func cleanupManagedProcess() {
+        lock.lock()
+        defer { lock.unlock() }
+        
+        var pidToClean = currentChildPid
+        if pidToClean == nil, let savedStr = try? String(contentsOf: pidFileURL, encoding: .utf8) {
+            pidToClean = pid_t(savedStr.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         
-        // 2. Kill by command line regex matching our helper or config
-        let pkillRegex = Process()
-        pkillRegex.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        pkillRegex.arguments = ["-9", "-f", "idrug-singbox"]
-        try? pkillRegex.run()
-        pkillRegex.waitUntilExit()
+        guard let pid = pidToClean, pid > 1, pid != ProcessInfo.processInfo.processIdentifier else {
+            return
+        }
         
-        // 3. Find and kill any remaining processes listening on the ports
-        for port in ports {
-            let lsof = Process()
-            lsof.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-            lsof.arguments = ["-ti", ":\(port)"]
-            let pipe = Pipe()
-            lsof.standardOutput = pipe
-            try? lsof.run()
-            lsof.waitUntilExit()
-            
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let output = String(data: data, encoding: .utf8) {
-                let currentPid = ProcessInfo.processInfo.processIdentifier
-                let pids = output.components(separatedBy: .newlines).compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) }
-                for pid in pids where pid > 0 && pid != currentPid {
+        if kill(pid, 0) == 0 {
+            if isOwnProcess(pid: pid) {
+                kill(pid, SIGTERM)
+                usleep(200_000)
+                if kill(pid, 0) == 0 {
                     kill(pid, SIGKILL)
                 }
             }
         }
+        
+        currentChildPid = nil
+        try? FileManager.default.removeItem(at: pidFileURL)
     }
     
-    /// Finds a free TCP port starting from `start`.
+    /// General cleanup entry point (e.g. at launch or before connect) - safely cleans only our own processes
+    public static func cleanup() {
+        cleanupManagedProcess()
+    }
+    
+    /// Verifies process ownership using its command line
+    private static func isOwnProcess(pid: pid_t) -> Bool {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/ps")
+        task.arguments = ["-p", "\(pid)", "-o", "command="]
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        try? task.run()
+        task.waitUntilExit()
+        
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        guard let cmd = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return false
+        }
+        
+        return cmd.contains("idrug-singbox-config.json")
+            || cmd.contains("active-singbox.json")
+            || cmd.contains("active-upstream.json")
+            || cmd.contains("idrug-connections/cores/")
+    }
+    
+    /// Finds a free TCP port starting from `start` without touching any other running applications.
     public static func findAvailablePort(startingFrom start: UInt16 = 10808) -> UInt16 {
         for port in start..<(start + 50) {
             var addr = sockaddr_in()

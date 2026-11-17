@@ -64,7 +64,7 @@ public final class AccountManager: ObservableObject {
             Store.shared.set("subscriptionUrl", value: subUrl)
             if let url = URL(string: subUrl) {
                 do {
-                    let data = try await ApiClient.shared.fetchSubscriptionBytes(url: url)
+                    let data = try await ApiClient.shared.fetchSubscriptionBytes(url: url, isOfficial: true)
                     try ProfileLibrary.shared.addSource(
                         name: "iDRUG",
                         kind: .official,
@@ -127,15 +127,25 @@ public final class AccountManager: ObservableObject {
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
         
-        // Setup local NWListener on random loopback port
+        // Setup local NWListener strictly bound to loopback interface
         let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .loopback
         let listener = try NWListener(using: parameters, on: .any)
         self.listener = listener
         
         let resumed = AtomicFlag()
+        let authHandled = AtomicFlag()
         let deviceId = Store.shared.getString("deviceId") ?? Store.getMachineHWID()
         
         return try await withCheckedThrowingContinuation { continuation in
+            // Enforce 120s timeout on OAuth callback listener
+            DispatchQueue.global().asyncAfter(deadline: .now() + 120.0) {
+                if resumed.testAndSet() {
+                    listener.cancel()
+                    continuation.resume(throwing: ApiError.networkError("Время ожидания авторизации истекло (таймаут 120 сек)"))
+                }
+            }
+            
             listener.stateUpdateHandler = { state in
                 if case .ready = state {
                     guard let port = listener.port?.rawValue else { return }
@@ -163,6 +173,12 @@ public final class AccountManager: ObservableObject {
             }
             
             listener.newConnectionHandler = { connection in
+                guard authHandled.testAndSet() else {
+                    // Reject subsequent connections
+                    connection.cancel()
+                    return
+                }
+                
                 connection.start(queue: .global())
                 Self.readRequest(connection: connection) { rawData in
                     guard let rawData = rawData else {

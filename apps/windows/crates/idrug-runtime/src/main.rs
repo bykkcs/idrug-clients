@@ -17,6 +17,9 @@ fn main() -> ExitCode {
         return connection_cli();
     }
     let result = match std::env::args().nth(1).as_deref() {
+        Some("--install-setup") => idrug_runtime::connection::install_setup()
+            .map(|()| json!({"install_setup": true}))
+            .map_err(|e| e.into()),
         Some("--self-test") => self_test(),
         Some("--migration-check") => migration_check(),
         Some("--account-check") => account_check(),
@@ -29,7 +32,7 @@ fn main() -> ExitCode {
         Some("--proxy-check-gaming") => proxy_check_gaming(),
         Some("--account-contract") => account_contract(),
         _ => {
-            eprintln!("iDRUG: --self-test | --migration-check | --account-check | --diagnostics | --validate FILE | --proxy-check FILE | --proxy-check-saved | --connect FILE");
+            eprintln!("iDRUG: --self-test | --migration-check | --account-check | --diagnostics | --validate FILE | --proxy-check FILE | --proxy-check-saved | --connect FILE | --install-setup");
             return ExitCode::FAILURE;
         }
     };

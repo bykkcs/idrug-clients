@@ -89,7 +89,7 @@ public final class ProfileLibrary: @unchecked Sendable {
             }
             
             for p in batch.profiles {
-                let id: String
+                let rawId: String
                 let name: String
                 let proto: String
                 let label: String
@@ -98,7 +98,7 @@ public final class ProfileLibrary: @unchecked Sendable {
                 
                 switch p {
                 case .json(let imp):
-                    id = imp.summary.id
+                    rawId = imp.summary.id
                     name = imp.summary.name
                     let meta = Presentation.extractMetadata(source: src.id, name: name, document: imp.document)
                     proto = meta.protocol
@@ -106,12 +106,20 @@ public final class ProfileLibrary: @unchecked Sendable {
                     key = meta.key
                     transport = meta.transport
                 case .awg(let awg):
-                    id = "awg:\(awg.host):\(awg.port)"
+                    rawId = "awg:\(awg.host):\(awg.port)"
                     name = awg.name
                     proto = "amneziawg"
                     label = awg.name
-                    key = "awg:\(awg.name)"
+                    key = "awg:\(src.id):\(awg.name)"
                     transport = "AmneziaWG"
+                }
+                
+                let id = (src.id == "official") ? rawId : "\(src.id)::\(rawId)"
+                if selectedId == rawId {
+                    selectedId = id
+                }
+                if favoriteIds.contains(rawId) && id != rawId {
+                    favoriteIds.insert(id)
                 }
                 
                 profiles[id] = p
@@ -149,13 +157,8 @@ public final class ProfileLibrary: @unchecked Sendable {
     public func entries() -> [Entry] {
         lock.lock()
         defer { lock.unlock() }
-        var list = cachedEntries
-        list.sort { a, b in
-            if a.favorite != b.favorite { return a.favorite && !b.favorite }
-            if (a.kind == .official) != (b.kind == .official) { return a.kind == .official }
-            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
-        }
-        return list
+        // Preserve the exact subscription order ( matching Windows library.rs and Android LocationGrouping.kt )
+        return cachedEntries
     }
     
     public func sources() -> [SourceSummary] {
@@ -163,7 +166,7 @@ public final class ProfileLibrary: @unchecked Sendable {
         defer { lock.unlock() }
         return sourcesList.map { s in
             let count = cachedEntries.filter { $0.sourceId == s.id }.count
-            return SourceSummary(id: s.id, name: s.name, kind: s.kind, profileCount: count, refreshable: s.kind == .remote)
+            return SourceSummary(id: s.id, name: s.name, kind: s.kind, profileCount: count, refreshable: s.kind == .remote || s.kind == .official)
         }
     }
     
@@ -219,7 +222,14 @@ public final class ProfileLibrary: @unchecked Sendable {
         lock.unlock()
     }
     
-    public func addSource(name: String, kind: SourceKind, url: String?, owner: String?, rawBytes: Data) throws {
+    public func addSource(
+        existingId: String? = nil,
+        name: String,
+        kind: SourceKind,
+        url: String?,
+        owner: String?,
+        rawBytes: Data
+    ) throws {
         guard let payload = String(data: rawBytes, encoding: .utf8) else {
             throw SubscriptionError.invalid
         }
@@ -231,146 +241,154 @@ public final class ProfileLibrary: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         
-        let srcId = (kind == .official) ? "official" : "source-\(UUID().uuidString.prefix(8).lowercased())"
-        sourcesList.removeAll(where: { $0.id == srcId })
-        sourcesList.append(StoredSource(id: srcId, name: name, kind: kind, url: url, owner: owner, revision: 1, rawPayload: payload))
+        if let existingId = existingId,
+           let idx = sourcesList.firstIndex(where: { $0.id == existingId }) {
+            sourcesList[idx].rawPayload = payload
+            sourcesList[idx].revision &+= 1
+            if let url = url { sourcesList[idx].url = url }
+            if let owner = owner { sourcesList[idx].owner = owner }
+        } else if let url = url,
+                  let idx = sourcesList.firstIndex(where: { $0.url == url && $0.owner == owner }) {
+            sourcesList[idx].rawPayload = payload
+            sourcesList[idx].revision &+= 1
+        } else {
+            let newId = existingId ?? (kind == .official ? "official" : UUID().uuidString.lowercased())
+            let newSource = StoredSource(
+                id: newId,
+                name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Подписка" : name,
+                kind: kind,
+                url: url,
+                owner: owner,
+                revision: 1,
+                rawPayload: payload
+            )
+            if kind == .official {
+                sourcesList.removeAll { $0.kind == .official }
+                sourcesList.insert(newSource, at: 0)
+            } else {
+                sourcesList.append(newSource)
+            }
+        }
         
         rebuildEntriesLocked()
         saveLocked()
     }
     
-    public func importFromText(_ text: String) async throws {
+    public func importText(_ text: String, name: String = "Импорт") async throws {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") {
-            guard let url = URL(string: trimmed) else { throw SubscriptionError.invalid }
-            let data = try await ApiClient.shared.fetchSubscriptionBytes(url: url)
-            let host = url.host ?? "Подписка"
+        guard !trimmed.isEmpty else {
+            throw SubscriptionError.invalid
+        }
+        
+        if trimmed.lowercased().hasPrefix("https://") {
+            guard let url = URL(string: trimmed), let host = url.host else {
+                throw SubscriptionError.invalid
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 20
+            req.setValue("iDRUG-Connections-macOS/0.1.12", forHTTPHeaderField: "User-Agent")
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                throw SubscriptionError.invalid
+            }
             try addSource(name: host, kind: .remote, url: trimmed, owner: nil, rawBytes: data)
         } else {
-            guard let data = trimmed.data(using: .utf8) else { throw SubscriptionError.invalid }
-            try addSource(name: "Импорт", kind: .manual, url: nil, owner: nil, rawBytes: data)
-        }
-    }
-    
-    public func refreshExternal() async throws {
-        let remotes: [StoredSource] = lock.withLock {
-            return sourcesList.filter { $0.kind == .remote }
-        }
-        for src in remotes {
-            guard let urlStr = src.url, let url = URL(string: urlStr) else { continue }
-            do {
-                let data = try await ApiClient.shared.fetchSubscriptionBytes(url: url)
-                try addSource(name: src.name, kind: .remote, url: urlStr, owner: src.owner, rawBytes: data)
-            } catch {
-                print("[Library] Failed to refresh source \(src.name): \(error)")
+            guard let data = trimmed.data(using: .utf8) else {
+                throw SubscriptionError.invalid
             }
+            try addSource(name: name, kind: .manual, url: nil, owner: nil, rawBytes: data)
         }
     }
     
     public func removeSource(id: String) {
         lock.lock()
-        sourcesList.removeAll(where: { $0.id == id })
+        sourcesList.removeAll { $0.id == id }
         rebuildEntriesLocked()
         saveLocked()
         lock.unlock()
     }
     
-    public func removeOfficialSource() {
-        removeSource(id: "official")
+    public func retainAccount(owner: String?) {
+        lock.lock()
+        sourcesList.removeAll { $0.kind == .official && $0.owner != owner }
+        rebuildEntriesLocked()
+        saveLocked()
+        lock.unlock()
     }
     
-    // MARK: - Latency Measurement
-    
-    public func measureLatencies() async -> [String: UInt64] {
-        let targets: [(id: String, host: String, port: UInt16)] = lock.withLock {
-            var list: [(String, String, UInt16)] = []
-            for e in cachedEntries {
-                if let p = cachedProfiles[e.id], let ep = p.primaryEndpoint() {
-                    list.append((e.id, ep.host, ep.port))
-                }
-            }
-            return list
-        }
+    public func refreshAllRemotes() async {
+        let currentSources: [StoredSource] = {
+            lock.lock()
+            defer { lock.unlock() }
+            return sourcesList.filter { $0.kind == .remote && $0.url != nil }
+        }()
         
-        return await withTaskGroup(of: (String, UInt64?).self) { group in
-            for target in targets {
-                group.addTask {
-                    let ms = await Self.pingEndpoint(host: target.host, port: target.port)
-                    return (target.id, ms)
-                }
+        for src in currentSources {
+            guard let urlStr = src.url, let url = URL(string: urlStr) else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 20
+            req.setValue("iDRUG-Connections-macOS/0.1.12", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode) {
+                try? addSource(existingId: src.id, name: src.name, kind: .remote, url: src.url, owner: src.owner, rawBytes: data)
             }
-            var results: [String: UInt64] = [:]
-            for await (id, ms) in group {
-                if let ms = ms {
-                    results[id] = ms
-                }
-            }
-            return results
         }
     }
     
-    private static func pingEndpoint(host: String, port: UInt16) async -> UInt64? {
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!)
-        let conn = NWConnection(to: endpoint, using: .tcp)
-        
+    // MARK: - TCP Ping / Latency Measurement
+    
+    public func measureLatency(for entryId: String) async -> UInt64? {
+        guard let prof = profile(id: entryId) else { return nil }
+        let endpoint: (host: String, port: UInt16)?
+        switch prof {
+        case .awg(let awg):
+            endpoint = (awg.host, awg.port)
+        case .json(let imp):
+            endpoint = imp.primaryEndpoint()
+        }
+        guard let ep = endpoint, !ep.host.isEmpty, ep.port > 0 else { return nil }
+        return await tcpPing(host: ep.host, port: ep.port, timeout: 2.5)
+    }
+    
+    private func tcpPing(host: String, port: UInt16, timeout: TimeInterval) async -> UInt64? {
         return await withCheckedContinuation { continuation in
-            let start = Date()
-            let atomicResumed = AtomicFlag()
+            let queue = DispatchQueue(label: "pw.idrug.macos.ping.\(UUID().uuidString)")
+            let nwHost = NWEndpoint.Host(host)
+            guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+                continuation.resume(returning: nil)
+                return
+            }
+            let conn = NWConnection(host: nwHost, port: nwPort, using: .tcp)
+            let start = DispatchTime.now()
+            var finished = false
+            let finishLock = NSLock()
+            
+            func complete(_ result: UInt64?) {
+                finishLock.lock()
+                defer { finishLock.unlock() }
+                guard !finished else { return }
+                finished = true
+                conn.cancel()
+                continuation.resume(returning: result)
+            }
             
             conn.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    if atomicResumed.testAndSet() {
-                        let elapsed = UInt64(Date().timeIntervalSince(start) * 1000)
-                        conn.cancel()
-                        continuation.resume(returning: max(1, min(9999, elapsed)))
-                    }
-                case .failed:
-                    if atomicResumed.testAndSet() {
-                        conn.cancel()
-                        // Connection refused means SYN-ACK/RST returned in 1 RTT
-                        let elapsed = UInt64(Date().timeIntervalSince(start) * 1000)
-                        continuation.resume(returning: max(1, min(9999, elapsed)))
-                    }
-                case .cancelled:
-                    if atomicResumed.testAndSet() {
-                        continuation.resume(returning: nil)
-                    }
+                    let elapsedNs = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
+                    let ms = max(1, elapsedNs / 1_000_000)
+                    complete(ms)
+                case .failed, .cancelled:
+                    complete(nil)
                 default:
                     break
                 }
             }
-            
-            conn.start(queue: .global())
-            
-            // 1.5s timeout
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
-                if atomicResumed.testAndSet() {
-                    conn.cancel()
-                    continuation.resume(returning: nil)
-                }
+            conn.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + timeout) {
+                complete(nil)
             }
         }
-    }
-}
-
-public final class AtomicFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var flag = false
-    public init() {}
-    public func testAndSet() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if flag { return false }
-        flag = true
-        return true
-    }
-}
-
-extension NSLock {
-    func withLock<T>(_ body: () -> T) -> T {
-        lock()
-        defer { unlock() }
-        return body()
     }
 }

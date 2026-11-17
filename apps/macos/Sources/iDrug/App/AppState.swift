@@ -19,7 +19,17 @@ public enum NoticeTone {
 
 @MainActor
 public final class AppState: ObservableObject {
-    @Published public var currentPage: Page = .connections
+    @Published public var currentPage: Page = .connections {
+        didSet {
+            if currentPage == .support {
+                loadSupport(silent: true)
+            } else if currentPage == .account || currentPage == .family {
+                if AccountManager.shared.isSignedIn {
+                    loadAccountData()
+                }
+            }
+        }
+    }
     @Published public var isLight: Bool = false
     @Published public var notice: String = ""
     @Published public var noticeTone: NoticeTone = .info
@@ -43,7 +53,10 @@ public final class AppState: ObservableObject {
     // Account & Subscription
     @Published public var accountProfile: [String: Any] = [:]
     @Published public var devices: [DeviceItem] = []
+    @Published public var deviceUsage: DeviceUsageSummary = DeviceUsageSummary()
     @Published public var referrals: [String: Any] = [:]
+    @Published public var family: [String: Any] = [:]
+    @Published public var familyInviteUrl: String = ""
     @Published public var selectedDuration: UInt32 = 30
     @Published public var promoCodeInput: String = ""
     @Published public var promoQuote: PromoQuote?
@@ -72,19 +85,33 @@ public final class AppState: ObservableObject {
     @Published public var showCloseConfirmModal: Bool = false
     
     private var cancellables = Set<AnyCancellable>()
+    private var supportPollTask: Task<Void, Never>?
+    private var lastPhase: Phase = .idle
+    
+    public var isGamingActive: Bool {
+        let phase = ConnectionManager.shared.status.phase
+        return ConnectionManager.shared.isGamingMode && (phase == .connected || phase == .preparing || phase == .verifying || phase == .recovering)
+    }
     
     public init() {
+        self.accountProfile = AccountManager.shared.currentProfile
         loadSettings()
         reloadLibrary()
         
         ConnectionManager.shared.$status
             .receive(on: DispatchQueue.main)
             .sink { [weak self] status in
-                self?.objectWillChange.send()
-                if status.phase == .failed, let err = status.error {
-                    self?.setNotice(err, tone: .error)
-                } else if status.phase == .connected {
-                    self?.setNotice("VPN успешно подключён", tone: .success)
+                guard let self = self else { return }
+                self.objectWillChange.send()
+                if status.phase != self.lastPhase {
+                    let prev = self.lastPhase
+                    self.lastPhase = status.phase
+                    if status.phase == .failed, let err = status.error {
+                        self.setNotice(ErrorSanitizer.sanitize(err), tone: .error)
+                    } else if status.phase == .connected && prev != .connected {
+                        let msg = ConnectionManager.shared.isGamingMode ? "Игровое подключение включено" : "VPN успешно подключён"
+                        self.setNotice(msg, tone: .success)
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -95,13 +122,53 @@ public final class AppState: ObservableObject {
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
+        
+        startBackgroundTasks()
+    }
+    
+    private func startBackgroundTasks() {
+        // Initial refresh, latency probe, Smart rules sync, and optional startup auto-connect (matching Rust main.rs:729-750)
+        Task {
+            _ = try? await ApiClient.shared.getRoutingRules()
+            if AccountManager.shared.isSignedIn {
+                _ = try? await AccountManager.shared.refresh()
+                self.accountProfile = AccountManager.shared.currentProfile
+                self.reloadLibrary()
+                self.loadAccountData()
+            }
+            if !self.entries.isEmpty {
+                let results = await ProfileLibrary.shared.measureLatencies()
+                self.latencies = results
+            }
+            if self.startupMode == "vpn" && ConnectionManager.shared.status.phase == .idle {
+                if let profile = ProfileLibrary.shared.selectedProfile() {
+                    ConnectionManager.shared.connect(profile: profile, policy: self.currentPolicy, isGaming: false)
+                }
+            } else if self.startupMode == "gaming" && ConnectionManager.shared.status.phase == .idle {
+                if let profile = try? AccountManager.shared.gamingProfile() {
+                    ConnectionManager.shared.connect(profile: profile, policy: self.currentPolicy, isGaming: true)
+                }
+            }
+        }
+        
+        // Poll support conversation every 4s while user is on the Support page (matching Rust main.rs:737-742)
+        supportPollTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled else { break }
+                if self.currentPage == .support && !self.isBusy {
+                    self.loadSupport(silent: true)
+                }
+            }
+        }
     }
     
     public func setNotice(_ text: String, tone: NoticeTone = .info) {
-        self.notice = text
+        let clean = ErrorSanitizer.sanitize(text)
+        self.notice = clean
         self.noticeTone = tone
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.2) { [weak self] in
-            if self?.notice == text {
+            if self?.notice == clean {
                 self?.notice = ""
             }
         }
@@ -140,6 +207,15 @@ public final class AppState: ObservableObject {
             ]
         }
         
+        if store.getBool("smartDefaultMigratedV12") != true {
+            for i in 0..<self.splitProfiles.count {
+                if self.splitProfiles[i].id == "all" {
+                    self.splitProfiles[i].policy.websiteMode = .smart
+                }
+            }
+            store.set("smartDefaultMigratedV12", value: true)
+        }
+        
         let activeId = store.getString("activeSplitProfileId") ?? "all"
         self.selectedSplitProfile = splitProfiles.first(where: { $0.id == activeId }) ?? splitProfiles.first
         if let sel = self.selectedSplitProfile {
@@ -154,13 +230,17 @@ public final class AppState: ObservableObject {
     }
     
     public func selectEntry(id: String) {
+        let alreadySelected = ProfileLibrary.shared.selectedEntry()?.id == id
         ProfileLibrary.shared.select(id: id)
         reloadLibrary()
         
         let phase = ConnectionManager.shared.status.phase
-        if phase != .idle && phase != .failed {
-            // Reconnect with new selection
-            togglePower()
+        let isActive = (phase == .connected || phase == .preparing || phase == .verifying || phase == .recovering)
+        if isActive && !ConnectionManager.shared.isGamingMode && !alreadySelected {
+            if let profile = ProfileLibrary.shared.selectedProfile() {
+                ConnectionManager.shared.connect(profile: profile, policy: currentPolicy, isGaming: false)
+                setNotice("Переключаем локацию…", tone: .info)
+            }
         }
     }
     
@@ -173,13 +253,13 @@ public final class AppState: ObservableObject {
     
     public func togglePower() {
         let phase = ConnectionManager.shared.status.phase
-        if phase == .idle || phase == .failed {
+        if phase == .idle || phase == .failed || ConnectionManager.shared.isGamingMode {
             guard let profile = ProfileLibrary.shared.selectedProfile() else {
                 setNotice("Добавьте подписку или войдите через idrug.pw", tone: .error)
                 return
             }
-            ConnectionManager.shared.connect(profile: profile, policy: currentPolicy)
-            setNotice("Начата проверка подключения", tone: .info)
+            ConnectionManager.shared.connect(profile: profile, policy: currentPolicy, isGaming: false)
+            setNotice("Проверяем соединение", tone: .info)
         } else {
             ConnectionManager.shared.disconnect()
             setNotice("VPN отключён", tone: .info)
@@ -188,11 +268,12 @@ public final class AppState: ObservableObject {
     
     public func toggleGaming() {
         let phase = ConnectionManager.shared.status.phase
-        if phase == .idle || phase == .failed {
+        let gamingCurrentlyActive = ConnectionManager.shared.isGamingMode && phase != .idle && phase != .failed
+        if !gamingCurrentlyActive {
             do {
                 let profile = try AccountManager.shared.gamingProfile()
                 ConnectionManager.shared.connect(profile: profile, policy: currentPolicy, isGaming: true)
-                setNotice("Игровое подключение включено", tone: .success)
+                setNotice("Проверяем игровое соединение", tone: .info)
             } catch {
                 setNotice("Игровой профиль недоступен. Обновите подписку.", tone: .error)
             }
@@ -216,14 +297,20 @@ public final class AppState: ObservableObject {
     public func refreshAll() {
         isBusy = true
         Task {
+            _ = try? await ApiClient.shared.getRoutingRules()
             if AccountManager.shared.isSignedIn {
                 _ = try? await AccountManager.shared.refresh()
                 self.accountProfile = AccountManager.shared.currentProfile
+                self.loadAccountData()
             }
             try? await ProfileLibrary.shared.refreshExternal()
             self.reloadLibrary()
             self.isBusy = false
             self.setNotice("Список подключений обновлён", tone: .success)
+            if !self.entries.isEmpty {
+                let results = await ProfileLibrary.shared.measureLatencies()
+                self.latencies = results
+            }
         }
     }
     
@@ -237,6 +324,8 @@ public final class AppState: ObservableObject {
                 self.importTextInput = ""
                 self.isBusy = false
                 self.setNotice("Подписка успешно добавлена", tone: .success)
+                let results = await ProfileLibrary.shared.measureLatencies()
+                self.latencies = results
             } catch {
                 self.isBusy = false
                 self.setNotice("Ошибка импорта: \(error.localizedDescription)", tone: .error)
@@ -250,6 +339,7 @@ public final class AppState: ObservableObject {
             await AccountManager.shared.handleAuthUrl(url)
             self.accountProfile = AccountManager.shared.currentProfile
             self.reloadLibrary()
+            self.loadAccountData()
             self.setNotice("Вы успешно вошли в аккаунт", tone: .success)
         }
     }
@@ -261,6 +351,7 @@ public final class AppState: ObservableObject {
                 try await AccountManager.shared.startLoginFlow()
                 self.accountProfile = AccountManager.shared.currentProfile
                 self.reloadLibrary()
+                self.loadAccountData()
                 self.isBusy = false
                 self.setNotice("Вы успешно вошли в аккаунт", tone: .success)
             } catch {
@@ -275,7 +366,10 @@ public final class AppState: ObservableObject {
             await AccountManager.shared.logout()
             self.accountProfile = [:]
             self.devices = []
+            self.deviceUsage = DeviceUsageSummary()
             self.referrals = [:]
+            self.family = [:]
+            self.familyInviteUrl = ""
             self.reloadLibrary()
             self.setNotice("Вы вышли из аккаунта", tone: .info)
         }
@@ -284,26 +378,34 @@ public final class AppState: ObservableObject {
     public func loadAccountData() {
         guard let token = AccountManager.shared.currentToken else { return }
         Task {
-            if let devData = try? await ApiClient.shared.getDevices(token: token),
-               let arr = devData["devices"] as? [[String: Any]] {
+            if let devData = try? await ApiClient.shared.getDevices(token: token) {
                 var items: [DeviceItem] = []
-                for d in arr {
-                    if let id = d["id"] as? String {
-                        items.append(DeviceItem(
-                            id: id,
-                            name: d["name"] as? String,
-                            model: d["model"] as? String,
-                            os: d["os"] as? String,
-                            osVersion: d["os_version"] as? String,
-                            lastUsedAt: d["last_used_at"] as? String,
-                            canDelete: (d["can_delete"] as? Bool) ?? true
-                        ))
+                if let arr = devData["devices"] as? [[String: Any]] {
+                    for d in arr {
+                        if let id = d["id"] as? String {
+                            items.append(DeviceItem(
+                                id: id,
+                                name: d["name"] as? String,
+                                model: d["model"] as? String,
+                                os: d["os"] as? String,
+                                osVersion: d["os_version"] as? String,
+                                lastUsedAt: d["last_used_at"] as? String,
+                                canDelete: (d["can_delete"] as? Bool) ?? true
+                            ))
+                        }
                     }
                 }
+                let used = (devData["used"] as? NSNumber)?.intValue ?? items.count
+                let limit = (devData["limit"] as? NSNumber)?.intValue ?? 5
+                let available = (devData["available"] as? NSNumber)?.intValue ?? max(0, limit - used)
                 self.devices = items
+                self.deviceUsage = DeviceUsageSummary(used: used, limit: limit, available: available)
             }
             if let refData = try? await ApiClient.shared.getReferrals(token: token) {
                 self.referrals = refData
+            }
+            if let famData = try? await ApiClient.shared.getFamily(token: token) {
+                self.family = famData
             }
         }
     }
@@ -314,11 +416,67 @@ public final class AppState: ObservableObject {
             do {
                 try await ApiClient.shared.deleteDevice(id: id, token: token)
                 self.devices.removeAll(where: { $0.id == id })
+                self.deviceUsage.used = max(0, self.deviceUsage.used - 1)
+                self.deviceUsage.available = max(0, self.deviceUsage.limit - self.deviceUsage.used)
                 self.setNotice("Устройство отвязано", tone: .success)
             } catch {
                 self.setNotice("Не удалось удалить устройство", tone: .error)
             }
         }
+    }
+    
+    public func createFamilyInvite() {
+        guard let token = AccountManager.shared.currentToken else { return }
+        Task {
+            do {
+                let res = try await ApiClient.shared.inviteFamily(token: token)
+                let invite = (res["invite"] as? [String: Any]) ?? res
+                if let url = (invite["url"] as? String) ?? (res["url"] as? String) ?? (res["invite_url"] as? String) {
+                    self.familyInviteUrl = url
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(url, forType: .string)
+                    self.setNotice("Ссылка приглашения создана и скопирована", tone: .success)
+                }
+                self.loadAccountData()
+            } catch {
+                self.setNotice("Не удалось создать приглашение", tone: .error)
+            }
+        }
+    }
+    
+    public func removeFamilyMember(id: String) {
+        guard let token = AccountManager.shared.currentToken else { return }
+        Task {
+            do {
+                try await ApiClient.shared.removeFamily(id: id, token: token)
+                self.setNotice("Участник удалён из семьи", tone: .success)
+                self.loadAccountData()
+            } catch {
+                self.setNotice("Не удалось удалить участника", tone: .error)
+            }
+        }
+    }
+    
+    public func leaveFamilyGroup() {
+        guard let token = AccountManager.shared.currentToken else { return }
+        Task {
+            do {
+                try await ApiClient.shared.leaveFamily(token: token)
+                self.setNotice("Вы вышли из семейной группы", tone: .info)
+                self.loadAccountData()
+            } catch {
+                self.setNotice("Не удалось выйти из семьи", tone: .error)
+            }
+        }
+    }
+    
+    public func requestReferralPayout() {
+        self.supportTopic = "other"
+        if self.supportMessageInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.supportMessageInput = "Здравствуйте! Хочу вывести средства с реферального баланса."
+        }
+        self.isNewTicketMode = true
+        self.currentPage = .support
     }
     
     public func validatePromo() {
@@ -355,12 +513,14 @@ public final class AppState: ObservableObject {
     }
     
     // Support Chat
-    public func loadSupport() {
+    public func loadSupport(silent: Bool = false) {
         Task {
             let token = AccountManager.shared.currentToken
             let guest = Store.shared.getString("supportGuestToken")
             if let ticket = try? await ApiClient.shared.getSupportConversation(token: token, guestToken: guest) {
                 self.currentTicket = ticket
+            } else if !silent && self.currentTicket == nil {
+                self.currentTicket = nil
             }
         }
     }
@@ -407,12 +567,12 @@ public final class AppState: ObservableObject {
     public func saveCurrentSplitProfile() {
         guard var sel = selectedSplitProfile else { return }
         sel.policy = currentPolicy
+        self.selectedSplitProfile = sel
         
         if let idx = splitProfiles.firstIndex(where: { $0.id == sel.id }) {
             splitProfiles[idx] = sel
         }
         
-        // Persist split profiles
         var arr: [[String: Any]] = []
         for p in splitProfiles {
             if let polData = try? JSONEncoder().encode(p.policy),
@@ -424,6 +584,8 @@ public final class AppState: ObservableObject {
             "nativeSplitProfiles": arr,
             "activeSplitProfileId": sel.id
         ])
+        
+        ConnectionManager.shared.applyPolicyIfConnected(currentPolicy)
     }
     
     public func selectSplitProfile(_ p: SplitProfile) {
@@ -431,6 +593,7 @@ public final class AppState: ObservableObject {
         self.currentPolicy = p.policy
         self.manualAppsInput = p.policy.apps.joined(separator: ", ")
         Store.shared.set("activeSplitProfileId", value: p.id)
+        ConnectionManager.shared.applyPolicyIfConnected(p.policy)
     }
 }
 

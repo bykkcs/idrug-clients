@@ -26,7 +26,24 @@ struct Server: Identifiable, Codable, Sendable {
         if body.hasPrefix("[Interface]") || body.hasPrefix("[Device]") {
             batch = try SubscriptionParser.parseSubscription(data:Data(body.utf8))
         } else if body.hasPrefix("{") || body.hasPrefix("[") {
-            batch = try SubscriptionParser.parseSubscription(data:Data(body.utf8))
+            var json = Data(body.utf8)
+            if body.lowercased().contains("amneziawg") || body.lowercased().contains("wireguard") {
+                func normalize(_ object: Any) -> Any {
+                    if let items = object as? [Any] { return items.map(normalize) }
+                    guard var m = object as? ObjectMap else { return object }
+                    if let entries = m["profiles"] as? [Any] { m["profiles"] = entries.map(normalize) }
+                    if ["amneziawg","wireguard"].contains((m["type"] as? String ?? "").lowercased()), var servers = m["servers"] as? [ObjectMap] {
+                        m["type"] = "amneziawg"
+                        for i in servers.indices {
+                            if let text = servers[i]["config"] as? String, let data = SubscriptionParser.decodeBase64(text), let ini = String(data:data,encoding:.utf8) { servers[i]["config"] = ini }
+                        }
+                        m["servers"] = servers
+                    }
+                    return m
+                }
+                json = try JSONSerialization.data(withJSONObject:normalize(JSONSerialization.jsonObject(with:json)))
+            }
+            batch = try SubscriptionParser.parseSubscription(data:json)
         } else if body.contains("proxies:") {
             #if canImport(Yams)
             guard data.count <= 2097152, let map = try Yams.load(yaml:body) as? ObjectMap,
@@ -42,7 +59,10 @@ struct Server: Identifiable, Codable, Sendable {
             let lines = body.split(whereSeparator:\.isNewline)
             guard lines.count <= 2000 else { throw SubscriptionError.tooLarge }
             for row in lines {
-                let line = row.trimmingCharacters(in:.whitespaces)
+                var line = row.trimmingCharacters(in:.whitespaces)
+                for scheme in ["wg://","wireguard://"] where line.lowercased().hasPrefix(scheme) {
+                    line = "awg://" + line.dropFirst(scheme.count)
+                }
                 if line.isEmpty || line.hasPrefix("#") { continue }
                 if line.lowercased().hasPrefix("vmess://"),
                    let bytes = SubscriptionParser.decodeBase64(String(line.dropFirst(8))),
@@ -101,27 +121,9 @@ struct Server: Identifiable, Codable, Sendable {
         var routing = src["routing"] as? ObjectMap ?? [:]
         var rules = routing["rules"] as? [ObjectMap] ?? []
         let tags = (src["inbounds"] as? [ObjectMap] ?? []).compactMap { $0["tag"] as? String }
-        var budget = 120000
         for i in rules.indices {
             if let original = rules[i]["inboundTag"] as? [String] {
                 rules[i]["inboundTag"] = Array(Set(original.map { tags.contains($0) ? "packet" : $0 }))
-            }
-            for key in ["domain","ip","source","sourceIP"] {
-                guard let entries = rules[i][key] as? [String] else { continue }
-                var list = [String]()
-                let group = key == "domain" ? "domain" : "ip"
-                for e in entries {
-                    guard !e.hasPrefix("ext:") else { throw SubscriptionError.unsupported }
-                    if e.hasPrefix("geosite:") || e.hasPrefix("geoip:") {
-                        let code = String(e.drop(while:{$0 != ":"}).dropFirst())
-                        let custom = profile.resources?[group] as? [String:[String]]
-                        let bundled = fallback[group]
-                        guard let rows = custom?[code] ?? bundled?[code], rows.count <= budget else { throw SubscriptionError.unsupported }
-                        budget -= rows.count
-                        list += rows
-                    } else { list.append(e) }
-                }
-                rules[i][key] = list
             }
         }
         routing["rules"] = rules
@@ -131,10 +133,51 @@ struct Server: Identifiable, Codable, Sendable {
         let inbound: ObjectMap = ["protocol":"tun","tag":"packet","settings":["name":"packetFlow","mtu":1400] as ObjectMap]
         var doc: ObjectMap = ["inbounds":[inbound],"outbounds":outs,"log":["loglevel":"none"],"routing":routing]
         for key in ["observatory","burstObservatory","dns","policy","stats","fakedns"] { doc[key] = src[key] }
+        if let resources = profile.resources {
+            try expand(&doc,resources:resources,keepBundled:true)
+        }
         guard safe(doc) else { throw SubscriptionError.unsupported }
         let stream = primary["streamSettings"] as? ObjectMap
         let net = profile.summary.hasBalancer ? "Auto" : (stream?["network"] as? String ?? "tcp").uppercased()
         return Server(id:profile.summary.id,name:profile.summary.name,kind:kind.uppercased()+" · "+net,config:try JSONSerialization.data(withJSONObject:doc))
+    }
+    // Keep repeated bundled lists out of Keychain and expand just the selected location.
+    static func expand(_ doc: inout ObjectMap, resources: ObjectMap, keepBundled: Bool) throws {
+        var budget = 300000
+        func expanded(_ values: [String], _ kind: String) throws -> [String] {
+            var rows = [String]()
+            for value in values {
+                guard !value.hasPrefix("ext:") else { throw SubscriptionError.unsupported }
+                if value.hasPrefix("geoip:") || value.hasPrefix("geosite:") {
+                    let code = String(value.drop(while:{$0 != ":"}).dropFirst())
+                    let custom = (resources[kind] as? ObjectMap)?[code] as? [String]
+                    if keepBundled && custom == nil { rows.append(value); continue }
+                    guard let items = custom ?? fallback[kind]?[code], items.count <= budget else { throw SubscriptionError.unsupported }
+                    budget -= items.count
+                    rows += items
+                } else { rows.append(value) }
+            }
+            return rows
+        }
+        if var routing = doc["routing"] as? ObjectMap, var rules = routing["rules"] as? [ObjectMap] {
+            for i in rules.indices {
+                for key in ["domain","ip","source","sourceIP"] {
+                    if let entries = rules[i][key] as? [String] { rules[i][key] = try expanded(entries,key == "domain" ? "domain" : "ip") }
+                }
+            }
+            routing["rules"] = rules
+            doc["routing"] = routing
+        }
+        if var dns = doc["dns"] as? ObjectMap, var servers = dns["servers"] as? [Any] {
+            for i in servers.indices {
+                guard var item = servers[i] as? ObjectMap else { continue }
+                if let names = item["domains"] as? [String] { item["domains"] = try expanded(names,"domain") }
+                if let ips = item["expectIPs"] as? [String] { item["expectIPs"] = try expanded(ips,"ip") }
+                servers[i] = item
+            }
+            dns["servers"] = servers
+            doc["dns"] = dns
+        }
     }
     static let fallback: [String:[String:[String]]] = {
         guard let url = Bundle.main.url(forResource:"Routing",withExtension:"json"), let data = try? Data(contentsOf:url),
@@ -269,6 +312,7 @@ extension Server {
             doc["routing"] = ["rules":rules]
             doc["outbounds"] = outs
         }
+        try Self.expand(&doc,resources:[:],keepBundled:false)
         return try JSONSerialization.data(withJSONObject:doc)
     }
 }

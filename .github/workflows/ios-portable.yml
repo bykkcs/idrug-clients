@@ -19,6 +19,7 @@ jobs:
           cp apps/macos/Sources/iDrug/Core/{Models,SubscriptionParser,ConfigParser}.swift apps/ios/App/{Profile,Contracts}.swift apps/ios/Tests/ContractsTests.swift "$folder/Tests/Subscriptions/"
           sed -i 's/^import CryptoKit$/import Crypto/' "$folder"/Tests/Subscriptions/*.swift
           sed '/func testNativeRoundTripAndRestart/,/^    }/d' apps/ios/Tests/ParserTests.swift > "$folder/Tests/Subscriptions/ParserTests.swift"
+          export IOS_MIXED_FIXTURE="$PWD/apps/android/ui/src/test/resources/full-profile/mixed.json"
           cd "$folder"
           cat > Package.swift <<'EOF'
           // swift-tools-version: 6.0

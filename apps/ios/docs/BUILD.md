@@ -16,3 +16,13 @@ bash build.sh
 Используется Xray-core 1b1647cd9ddf (MPL 2.0) как статический Go c-archive. Исходная версия совпадает с Android build-patched-xray.sh. Суммы проверяет Go module mirror/checksum database. module.json попадает в артефакт. Сборка меняет только рабочую копию. Патчи activity-timer-lifetime, xhttp-drain и xhttp-reader-lifetime общие. Патчи, связанные с Android wrapper, системным DNS и наблюдением за сетью, не перенесены. Полный аудит лицензий не завершён.
 
 Вместо извлечения закрытого дескриптора utun интеграция использует NEPacketTunnelFlow и реализацию интерфейса tun.Tun. Ограниченные очереди сбрасывают пакет при перегрузке. Тест ICMP проверяет внутренний стек, внешний трафик требует отдельной приёмки. Секреты передаются на старте через options. Запуск из системных настроек без выбора профиля в приложении и On Demand не поддерживаются.
+
+## 0.3.0
+
+Swift Package Manager подключает FirebaseCore, FirebaseAuth, FirebaseAnalytics, GoogleSignIn и Yams. Сборка без GoogleService-Info.plist предназначена для CI. Перед подписью добавьте локальный файл из Firebase и URL-схему возврата.
+
+~~~sh
+python3 Scripts/configure.py dist/iDrug-Connections-iOS-0.3.0-arm64-unsigned.ipa /path/to/GoogleService-Info.plist configured.ipa
+~~~
+
+Сохраните pw.idrug.connections и pw.idrug.connections.PacketTunnel при подписи. Аналитика включается в настройках по выбору пользователя. Конфигурация Firebase не хранится в Git. При смене Bundle ID проверьте доступные места в подписке. iOS может выдать новой установке отдельный Keychain.

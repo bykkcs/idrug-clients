@@ -87,6 +87,7 @@ targets:
       - package: Yams
     sources:
       - Tests
+      - ../android/ui/src/test/resources/full-profile/mixed.json
       - App/Profile.swift
       - App/Contracts.swift
       - App/Loopback.swift

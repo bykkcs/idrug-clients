@@ -89,3 +89,24 @@ final class ExtendedTests: XCTestCase {
         #endif
     }
 }
+
+final class AndroidFixtures: XCTestCase {
+    func testMixedDelivery() throws {
+        let path = ProcessInfo.processInfo.environment["IOS_MIXED_FIXTURE"]
+        let url = path.map { URL(fileURLWithPath:$0) } ?? Bundle(for:Self.self).url(forResource:"mixed",withExtension:"json")
+        let bytes = try Data(contentsOf:XCTUnwrap(url))
+        let items = try JSONSerialization.jsonObject(with:bytes)
+        let resources = ["domain":["ru-proxy":["domain:example.org"],"ru-direct":["domain:example.net"],"private":["domain:localhost"]],"ip":["ru-proxy":["192.0.2.0/24"],"ru-direct":["198.51.100.0/24"],"private":["10.0.0.0/8"]]]
+        let envelope: ObjectMap = ["profiles":items,"type":"idrug-full-profiles","version":1,"resources":resources]
+        let (servers,bad) = try Server.parse(JSONSerialization.data(withJSONObject:envelope))
+        XCTAssertEqual(bad,0)
+        XCTAssertEqual(servers.count,12)
+        XCTAssertTrue(servers.contains(where:{$0.wire}))
+        for item in servers where !item.wire {
+            let config = try item.routed(mode:3,domains:"",sniff:true)
+            let json = String(decoding:config,as:UTF8.self)
+            XCTAssertFalse(json.contains("geosite:"))
+            XCTAssertFalse(json.contains("geoip:"))
+        }
+    }
+}

@@ -19,18 +19,36 @@ extension Root {
             Text("iDrug Connections").font(.system(size:26,weight:.medium,design:.rounded))
                 .lineLimit(1).minimumScaleFactor(0.75).padding(.horizontal,16).padding(.top,18).padding(.bottom,10)
                 .accessibilityIdentifier("home.title")
-            ScrollView {
-            LazyVStack(alignment:.leading,spacing:12) {
-                connectionPanel
-                locationHeader
-                if searching {
-                    HStack {
-                        TextField("Название или протокол",text:$search)
-                        Button { search = ""; searching = false } label: { Image(systemName:"xmark.circle.fill") }
-                    }.padding(14).background(panel,in:Capsule())
-                }
-                if client.library.source != nil || client.signedIn { usageCard }
-                if client.library.servers.isEmpty {
+            ScrollView { locationsBody }.clipped()
+        }
+        .overlay(alignment:.bottomTrailing) { if client.inactive { addLocation } }
+        .scrollDismissesKeyboard(.interactively)
+    }
+    var addLocation: some View {
+        Button { importing = true } label: {
+            Image(systemName:"plus").font(.system(size:24,weight:.medium)).foregroundStyle(accent)
+                .frame(width:56,height:56).glassButton()
+        }.accessibilityLabel("Добавить").accessibilityIdentifier("import.add")
+            .disabled(client.busy).padding(.trailing,20).padding(.bottom,7)
+    }
+    var locationsBody: some View {
+        LazyVStack(alignment:.leading,spacing:12) {
+            connectionPanel
+            locationHeader
+            if searching {
+                HStack {
+                    TextField("Название или протокол",text:$search)
+                    Button { search = ""; searching = false } label: { Image(systemName:"xmark.circle.fill") }
+                }.padding(14).background(panel,in:Capsule())
+            }
+            if client.library.source != nil || client.signedIn { usageCard }
+            if client.library.servers.isEmpty { emptyLocations }
+            else if filtered.isEmpty { Text(stars ? "Нет избранных локаций" : "Ничего не найдено").foregroundStyle(.secondary) }
+            else { locationGroups }
+            Color.clear.frame(height:75)
+        }.padding(.horizontal,16)
+    }
+    var emptyLocations: some View {
                     VStack(alignment:.leading,spacing:14) {
                         Label("Добавьте подписку",systemImage:"link").font(.headline)
                         Text("Войдите в аккаунт или импортируйте ссылку, чтобы выбрать локацию.").foregroundStyle(.secondary).font(.subheadline)
@@ -39,28 +57,24 @@ extension Root {
                             Button("Импорт") { importing = true }.buttonStyle(.bordered)
                         }.buttonBorderShape(.capsule)
                     }.padding(20).frame(maxWidth:.infinity,alignment:.leading).glassPanel(panel,23)
-                } else if filtered.isEmpty {
-                    Text(stars ? "Нет избранных локаций" : "Ничего не найдено").foregroundStyle(.secondary)
-                } else {
-                    ForEach(Array(Set(filtered.map(\.group))).sorted { $0 != $1 && ($0 == "Smart" || ($1 != "Smart" && $0 < $1)) },id:\.self) { group in
-                        Text(group).foregroundStyle(accent).font(.subheadline.weight(.medium)).padding(.top,6).padding(.leading,6)
-                        LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:9),count:oneColumn || typeSize.isAccessibilitySize ? 1 : 2),spacing:9) {
-                            ForEach(filtered.filter { $0.group == group }) { item in serverCell(item) }
-                        }
-                    }
-                }
-                Color.clear.frame(height:75)
-            }.padding(.horizontal,16)
-            }.clipped()
+    }
+    var locationGroups: some View {
+        let sections: [String:[Server]] = Dictionary(grouping:filtered,by:{ $0.group })
+        var names: [String] = sections.keys.filter { $0 != "Smart" }.sorted()
+        if sections["Smart"] != nil { names.insert("Smart",at:0) }
+        return ForEach(names,id:\.self) { name in
+            locationGrid(name,sections[name] ?? [])
         }
-        .overlay(alignment:.bottomTrailing) {
-            if client.inactive { Button { importing = true } label: {
-                Image(systemName:"plus").font(.system(size:24,weight:.medium)).foregroundStyle(accent)
-                    .frame(width:56,height:56).glassButton()
-            }.accessibilityLabel("Добавить").accessibilityIdentifier("import.add")
-                .disabled(!client.inactive || client.busy).padding(.trailing,20).padding(.bottom,7) }
+    }
+    func locationGrid(_ name: String,_ items: [Server]) -> some View {
+        let count: Int = (oneColumn || typeSize.isAccessibilitySize) ? 1 : 2
+        let columns = Array(repeating:GridItem(.flexible(),spacing:9),count:count)
+        return VStack(alignment:.leading,spacing:10) {
+            Text(name).foregroundStyle(accent).font(.subheadline.weight(.medium)).padding(.top,6).padding(.leading,6)
+            LazyVGrid(columns:columns,spacing:9) {
+                ForEach(items) { item in serverCell(item) }
+            }
         }
-        .scrollDismissesKeyboard(.interactively)
     }
     var filtered: [Server] {
         client.library.servers.filter {

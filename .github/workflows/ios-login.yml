@@ -25,16 +25,12 @@ jobs:
               if path.startswith('/') and not path.startswith('//') and '.js' in path:
                   parts.append(read(path))
           names=set(re.findall(r'[\w./-]+\.js\b',parts[-1]))
-          print("Login modules",sorted(x for x in names if re.search('login|auth|firebase|account|native',x,re.I))[:30])
+
           for name in sorted(names):
-              if re.search(r'login|auth|firebase|native', name,re.I) and not name.startswith(('http','//')) and '..' not in name:
+              if name.startswith("assets/") and re.search(r'login|auth',name,re.I) and not name.startswith(('http','//')) and '..' not in name:
                   try: parts.append(read(urls.urljoin(path,name) if not name.startswith('assets/') else '/'+name))
                   except Exception as e: print('module unavailable',type(e).__name__)
           body='\n'.join(parts)
           print("Loaded login page and",len(parts)-1,"scripts")
-          for mode in ('/auth/firebase','redirect','location.href','location.assign','location.replace','prepareOnly','login-card__google'):
-              print('client contract',mode,body.count(mode))
-              body="\n".join(parts[2:])
-              for hit in list(re.finditer(re.escape(mode),body))[:5]:
-                  context=body[max(0,hit.start()-230):hit.end()+380]
-                  print('context',re.sub(r'[A-Za-z0-9_=-]{25,}', '[omitted]',context))
+          assert '/auth/firebase' in body and 'redirect' in body, "Review iDrug browser login contract"
+          print('Site uses a popup:', 'signInWithPopup' in body)

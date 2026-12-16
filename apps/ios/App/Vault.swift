@@ -32,10 +32,16 @@ enum Vault {
         guard result == errSecSuccess else { throw NSError(domain:NSOSStatusErrorDomain,code:Int(result)) }
     }
     static var token: String? { read("jwt").flatMap { String(data:$0,encoding:.utf8) } }
-    static let installation: String = {
-        if let data = read("installation"), let text = String(data:data,encoding:.utf8) { return text }
-        let value = UUID().uuidString
-        try? save("installation",Data(value.utf8))
-        return value
-    }()
+    @MainActor static func identity() throws -> String {
+        if let data = read("installation"), let id = String(data:data,encoding:.utf8), !id.isEmpty { return id }
+        // Never rotate an existing HWID when the keychain is temporarily inaccessible.
+        let id = UUID().uuidString
+        var item = key("installation")
+        item[kSecValueData as String] = Data(id.utf8)
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        guard SecItemAdd(item as CFDictionary,nil) == errSecSuccess else {
+            throw ApiError.networkError("Не удалось прочитать HWID. Разблокируйте iPhone и повторите попытку.")
+        }
+        return id
+    }
 }

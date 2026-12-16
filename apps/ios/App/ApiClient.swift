@@ -37,14 +37,14 @@ public final class ApiClient {
         self.session = URLSession(configuration: config, delegate: SafeSubscriptionRedirectDelegate(), delegateQueue: nil)
     }
 
-    public func defaultHeaders(token: String? = nil, guestToken: String? = nil) -> [String: String] {
-        let deviceId = Vault.installation
+    public func defaultHeaders(token: String? = nil, guestToken: String? = nil) throws -> [String: String] {
+        let deviceId = try Vault.identity()
         let model = "iPhone"
         let osVer = ProcessInfo.processInfo.operatingSystemVersion
         let osVerStr = "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
 
         var headers: [String: String] = [
-            "User-Agent": "iDrugConnections/0.1 (iOS; \(model))",
+            "User-Agent": "iDrugConnections/0.2 (iOS; \(model))",
             "X-Hwid": deviceId,
             "X-iDRUG-Device-ID": deviceId,
             "X-Device-Id": deviceId,
@@ -65,12 +65,6 @@ public final class ApiClient {
         return headers
     }
 
-    nonisolated public static func isTrustedOrigin(url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased() else { return false }
-        return host == "idrug.pw" || host.hasSuffix(".idrug.pw") || host == "api.idrug.pw"
-    }
-
     private final class SafeSubscriptionRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         func urlSession(
             _ session: URLSession,
@@ -86,48 +80,31 @@ public final class ApiClient {
         }
     }
 
-    public func fetchSubscriptionBytes(url: URL, isOfficial: Bool = false) async throws -> Data {
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.timeoutInterval = 25
-        req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
-        req.setValue("iDRUG-Client/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
+    func subscriptionRequest(url: URL, partnerHWID: Bool) throws -> URLRequest {
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil, url.host != nil else { throw ApiError.invalidInput }
+        var request = URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:25)
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let version = [os.majorVersion,os.minorVersion,os.patchVersion].map(String.init).joined(separator:".")
+        let fields = SubscriptionIdentity.headers(url:url,installation:try Vault.identity(),os:version,partnerHWID:partnerHWID)
+        for (k,v) in fields { request.setValue(v,forHTTPHeaderField:k) }
+        request.setValue("application/json, text/plain, */*",forHTTPHeaderField:"Accept")
+        request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
+        return request
+    }
 
-        // Strictly protect user credentials: JWT and HWID are only attached for official trusted endpoints
-        if isOfficial && Self.isTrustedOrigin(url: url) {
-            let token = Vault.token
-            let headers = defaultHeaders(token: token)
-            for (k, v) in headers {
-                req.setValue(v, forHTTPHeaderField: k)
-            }
-        }
-
-        let subSession = URLSession(configuration: .ephemeral, delegate: SafeSubscriptionRedirectDelegate(), delegateQueue: nil)
+    func fetchSubscriptionBytes(url: URL, partnerHWID: Bool) async throws -> (Data, Usage?) {
+        let request = try subscriptionRequest(url:url,partnerHWID:partnerHWID)
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        let subSession = URLSession(configuration:config,delegate:SafeSubscriptionRedirectDelegate(),delegateQueue:nil)
         defer { subSession.invalidateAndCancel() }
-
-        do {
-            let (data, response) = try await subSession.data(for: req)
-            guard let http = response as? HTTPURLResponse else {
-                throw ApiError.invalidResponse
-            }
-            if (200...299).contains(http.statusCode) {
-                if let bodyStr = String(data: data, encoding: .utf8) {
-                    let lower = bodyStr.lowercased()
-                    if lower.contains("hwid_required") || lower.contains("hwid_limit") || lower.contains("нужен клиент с поддержкой hwid") {
-                        throw ApiError.serverError(http.statusCode)
-                    }
-                }
-                return data
-            }
-            if http.statusCode == 401 {
-                throw ApiError.expired
-            }
-            throw ApiError.serverError(http.statusCode)
-        } catch let err as ApiError {
-            throw err
-        } catch {
-            throw ApiError.networkError(error.localizedDescription)
-        }
+        let (data, response) = try await subSession.data(for:request)
+        guard let http = response as? HTTPURLResponse else { throw ApiError.invalidResponse }
+        let headers = ["X-iDrug-Error-Code","X-iDrug-Sub-Status","X-iDrug-Message"].compactMap { http.value(forHTTPHeaderField:$0) }
+        if let message = SubscriptionIdentity.problem(headers:headers,data:data) { throw ApiError.networkError(message) }
+        guard (200...299).contains(http.statusCode) else { throw ApiError.serverError(http.statusCode) }
+        guard !data.isEmpty else { throw ApiError.invalidResponse }
+        return (data,http.value(forHTTPHeaderField:"subscription-userinfo").map(Usage.init))
     }
 
     public func request(
@@ -144,7 +121,7 @@ public final class ApiClient {
 
         var req = URLRequest(url: url)
         req.httpMethod = method
-        let headers = defaultHeaders(token: token, guestToken: guestToken)
+        let headers = try defaultHeaders(token: token, guestToken: guestToken)
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
         }

@@ -8,6 +8,8 @@ struct LibraryState: Codable {
     var selected = ""
     var source: URL?
     var official = false
+    var partnerHWID: Bool?
+    var usage: Usage?
 }
 
 @MainActor final class Client: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
@@ -18,6 +20,16 @@ struct LibraryState: Codable {
     @Published var bytes = [UInt64]()
     @Published var account = ""
     @Published var devices = [[String:String]]()
+    @Published var loginActive = false
+    @Published var safariURL: URL?
+    @Published var email = ""
+    @Published var subscriptionStatus = ""
+    @Published var daysLeft: Int?
+    @Published var deviceLimit: Int?
+    @Published var deviceCount: Int?
+    @Published var telegram = ""
+    @Published var google = false
+    private var loginFlow: Loopback?
     @Published var expiry = ""
     @Published var prices = [UInt32:Int]()
     @Published var messages = [ChatMessage]()
@@ -107,12 +119,13 @@ struct LibraryState: Codable {
         change(&next)
         do { try commit(next) } catch { warning = "Ошибка Keychain" }
     }
-    func install(_ raw: String, official: Bool = false) async throws {
+    func install(_ raw: String, official: Bool = false, partnerHWID: Bool = false) async throws {
         guard inactive else { throw ApiError.invalidInput }
         let text = raw.trimmingCharacters(in:.whitespacesAndNewlines)
         let url = text.lowercased().hasPrefix("https://") ? URL(string:text) : nil
         let data: Data
-        if let url { data = try await ApiClient.shared.fetchSubscriptionBytes(url:url,isOfficial:official) }
+        var usage: Usage?
+        if let url { (data,usage) = try await ApiClient.shared.fetchSubscriptionBytes(url:url,partnerHWID:partnerHWID) }
         else { data = Data(text.utf8) }
         let (items,rejected) = try await Task.detached { try Server.parse(data) }.value
         var next = library
@@ -123,6 +136,8 @@ struct LibraryState: Codable {
             next.servers.removeAll { $0.id == item.id }
             next.servers.append(item)
         }
+        next.usage = usage
+        next.partnerHWID = partnerHWID
         next.source = url
         next.official = official
         if !next.servers.contains(where: { $0.id == next.selected }) { next.selected = items[0].id }
@@ -132,26 +147,53 @@ struct LibraryState: Codable {
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first ?? UIWindow()
     }
-    func login() {
-        let state = UUID().uuidString
-        var url = URLComponents(string:"https://idrug.pw/login")!
-        url.queryItems = ["redirect":"idrugios://auth?state=\(state)","device_id":Vault.installation,
-                          "hwid":Vault.installation,"platform":"ios","device_os":"iOS"].map { URLQueryItem(name:$0.key,value:$0.value) }
-        auth = ASWebAuthenticationSession(url:url.url!,callbackURLScheme:"idrugios") { [weak self] callback, _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.auth = nil
-                guard let callback else { return }
-                let fields = URLComponents(url:callback,resolvingAgainstBaseURL:false)?.queryItems ?? []
-                guard callback.host == "auth", fields.first(where: { $0.name == "state" })?.value == state,
-                      let jwt = fields.first(where: { $0.name == "jwt" })?.value, !jwt.isEmpty
-                else { self.warning = "Сервер не подтвердил вход iOS"; return }
-                self.run { try await self.refresh(jwt) }
-            }
+    func login(safari: Bool = false) {
+        guard !busy, !loginActive else { return }
+        let flow = Loopback()
+        loginActive = true
+        loginFlow = flow
+        flow.onFinish = { [weak self] jwt in
+            guard let self else { return }
+            self.cancelLogin()
+            guard let jwt else { self.warning = "Время входа истекло или локальный возврат недоступен. Повторите вход."; return }
+            self.run { try await self.refresh(jwt) }
         }
-        auth?.presentationContextProvider = self
-        if auth?.start() != true { warning = "Не удалось открыть вход" }
+        do {
+            try flow.start { [weak self,weak flow] url in
+                guard let self, let flow, self.loginFlow === flow else { return }
+                if safari { self.safariURL = url; return }
+                let session = ASWebAuthenticationSession(url:url,callbackURLScheme:"idrug") { [weak self,weak flow] callback,_ in
+                    Task { @MainActor in
+                        guard let self, let flow, self.loginFlow === flow else { return }
+                        if let callback { flow.open(callback) }
+                        if self.loginActive {
+                            self.cancelLogin()
+                            if callback != nil { self.warning = "Не удалось подтвердить возврат от iDrug." }
+                        }
+                    }
+                }
+                self.auth = session
+                session.presentationContextProvider = self
+                if !session.start() { self.cancelLogin(); self.warning = "Откройте вход через Safari." }
+            }
+        } catch { cancelLogin(); warning = "Не удалось подготовить возврат в приложение." }
     }
+
+    func handleURL(_ url: URL) { loginFlow?.open(url) }
+    func cancelLogin() {
+        loginFlow?.cancel()
+        loginFlow = nil
+        auth?.cancel()
+        auth = nil
+        loginActive = false
+        safariURL = nil
+    }
+    func reload() async throws {
+        if let url = library.source {
+            try await install(url.absoluteString,official:library.official,partnerHWID:library.partnerHWID == true)
+        } else if let jwt = Vault.token { try await refresh(jwt) }
+    }
+
     func refresh(_ jwt: String) async throws {
         let root = try await ApiClient.shared.getProfile(token:jwt)
         try Vault.save("jwt",Data(jwt.utf8))
@@ -163,18 +205,33 @@ struct LibraryState: Codable {
             if let days = UInt32(key), days > 0, value >= 0 { prices[days] = value }
         }
         let subscription = root["subscription"] as? [String:Any]
+        subscriptionStatus = subscription?["status"] as? String ?? ""
+        daysLeft = subscription?["days_left"] as? Int
         expiry = subscription?["expires_at"] as? String ?? ""
-        let response = try await ApiClient.shared.getDevices(token:jwt)
-        devices = (response["devices"] as? [[String:Any]] ?? []).compactMap {
-            guard let id = $0["id"] as? String, let name = $0["name"] as? String else { return nil }
-            return ["id":id,"name":name]
-        }
+        var partialError: Error?
+        do { try await loadDevices(jwt) } catch { partialError = error }
         if inactive, let link = subscription?["subscription_url"] as? String, link.hasPrefix("https://"),
            library.official || library.servers.isEmpty { try await install(link,official:true) }
+        if let partialError { throw partialError }
     }
-    func logout() throws {
+    func loadDevices(_ jwt: String) async throws {
+        let response = try await ApiClient.shared.getDevices(token:jwt)
+        deviceLimit = response["limit"] as? Int
+        deviceCount = response["used"] as? Int
+        devices = (response["devices"] as? [[String:Any]] ?? []).compactMap {
+            guard let id = $0["id"] as? String, let name = $0["name"] as? String else { return nil }
+            return ["id":id,"name":name,"os":$0["os"] as? String ?? "","seen":$0["last_used_at"] as? String ?? ""]
+        }
+    }\n    func logout() throws {
         if library.official { manager?.connection.stopVPNTunnel(); try commit(LibraryState()) }
         try Vault.save("jwt",nil)
+        email = ""
+        deviceCount = nil
+        deviceLimit = nil
+        daysLeft = nil
+        google = false
+        telegram = ""
+        subscriptionStatus = ""
         signedIn = false
         prices = [:]
         devices = []

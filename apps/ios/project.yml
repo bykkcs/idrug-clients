@@ -6,14 +6,27 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     TARGETED_DEVICE_FAMILY: "1"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "2"
     BASE_ID: pw.idrug.connections.ios
     GENERATE_INFOPLIST_FILE: YES
 targets:
   iDrug:
     type: application
     platform: iOS
+    info:
+      path: build/App.plist
+      properties:
+        CFBundleDisplayName: iDrug Connections
+        CFBundleURLTypes:
+          - CFBundleURLName: $(BASE_ID).login
+            CFBundleURLSchemes: [idrug]
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationPortraitUpsideDown
     sources:
       - App
       - ../macos/Sources/iDrug/Core/Models.swift
@@ -51,6 +64,7 @@ targets:
     sources:
       - Tests
       - App/Profile.swift
+      - App/Contracts.swift
       - ../macos/Sources/iDrug/Core/Models.swift
       - ../macos/Sources/iDrug/Core/ConfigParser.swift
       - ../macos/Sources/iDrug/Core/SubscriptionParser.swift

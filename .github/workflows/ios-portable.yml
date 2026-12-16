@@ -16,7 +16,7 @@ jobs:
           set -eu
           folder=$RUNNER_TEMP/Subscriptions
           mkdir -p "$folder/Tests/Subscriptions"
-          cp apps/macos/Sources/iDrug/Core/{Models,SubscriptionParser,ConfigParser}.swift apps/ios/App/Profile.swift "$folder/Tests/Subscriptions/"
+          cp apps/macos/Sources/iDrug/Core/{Models,SubscriptionParser,ConfigParser}.swift apps/ios/App/{Profile,Contracts}.swift apps/ios/Tests/ContractsTests.swift "$folder/Tests/Subscriptions/"
           sed -i 's/^import CryptoKit$/import Crypto/' "$folder"/Tests/Subscriptions/*.swift
           sed '/func testNativeRoundTripAndRestart/,/^    }/d' apps/ios/Tests/ParserTests.swift > "$folder/Tests/Subscriptions/ParserTests.swift"
           cd "$folder"

@@ -6,6 +6,11 @@ import pw.idrug.connections.engine.data.network.SubscriptionFetcher
 import pw.idrug.connections.engine.data.network.SubscriptionFetcher.FetchResult
 import pw.idrug.connections.engine.data.network.SubscriptionFailure
 import pw.idrug.connections.engine.data.network.SubscriptionProfileParser
+import pw.idrug.connections.home.StoredProfileGroup
+import pw.idrug.connections.home.groupLocations
+import pw.idrug.connections.storage.IDrugPreferences
+import pw.idrug.connections.util.runCatchingPreservingCancellation
+import java.util.Locale
 import java.net.URI
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -22,7 +27,14 @@ class ConnectionRepository(
     private val smartRoutingRepository: SmartRoutingRepository
 ) {
     private val context = context.applicationContext
-    private val subscriptionRefreshMutex = Mutex()
+    private val externalRefresh = ExternalSubscriptionRefresh(
+        subscriptionAccessMutex, profileStore::loadSubscriptionMetadata
+    ) {
+        val preferences = this.context.getSharedPreferences(IDrugPreferences.ENGINE, Context.MODE_PRIVATE)
+        if (preferences.getBoolean(SubscriptionAutoUpdateScheduler.PREFERENCE_KEY, true)) {
+            preferences.getInt(SubscriptionRefreshPolicy.INTERVAL_KEY, SubscriptionRefreshPolicy.DEFAULT_INTERVAL_HOURS)
+        } else null
+    }
 
     fun profileNames(): List<String> = profileStore.profileNames()
 
@@ -83,7 +95,7 @@ class ConnectionRepository(
         }
     }
 
-    suspend fun syncAccountSubscription(url: String): ImportResult =
+    suspend fun syncAccountSubscription(url: String, automatic: Boolean = false): ImportResult =
         accountSubscriptionSyncMutex.withLock {
             withContext(Dispatchers.IO) {
                 val uri = URI(url)
@@ -100,7 +112,9 @@ class ConnectionRepository(
                 // Only clean up after a complete replacement was committed, so
                 // a failed refresh always preserves every last-known-good set.
                 profileStore.deleteOtherAccountSubscriptions(name)
-                runCatching { smartRoutingRepository.syncIfChanged() }
+                runCatchingPreservingCancellation {
+                    smartRoutingRepository.syncIfChanged(if (automatic) SMART_BACKGROUND_MIN_INTERVAL_MS else 0L)
+                }
                 ImportResult(name, profileStore.loadProfiles(name).size)
             }
         }
@@ -133,23 +147,26 @@ class ConnectionRepository(
             }
         }
 
-    suspend fun refreshSubscription(name: String): ImportResult =
-        subscriptionRefreshMutex.withLock {
-            withContext(Dispatchers.IO) {
-                val metadata = profileStore.loadSubscriptionMetadata(name)
-                    ?: error("Подписка не найдена")
-                require(metadata.source == ProfileSource.EXTERNAL_SUBSCRIPTION) {
-                    "Можно обновить только стороннюю подписку"
-                }
-                saveFetchedSubscription(
-                    url = metadata.url,
-                    source = metadata.source,
-                    existingName = name,
-                    fallbackTitle = metadata.title,
-                    expectedExistingUrl = metadata.url
-                )
-                ImportResult(name, profileStore.loadProfiles(name).size)
-            }
+    suspend fun refreshSubscription(name: String): ImportResult = withContext(Dispatchers.IO) {
+        refreshExternal(name, automatic = false)
+        ImportResult(name, profileStore.loadProfiles(name).size)
+    }
+
+    // Background callers only need to know whether a refresh took place.
+    // Avoid decrypting and decoding the complete profile set just to count it.
+    internal suspend fun refreshSubscriptionIfDue(name: String): Boolean = withContext(Dispatchers.IO) {
+        refreshExternal(name, automatic = true)
+    }
+
+    private suspend fun refreshExternal(name: String, automatic: Boolean): Boolean =
+        externalRefresh.refresh(name, automatic) { metadata ->
+            saveFetchedSubscriptionLocked(
+                url = metadata.url,
+                source = metadata.source,
+                existingName = name,
+                fallbackTitle = metadata.title,
+                expectedExistingUrl = metadata.url
+            )
         }
 
     fun renameSubscription(name: String, title: String) {
@@ -175,16 +192,10 @@ class ConnectionRepository(
 
     fun externalSubscriptionsDueForAutomaticRefresh(
         now: Long = System.currentTimeMillis()
-    ): List<String> = externalSubscriptionNames().filter { name ->
-        val metadata = profileStore.loadSubscriptionMetadata(name) ?: return@filter false
-        SubscriptionRefreshPolicy.isDue(
-            now, metadata.updatedAt, metadata.updateIntervalHours,
-            context.getSharedPreferences(pw.idrug.connections.storage.IDrugPreferences.ENGINE, Context.MODE_PRIVATE)
-                .getInt(SubscriptionRefreshPolicy.INTERVAL_KEY, 1)
-        )
-    }
+    ): List<String> = externalRefresh.due(profileNames(), now)
 
-    suspend fun refreshSmartRouting(): Boolean = smartRoutingRepository.syncIfChanged()
+    suspend fun refreshSmartRouting(minIntervalMillis: Long = 0L): Boolean =
+        smartRoutingRepository.syncIfChanged(minIntervalMillis)
 
     suspend fun prepareSmartRouting(allowNetwork: Boolean = true): Boolean =
         smartRoutingRepository.prepareForConnection(allowNetwork)
@@ -210,23 +221,18 @@ class ConnectionRepository(
     suspend fun updateSystemTrafficRule(rule: SystemTrafficRule, enabled: Boolean) =
         smartRoutingRepository.updateSystemTrafficRule(rule, enabled)
 
-    fun delete(name: String) {
+    suspend fun delete(name: String) {
         if (controller.runningProfileName == name) controller.disconnect()
         profileStore.delete(name)
     }
 
-    fun deleteManual(name: String) {
+    suspend fun deleteManual(name: String) {
         if (controller.runningProfileName == name) controller.disconnect()
         require(profileStore.deleteIfManual(name)) { "Удаление доступно только для ручного подключения" }
     }
 
-    fun updateConfiguration(profileName: String, configuration: ProxyConfiguration): Boolean {
-        val updated = profileStore.updateConfiguration(profileName, configuration)
-        if (updated && profileStore.loadSelectedProfile(profileName)?.id == configuration.id) {
-            profileStore.lastProfileName = profileName
-        }
-        return updated
-    }
+    fun updateConfiguration(profileName: String, configuration: ProxyConfiguration): Boolean =
+        profileStore.updateConfiguration(profileName, configuration)
 
     private suspend fun saveFetchedSubscription(
         url: String,
@@ -280,6 +286,10 @@ class ConnectionRepository(
                     pw.idrug.connections.Application.getLatencyTestCoordinator().cancelAll()
                 }
             }
+            if (existingName != null) {
+                runCatching { profileStore.markSubscriptionRefreshFailed(existingName, url, System.currentTimeMillis()) }
+                    .onFailure { pw.idrug.connections.vpn.logging.IDrugDiagnostics.warn("subscription refresh status could not be persisted") }
+            }
             val retainedCount = existingName
                 ?.let(profileStore::loadProfiles)
                 ?.size
@@ -326,6 +336,17 @@ class ConnectionRepository(
         // Publish immutable resources only after the selected backend accepts
         // the complete revision. Store CAS still decides whether it is current.
         val title = fetched.name?.takeIf(String::isNotBlank) ?: fallbackTitle
+        // A VPN builder's UID list is immutable after establish(). Reapply only when
+        // this subscription changes the current tunnel's effective application list.
+        val command = controller.commandRevision()
+        val activeId = controller.activeConfigurationId
+        val activeKey = if (existingMetadata?.excludedApps != fetched.excludedApps &&
+            activeId != null && controller.runningProfileName == name && controller.state() == ConnectionState.CONNECTED) {
+            groupLocations(listOf(StoredProfileGroup(name, profileStore.loadProfiles(name), null)),
+                null, name, activeId.toString(), Locale.ROOT)
+                .flatMap { it.locations }.firstOrNull { it.connected }?.routingKey
+        } else null
+        val previousRouting = activeKey?.let { profileStore.loadRoutingSettings(it, name) }
         profileStore.pinFullResources(fetched.resources).use {
             fetched.resources?.let(profileStore::saveFullResources)
             profileStore.saveSubscription(
@@ -343,6 +364,7 @@ class ConnectionRepository(
                     announce = fetched.announce,
                     announceUrl = fetched.announceUrl,
                     botUrl = fetched.botUrl,
+                    excludedApps = fetched.excludedApps,
                     source = source,
                     etag = fetched.etag,
                     lastModified = fetched.lastModified,
@@ -352,6 +374,14 @@ class ConnectionRepository(
                 profiles = profiles,
                 expectedRevision = expectedRevision
             )
+        }
+        if (activeKey != null && previousRouting != null && controller.commandRevision() == command) {
+            val routing = profileStore.loadRoutingSettings(activeKey, name)
+            val active = profileStore.loadProfiles(name).firstOrNull { it.id == activeId }
+            if (active != null && routing.toApplicationRoutingSelection() != previousRouting.toApplicationRoutingSelection() &&
+                controller.activeConfigurationId == activeId && controller.runningProfileName == name) {
+                controller.connect(name, active, routing, expectedGeneration = command)
+            }
         }
         return name
     }

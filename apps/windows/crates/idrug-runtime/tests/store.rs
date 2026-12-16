@@ -113,3 +113,33 @@ fn corrupt_primary_recovers_committed_backup() {
     assert_eq!(again.get("theme"), Some(json!("dark")));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn empty_split_list_and_a_stale_id_recover_without_losing_exclusions() {
+    use idrug_runtime::{
+        connection::{plan::SplitMode, NetworkPolicy},
+        preferences,
+    };
+    let path = path();
+    let mut store = Store::load(path.clone(), Arc::new(TestCipher), []).unwrap();
+    let policy = NetworkPolicy {
+        split_mode: SplitMode::Exclude,
+        apps: vec!["Game.exe".into()],
+        ..Default::default()
+    };
+    store
+        .set_many(BTreeMap::from([
+            ("nativeSplitProfiles".into(), json!([])),
+            ("networkPolicy".into(), json!(&policy)),
+            ("activeSplitProfileId".into(), json!("old")),
+        ]))
+        .unwrap();
+    let list = preferences::profiles(&store).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].policy, policy);
+    preferences::save_policy(&mut store, &policy, false).unwrap();
+    let again = Store::load(path.clone(), Arc::new(TestCipher), []).unwrap();
+    assert_eq!(again.get("activeSplitProfileId"), Some(json!("all")));
+    assert_eq!(preferences::profiles(&again).unwrap()[0].policy, policy);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

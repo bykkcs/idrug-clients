@@ -18,7 +18,7 @@ object AmneziaWgConfigSupport {
         var endpoint = false
         var keepalive = false
         fun finishPeer() {
-            if (peer && endpoint && !keepalive) result += "PersistentKeepalive = 25"
+            if (peer && endpoint && !keepalive) result += "PersistentKeepalive = 60"
         }
         raw.lineSequence().forEach { line ->
             val content = line.substringBefore('#').trim()

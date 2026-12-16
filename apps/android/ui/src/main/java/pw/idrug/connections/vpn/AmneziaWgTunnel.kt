@@ -2,6 +2,7 @@ package pw.idrug.connections.vpn
 
 import android.content.Context
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import org.amnezia.awg.GoBackend
 import org.amnezia.awg.util.SharedLibraryLoader
 import java.util.concurrent.Executors
@@ -10,6 +11,8 @@ import java.util.concurrent.Executors
 internal class AmneziaWgTunnel(context: Context) {
     @Volatile
     private var handle: Int = -1
+    @Volatile private var cachedTrafficAtMillis: Long = 0L
+    @Volatile private var cachedTraffic: Pair<Long, Long> = 0L to 0L
     private val networkExecutor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "idrug-awg-network").apply { isDaemon = true }
     }
@@ -56,6 +59,8 @@ internal class AmneziaWgTunnel(context: Context) {
     fun stop() {
         val active = handle
         handle = -1
+        cachedTrafficAtMillis = 0L
+        cachedTraffic = 0L to 0L
         if (active >= 0) GoBackend.awgTurnOff(active)
         AwgNetworkBridge.clear()
         networkExecutor.shutdown()
@@ -78,7 +83,11 @@ internal class AmneziaWgTunnel(context: Context) {
     fun traffic(): Pair<Long, Long> {
         val active = handle
         if (active < 0) return 0L to 0L
-        val config = GoBackend.awgGetConfig(active) ?: return 0L to 0L
+        val now = SystemClock.elapsedRealtime()
+        if (cachedTrafficAtMillis != 0L && now - cachedTrafficAtMillis < 2_000L) {
+            return cachedTraffic
+        }
+        val config = GoBackend.awgGetConfig(active) ?: return cachedTraffic
         var received = 0L
         var transmitted = 0L
         config.lineSequence().forEach { line ->
@@ -87,6 +96,9 @@ internal class AmneziaWgTunnel(context: Context) {
                 line.startsWith("tx_bytes=") -> transmitted += line.substringAfter('=').toLongOrNull() ?: 0L
             }
         }
-        return received to transmitted
+        return (received to transmitted).also {
+            cachedTraffic = it
+            cachedTrafficAtMillis = now
+        }
     }
 }

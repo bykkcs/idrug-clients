@@ -49,7 +49,7 @@ class Application : android.app.Application() {
     private lateinit var connectionRepository: ConnectionRepository
     private lateinit var accountRepository: AccountRepository
     private lateinit var latencyTestCoordinator: LatencyTestCoordinator
-    private lateinit var autoFailoverCoordinator: pw.idrug.connections.connection.AutoFailoverCoordinator
+    private lateinit var connectionHealthMonitor: pw.idrug.connections.connection.ConnectionHealthMonitor
 
     override fun onCreate() {
         super.onCreate()
@@ -96,9 +96,8 @@ class Application : android.app.Application() {
         )
         accountRepository = AccountRepository(this, httpClient)
         latencyTestCoordinator = LatencyTestCoordinator(this)
-        autoFailoverCoordinator = pw.idrug.connections.connection.AutoFailoverCoordinator(
+        connectionHealthMonitor = pw.idrug.connections.connection.ConnectionHealthMonitor(
             this,
-            connectionRepository,
             connectionController
         ).also { it.start() }
         NotificationChannels.create(this)
@@ -111,7 +110,7 @@ class Application : android.app.Application() {
         )
         coroutineScope.launch(Dispatchers.IO) {
             runCatchingPreservingCancellation {
-                connectionRepository.refreshSmartRouting()
+                connectionRepository.refreshSmartRouting(minIntervalMillis = 6 * 3_600_000L)
             }.onFailure {
                 DiagnosticJournal.record(DiagnosticEventCode.ROUTING_FAILURE, DiagnosticSeverity.WARNING, it)
             }
@@ -127,7 +126,7 @@ class Application : android.app.Application() {
 
     override fun onTerminate() {
         latencyTestCoordinator.close()
-        autoFailoverCoordinator.close()
+        connectionHealthMonitor.close()
         coroutineScope.cancel()
         super.onTerminate()
     }
@@ -153,6 +152,7 @@ class Application : android.app.Application() {
         fun getConnectionRepository(): ConnectionRepository = get().connectionRepository
         fun getAccountRepository(): AccountRepository = get().accountRepository
         fun getLatencyTestCoordinator(): LatencyTestCoordinator = get().latencyTestCoordinator
+        fun requestConnectionHealthCheck() = get().connectionHealthMonitor.requestHealthCheck()
     }
 
     init {

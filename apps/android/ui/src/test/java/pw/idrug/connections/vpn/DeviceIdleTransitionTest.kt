@@ -37,4 +37,17 @@ class DeviceIdleTransitionTest {
         assertTrue(state.update(false, false))
         assertFalse(state.update(false, false))
     }
+
+    @Test fun enteringEitherIdleModeImmediatelyPausesProbesOncePerSleep() {
+        var paused = 0
+        val state = DeviceIdleTransition(false) { paused++ }
+        assertFalse(state.update(false, true))
+        assertFalse(state.update(true, true))
+        assertFalse(state.update(true, false))
+        org.junit.Assert.assertEquals(1, paused)
+        assertTrue(state.update(false))
+        assertFalse(state.update(true))
+        assertFalse(state.update(true))
+        org.junit.Assert.assertEquals(2, paused)
+    }
 }

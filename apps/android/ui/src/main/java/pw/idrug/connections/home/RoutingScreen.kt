@@ -70,7 +70,6 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -100,7 +99,6 @@ import pw.idrug.connections.R
 import pw.idrug.connections.connection.AppRoutingMode
 import pw.idrug.connections.connection.GLOBAL_APP_ROUTING_KEY
 import pw.idrug.connections.connection.WebsiteRoutingMode
-import pw.idrug.connections.connection.usesServerManagedRouting
 import pw.idrug.connections.ui.components.IDrugEmptyState
 import pw.idrug.connections.ui.components.IDrugErrorState
 import pw.idrug.connections.ui.components.IDrugLeadingIconContainer
@@ -117,6 +115,7 @@ internal fun shouldStackWebsiteRoutingOptions(
 @Composable
 fun RoutingScreen(
     state: HomeUiState,
+    onShowSystem: (Boolean) -> Unit,
     onMode: (AppRoutingMode) -> Unit,
     onSearch: (String) -> Unit,
     onSelectedFilter: (Boolean) -> Unit,
@@ -133,16 +132,17 @@ fun RoutingScreen(
         editor?.apps,
         editor?.selectedPackages,
         editor?.searchQuery,
-        editor?.showSelectedOnly
+        editor?.showSelectedOnly, editor?.showSystem, editor?.mode, editor?.subscriptionPackages
     ) {
-        editor?.visibleApps.orEmpty()
+        val apps = editor?.visibleApps.orEmpty()
+        if (editor?.mode == AppRoutingMode.SUBSCRIPTION)
+            apps.sortedByDescending { it.packageName in editor.subscriptionPackages.orEmpty() }
+        else apps
     }
-    val serverManagedRouting = state.selectedLocation
-        ?.selectedVariant
-        ?.configuration
-        ?.usesServerManagedRouting() == true
-    val showSave = editor?.locationId == GLOBAL_APP_ROUTING_KEY
+    val fullConfiguration = state.selectedLocation?.selectedVariant?.configuration?.takeIf { it.fullProfile?.hasRoutingRules == true }
+    val showSave = editor?.locationId == GLOBAL_APP_ROUTING_KEY && editor.mode != AppRoutingMode.SUBSCRIPTION
     val readyEditor = editor?.takeUnless { it.loading && it.apps.isEmpty() }
+    val subscriptionAvailable = readyEditor?.let { it.subscriptionPackages != null || it.extraExclusions.isNotEmpty() } == true
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val screenMargin = if (maxWidth >= 600.dp) IDrugSpacing.lg else IDrugSpacing.md
@@ -192,8 +192,11 @@ fun RoutingScreen(
                     if (editor != null) {
                         item(key = "website-routing-mode") {
                             WebsiteRoutingPicker(
-                                mode = state.settings.websiteRoutingMode,
-                                serverManaged = serverManagedRouting,
+                                mode = when {
+                                    fullConfiguration == null -> state.settings.websiteRoutingMode
+                                    else -> WebsiteRoutingMode.GLOBAL
+                                },
+                                serverManaged = fullConfiguration != null,
                                 enabled = !editor.saving,
                                 onMode = onWebsiteRoutingMode,
                                 modifier = Modifier.padding(bottom = IDrugSpacing.lg)
@@ -204,8 +207,10 @@ fun RoutingScreen(
                     if (readyEditor != null) {
                         item(key = "routing-mode") {
                             RoutingModePicker(
-                                mode = readyEditor.mode,
-                                enabled = !readyEditor.loading,
+                                mode = if (readyEditor.mode == AppRoutingMode.SUBSCRIPTION && !subscriptionAvailable)
+                                    AppRoutingMode.ALL else readyEditor.mode,
+                                subscriptionAvailable = subscriptionAvailable,
+                                enabled = !readyEditor.loading && !readyEditor.saving,
                                 onMode = onMode,
                                 modifier = Modifier.padding(bottom = IDrugSpacing.lg)
                             )
@@ -239,22 +244,24 @@ fun RoutingScreen(
                                 }
                             }
 
-                            if (readyEditor.mode != AppRoutingMode.ALL) {
+                            if (readyEditor.mode == AppRoutingMode.ONLY_SELECTED ||
+                                readyEditor.mode == AppRoutingMode.EXCEPT_SELECTED ||
+                                (readyEditor.mode == AppRoutingMode.SUBSCRIPTION && subscriptionAvailable)) {
                                 item(key = "routing-search") {
                                     ApplicationSearchField(
                                         query = readyEditor.searchQuery,
-                                        enabled = !readyEditor.loading,
+                                        enabled = !readyEditor.loading && !readyEditor.saving,
                                         onSearch = onSearch,
                                         modifier = Modifier.padding(bottom = IDrugSpacing.xs)
                                     )
                                 }
                                 item(key = "routing-list-controls") {
                                     RoutingListControls(
-                                        selectedCount = readyEditor.selectedPackages.size,
+                                        selectedCount = readyEditor.apps.count { it.packageName in readyEditor.selectedPackages },
                                         showSelectedOnly = readyEditor.showSelectedOnly,
                                         visibleApps = visibleApps,
                                         selectedPackages = readyEditor.selectedPackages,
-                                        enabled = !readyEditor.loading,
+                                        enabled = !readyEditor.loading && !readyEditor.saving,
                                         onSelectedFilter = onSelectedFilter,
                                         onClear = onClear,
                                         onPreset = onPreset,
@@ -263,12 +270,9 @@ fun RoutingScreen(
                                     )
                                 }
                                 item(key = "routing-system-apps-note") {
-                                    Text(
-                                        text = stringResource(R.string.routing_system_apps_hidden),
-                                        modifier = Modifier.padding(bottom = IDrugSpacing.sm),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    FilterChip(selected = readyEditor.showSystem,
+                                        onClick = { onShowSystem(!readyEditor.showSystem) },
+                                        label = { Text(stringResource(R.string.routing_show_system)) })
                                 }
 
                                 if (visibleApps.isEmpty()) {
@@ -293,9 +297,10 @@ fun RoutingScreen(
                                         ApplicationRouteRow(
                                             app = app,
                                             selected = app.packageName in readyEditor.selectedPackages,
+                                            source = readyEditor.exclusionSource(app.packageName),
                                             recommended = readyEditor.mode == AppRoutingMode.EXCEPT_SELECTED &&
                                                 AppBypassRecommendations.isRecommended(app.packageName),
-                                            enabled = !readyEditor.loading,
+                                            enabled = !readyEditor.loading && !readyEditor.saving,
                                             shape = routingRowShape(index, itemCount),
                                             showDivider = index < itemCount - 1,
                                             onClick = { onToggleApp(app.packageName) }
@@ -507,6 +512,7 @@ private fun WebsiteRoutingPicker(
                 }
             }
         }
+        if (serverManaged) return@Column
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val stackOptions = shouldStackWebsiteRoutingOptions(
                 availableWidthDp = maxWidth.value.toInt(),
@@ -516,8 +522,8 @@ private fun WebsiteRoutingPicker(
                 RoutingChoiceRows(
                     options = WebsiteRoutingMode.entries,
                     selected = mode,
-                    enabled = enabled && !serverManaged,
-                    title = { websiteRoutingModeTitle(it) },
+                    enabled = enabled,
+                    title = { websiteRoutingModeTitle(it, serverManaged) },
                     onSelect = onMode
                 )
             } else {
@@ -532,14 +538,14 @@ private fun WebsiteRoutingPicker(
                                 index = index,
                                 count = WebsiteRoutingMode.entries.size
                             ),
-                            enabled = enabled && !serverManaged,
+                            enabled = enabled,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = IDrugSize.touchTarget),
                             icon = {}
                         ) {
                             Text(
-                                text = websiteRoutingModeTitle(option),
+                                text = websiteRoutingModeTitle(option, serverManaged),
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -548,14 +554,14 @@ private fun WebsiteRoutingPicker(
                 }
             }
         }
-        RoutingChoiceSupport(websiteRoutingModeSupport(mode))
+        if (!serverManaged || mode == WebsiteRoutingMode.SMART) RoutingChoiceSupport(websiteRoutingModeSupport(mode))
     }
 }
 
 @Composable
-private fun websiteRoutingModeTitle(option: WebsiteRoutingMode): String = when (option) {
+private fun websiteRoutingModeTitle(option: WebsiteRoutingMode, fullProfile: Boolean): String = when (option) {
     WebsiteRoutingMode.SMART -> stringResource(R.string.settings_proxy_rule)
-    WebsiteRoutingMode.GLOBAL -> stringResource(R.string.settings_proxy_global)
+    WebsiteRoutingMode.GLOBAL -> stringResource(if (fullProfile) R.string.routing_profile_rules else R.string.settings_proxy_global)
 }
 
 @Composable
@@ -567,6 +573,7 @@ private fun websiteRoutingModeSupport(option: WebsiteRoutingMode): String = when
 @Composable
 private fun RoutingModePicker(
     mode: AppRoutingMode,
+    subscriptionAvailable: Boolean,
     enabled: Boolean,
     onMode: (AppRoutingMode) -> Unit,
     modifier: Modifier = Modifier
@@ -579,7 +586,7 @@ private fun RoutingModePicker(
             title = stringResource(R.string.routing_mode)
         )
         RoutingChoiceRows(
-            options = AppRoutingMode.entries,
+            options = AppRoutingMode.entries.filter { it != AppRoutingMode.SUBSCRIPTION || subscriptionAvailable },
             selected = mode,
             enabled = enabled,
             title = { routingModeTitle(it) },
@@ -591,6 +598,7 @@ private fun RoutingModePicker(
 
 @Composable
 private fun routingModeTitle(option: AppRoutingMode): String = when (option) {
+    AppRoutingMode.SUBSCRIPTION -> stringResource(R.string.routing_mode_subscription)
     AppRoutingMode.ALL -> stringResource(R.string.routing_mode_all)
     AppRoutingMode.ONLY_SELECTED -> stringResource(R.string.routing_mode_only)
     AppRoutingMode.EXCEPT_SELECTED -> stringResource(R.string.routing_mode_except)
@@ -598,6 +606,7 @@ private fun routingModeTitle(option: AppRoutingMode): String = when (option) {
 
 @Composable
 private fun routingModeSupport(option: AppRoutingMode): String = when (option) {
+    AppRoutingMode.SUBSCRIPTION -> stringResource(R.string.routing_mode_subscription_support)
     AppRoutingMode.ALL -> stringResource(R.string.routing_mode_all_support)
     AppRoutingMode.ONLY_SELECTED -> stringResource(R.string.routing_mode_only_support)
     AppRoutingMode.EXCEPT_SELECTED -> stringResource(R.string.routing_mode_except_support)
@@ -830,6 +839,7 @@ private fun RoutingListControls(
 private fun ApplicationRouteRow(
     app: InstalledAppModel,
     selected: Boolean,
+    source: ExclusionSource?,
     recommended: Boolean,
     enabled: Boolean,
     shape: Shape,
@@ -839,19 +849,21 @@ private fun ApplicationRouteRow(
     val iconBitmap = remember(app.icon) { app.icon?.asImageBitmap() }
     val effectsSpec = MaterialTheme.motionScheme.fastEffectsSpec<androidx.compose.ui.graphics.Color>()
     val containerColor by animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.secondaryContainer
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerHigh
+        targetValue = when {
+            source == ExclusionSource.SUBSCRIPTION -> MaterialTheme.colorScheme.tertiaryContainer
+            source == ExclusionSource.MANUAL -> MaterialTheme.colorScheme.primaryContainer
+            selected -> MaterialTheme.colorScheme.secondaryContainer
+            else -> MaterialTheme.colorScheme.surfaceContainerHigh
         },
         animationSpec = effectsSpec,
         label = "application-route-container"
     )
     val contentColor by animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.onSecondaryContainer
-        } else {
-            MaterialTheme.colorScheme.onSurface
+        targetValue = when {
+            source == ExclusionSource.SUBSCRIPTION -> MaterialTheme.colorScheme.onTertiaryContainer
+            source == ExclusionSource.MANUAL -> MaterialTheme.colorScheme.onPrimaryContainer
+            selected -> MaterialTheme.colorScheme.onSecondaryContainer
+            else -> MaterialTheme.colorScheme.onSurface
         },
         animationSpec = effectsSpec,
         label = "application-route-content"
@@ -925,7 +937,15 @@ private fun ApplicationRouteRow(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (recommended) RecommendationBadge()
+                        if (recommended && source == null) RecommendationBadge()
+                    }
+                    if (source != null) {
+                        Text(
+                            text = stringResource(if (source == ExclusionSource.SUBSCRIPTION)
+                                R.string.routing_excluded_subscription else R.string.routing_excluded_manual),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = contentColor
+                        )
                     }
                 }
                 Checkbox(

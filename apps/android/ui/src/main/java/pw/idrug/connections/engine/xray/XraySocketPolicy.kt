@@ -8,12 +8,11 @@ import kotlinx.serialization.json.intOrNull
 
 /** Socket timers, not HTTP/2 or transport-level ping timers. Units follow pinned Xray. */
 internal object XraySocketPolicy {
-    // Five minutes of silence can outlive a mobile NAT mapping while Android
-    // still advertises the same Network. Keep idle transports reachable and
-    // let the existing TCP_USER_TIMEOUT retire unresponsive sockets.
-    private const val KEEPALIVE_IDLE_SECONDS = 30
-    private const val KEEPALIVE_INTERVAL_SECONDS = 10
-    private const val USER_TIMEOUT_MILLIS = 12_000
+    // Two-minute keepalive idle lets cellular radios enter RRC_IDLE between bursts
+    // while still staying safely under mobile/Wi-Fi NAT TCP session timeouts (3-15 min).
+    private const val KEEPALIVE_IDLE_SECONDS = 120
+    private const val KEEPALIVE_INTERVAL_SECONDS = 30
+    private const val USER_TIMEOUT_MILLIS = 20_000
     private val tcpProtocols = setOf("vless", "trojan", "socks", "shadowsocks", "freedom")
 
     fun apply(outbound: JsonObject): JsonObject {

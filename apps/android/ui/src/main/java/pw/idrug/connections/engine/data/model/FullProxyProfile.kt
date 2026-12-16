@@ -10,6 +10,7 @@ data class FullProxyProfile(
     val xray: JsonObject,
     val resourcesId: String? = null
 ) {
+    val hasRoutingRules: Boolean get() = ((xray["routing"] as? JsonObject)?.get("rules") as? JsonArray)?.isNotEmpty() == true
     val automatic: Boolean get() = (xray["routing"] as? JsonObject)
         ?.get("balancers")?.let { it is JsonArray && it.isNotEmpty() } == true
     val description: String? get() = (xray["meta"] as? JsonObject)

@@ -1,11 +1,43 @@
-# Pixel battery profiling
+# Android power profiling
+
+## Two snapshots without a statistics reset
+
+Use `android_power_window.py` on a physical Android device with iDrug connected.
+It reads the app's Android counters at the endpoints only. No polling, radio
+changes, new connections or global statistics reset occur during the window.
+The Pixel harness below resets system battery statistics.
+
+Run the following commands from `android/`. In WSL with the Windows USB driver,
+set `ADB=/mnt/c/android/platform-tools/adb.exe` in the environment if needed.
+
+```bash
+mkdir -p build/reports/battery
+python3 scripts/android_power_window.py --begin build/reports/battery/idle150.json
+# Unplug USB. Leave the screen off on cellular for 30 minutes. Reconnect USB.
+python3 scripts/android_power_window.py --finish build/reports/battery/idle150.json
+```
+
+Record the output separately for idle and a repeatable transfer of fixed size.
+Use a fresh filename for each run. Keep the device, signal, protocol, server
+and workload comparable across versions. Check LTE on the device. Mobile
+counters include all cellular generations and Android may attribute forwarded
+VPN traffic to its originating apps.
+
+Compare **CPU milliseconds per hour on battery** and **packets per hour**.
+Use `screen_off_ms` and Wi-Fi counters to spot non-comparable idle runs.
+The two PSS readings are snapshots in KiB. They cannot establish peak RAM,
+a memory leak or modem power. A missing counter means unavailable. A process
+change, a battery statistics reset or no time off charger invalidates a run.
+For a regression test of the parser, run `python3 scripts/test_android_power_window.py`.
+
+## Pixel battery profiling
 
 The harness supports two reproducible protocols for a signed, non-debuggable
 release on a physical Google Pixel. Reports are written only to
 `build/reports/battery/<RUN_ID>/`; the ADB address is never stored and the
 stable device identifier is stored only as SHA-256.
 
-## Cellular protocol (recommended)
+### Pixel cellular protocol
 
 This removes wireless ADB and Wi-Fi from the actual measurement window.
 
@@ -39,7 +71,7 @@ Use `--scenario disconnected` at begin to profile without any active VPN.
 the scenario, and turns the screen off. `--finish` captures final batterystats,
 battery/current/thermal, CPU/proc information, and available app threads.
 
-## Sampled protocol
+### Sampled protocol
 
 ```bash
 scripts/profile-pixel-battery.sh \
@@ -55,7 +87,7 @@ for repeatable Wi-Fi idle checks, but wireless ADB and Wi-Fi remain active, so
 it cannot measure a cellular-only Samsung modem path. Use the detached protocol
 for cellular power work.
 
-## Scenario checks
+### Scenario checks
 
 - `connected` requires the app's `IDrugVpnService` to be running as a
   foreground service, an active Android VPN network, and an UP VPN interface.
@@ -70,7 +102,7 @@ scripts/profile-pixel-battery.sh --begin --scenario connected --dry-run
 scripts/profile-pixel-battery.sh --finish 20260714T120000Z --dry-run
 ```
 
-## Limits and privacy
+### Limits and privacy
 
 - `dumpsys batterystats --reset` clears global device battery history.
 - `current_now` is instantaneous; its sign and exact units are device-defined.
@@ -83,7 +115,7 @@ scripts/profile-pixel-battery.sh --finish 20260714T120000Z --dry-run
 - Compare runs only with the same release, scenario, duration, radio signal,
   battery state, and thermal conditions.
 
-## 2.0.73 comparison matrix
+### 2.0.73 comparison matrix
 
 Use paired runs on the same phone and server, repeated at least three times per
 scenario. Record the subscription interval, low-battery deferral, failover and

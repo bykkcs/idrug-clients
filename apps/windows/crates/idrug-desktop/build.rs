@@ -1,7 +1,58 @@
 use std::{path::PathBuf, process::Command};
+// Use the very same 32px frame as Explorer and the tray. The bundled
+// ICO contains uncompressed bottom-up BGRA bitmaps. Convert at build time
+// so the GUI need not keep a second image decoder or a large icon in RAM.
+fn window_icon() -> Vec<u8> {
+    let ico = include_bytes!("../../assets/icons/idrug.ico");
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let entry = ico[6..6 + 16 * count]
+        .chunks_exact(16)
+        .find(|f| f[0..2] == [32, 32] && f[6..8] == [32, 0])
+        .expect("32-bit 32px icon frame");
+    let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+    let frame = &ico[offset..];
+    assert_eq!(frame[..4], 40u32.to_le_bytes());
+    assert_eq!(frame[16..20], 0u32.to_le_bytes());
+    let mut rgba = Vec::with_capacity(4096);
+    for row in frame[40..40 + 4096].chunks_exact(128).rev() {
+        for p in row.chunks_exact(4) {
+            rgba.extend([p[2], p[1], p[0], p[3]]);
+        }
+    }
+    rgba
+}
+
 fn main() {
+    std::fs::write(
+        PathBuf::from(std::env::var_os("OUT_DIR").expect("build output")).join("window.rgba"),
+        window_icon(),
+    )
+    .expect("write native window icon");
     println!("cargo:rerun-if-changed=../../packaging/windows.manifest");
     println!("cargo:rerun-if-changed=../../assets/icons/idrug.ico");
+    let flags = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/flags");
+    println!("cargo:rerun-if-changed=../../assets/flags");
+    let mut paths: Vec<_> = std::fs::read_dir(flags)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    paths.sort();
+    let mut table = String::from("match code {");
+    for path in paths
+        .iter()
+        .filter(|p| p.extension().is_some_and(|ext| ext == "svg"))
+    {
+        let code = path.file_stem().unwrap().to_str().unwrap();
+        table.push_str(&format!(
+            "{code:?} => Some(include_bytes!({path:?}).as_slice()),"
+        ));
+    }
+    table.push_str("_ => None }");
+    std::fs::write(
+        PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("flags.rs"),
+        table,
+    )
+    .unwrap();
     let target = std::env::var("TARGET").unwrap_or_default();
     if !target.contains("windows-gnu") {
         return;

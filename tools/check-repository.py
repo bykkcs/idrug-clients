@@ -9,9 +9,9 @@ ROOT = Path(__file__).resolve().parents[1]
 errors = []
 apps = json.loads((ROOT / 'apps/manifest.json').read_text())['apps']
 seen = set()
-required = ('README.md', 'AGENTS.md', 'docs/BUILD.md', 'docs/RELEASE.md')
+required = ('README.md', 'docs/BUILD.md', 'docs/RELEASE.md')
 sections = ('## Статус', '## Сборка', '## Выпуск', '## Структура', '## Документация')
-docs = [ROOT / f for f in ('README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'AGENTS.md')]
+docs = [ROOT / f for f in ('README.md', 'CONTRIBUTING.md', 'SECURITY.md')]
 docs += list((ROOT / 'docs').glob('*.md'))
 for app in apps:
     slug = app['id']

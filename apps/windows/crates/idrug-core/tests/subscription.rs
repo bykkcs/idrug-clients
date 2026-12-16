@@ -46,37 +46,12 @@ fn xhttp_extra_survives_without_flattening() {
     );
 }
 #[test]
-fn mixed_base64_subscription_preserves_awg_and_vless() {
-    let awg_uri = format!("amneziawg://{}#Game", URL_SAFE_NO_PAD.encode(awg()));
-    let body = format!("{}\n{awg_uri}\nbroken", uri("xhttp"));
-    let parsed = parse_subscription(STANDARD.encode(body).as_bytes()).unwrap();
-    assert_eq!(parsed.profiles.len(), 2);
-    assert_eq!(parsed.rejected, 1);
-    assert!(matches!(parsed.profiles[1], Profile::Awg(_)));
-}
-#[test]
-fn awg_json_ini_and_uri_keep_extended_parameters() {
-    let ini = awg();
-    let parsed = parse_awg_ini(&ini, "Game").unwrap();
-    assert!(parsed.backend_ini().contains("I1 = <b 0x1234>"));
-    let body = json!({"type":"amneziawg","servers":[{"name":"Game","config":ini}]}).to_string();
-    assert_eq!(
-        parse_subscription(body.as_bytes()).unwrap().profiles.len(),
-        1
-    );
-    let uri = format!("amneziawg://{}#Game", URL_SAFE_NO_PAD.encode(awg()));
-    assert_eq!(parse_awg_uri(&uri).unwrap().port, 443);
-}
-#[test]
-fn awg_rejects_commands_duplicates_missing_keys_and_bad_addresses() {
-    for config in [
-        format!("{}\nPostUp = powershell.exe", awg()),
-        awg().replace("Jc = 4", "Jc = 4\nJc = 5"),
-        awg().replace("DNS = 1.1.1.1", "DNS = example.com"),
-        awg().replace("10.66.0.2/32", "10.66.0.2/99"),
-    ] {
-        assert!(parse_awg_ini(&config, "x").is_err());
-    }
+fn retired_profiles_are_rejected_without_losing_valid_entries() {
+    let old = format!("amneziawg://{}", URL_SAFE_NO_PAD.encode(awg()));
+    let body = format!("{}\n{old}", uri("xhttp"));
+    let batch = parse_subscription(STANDARD.encode(body).as_bytes()).unwrap();
+    assert_eq!((batch.profiles.len(), batch.rejected), (1, 1));
+    assert!(parse_subscription(awg().as_bytes()).is_err());
 }
 #[test]
 fn full_json_array_does_not_become_individual_outbounds() {
@@ -86,9 +61,7 @@ fn full_json_array_does_not_become_individual_outbounds() {
     document["outbounds"].as_array_mut().unwrap().push(second);
     let parsed = parse_subscription(json!([document]).to_string().as_bytes()).unwrap();
     assert_eq!(parsed.profiles.len(), 1);
-    let Profile::Json(p) = &parsed.profiles[0] else {
-        panic!("wrong profile kind")
-    };
+    let Profile::Json(p) = &parsed.profiles[0];
     assert_eq!(p.summary().endpoint_count, 2);
 }
 #[test]
@@ -106,11 +79,9 @@ fn rejects_missing_reality_material_and_duplicate_uri_keys() {
     );
 }
 #[test]
-fn uri_credentials_and_awg_keys_are_not_in_debug_output() {
+fn uri_credentials_are_not_in_debug_output() {
     let p = parse_vless(&uri("xhttp")).unwrap();
     assert!(!format!("{p:?}").contains("11111111-1111"));
-    let p = parse_awg_ini(&awg(), "game").unwrap();
-    assert!(!format!("{p:?}").contains("AQEBAQE"));
 }
 
 #[test]
@@ -146,9 +117,7 @@ fn shared_full_profile_envelope_retains_resources_and_complete_documents() {
     let body = serde_json::json!({"type":"idrug-full-profiles","version":1,"resources":{"domain":{"ru":["domain:example.ru"]},"ip":{"ru":["203.0.113.0/24"]}},"profiles":[{"remarks":"Automatic","outbounds":[{"tag":"p","protocol":"socks","settings":{"servers":[{"address":"example.com","port":1080}]}}],"routing":{"rules":[{"type":"field","domain":["geosite:ru"],"outboundTag":"p"}]}}]});
     let batch =
         idrug_core::subscription::parse_subscription(&serde_json::to_vec(&body).unwrap()).unwrap();
-    let idrug_core::subscription::Profile::Json(profile) = &batch.profiles[0] else {
-        panic!("JSON expected")
-    };
+    let idrug_core::subscription::Profile::Json(profile) = &batch.profiles[0];
     assert_eq!(
         profile.backend_resources().unwrap()["domain"]["ru"][0],
         "domain:example.ru"
@@ -157,4 +126,78 @@ fn shared_full_profile_envelope_retains_resources_and_complete_documents() {
         profile.backend_document()["routing"]["rules"][0]["domain"][0],
         "geosite:ru"
     );
+}
+
+#[test]
+fn hy2_both_schemes_keep_order_and_auth_without_insecure_tls() {
+    let lines = "hy2://id:p%40ss%3Aword@vpn.example.test/?sni=edge.example.test&insecure=0#First\nHYSTERIA2://token%40secret@vpn2.example.test:8443#Second";
+    let batch = parse_subscription(STANDARD.encode(lines).as_bytes()).unwrap();
+    assert_eq!((batch.profiles.len(), batch.rejected), (2, 0));
+    for (index, (host, port, auth, sni, label)) in [
+        (
+            "vpn.example.test",
+            443,
+            "id:p@ss:word",
+            "edge.example.test",
+            "First",
+        ),
+        (
+            "vpn2.example.test",
+            8443,
+            "token@secret",
+            "vpn2.example.test",
+            "Second",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Profile::Json(p) = &batch.profiles[index];
+        assert_eq!(p.primary_endpoint(), Some((host.to_owned(), port)));
+        assert_eq!(p.summary().name, label);
+        let outbound = &p.backend_document()["outbounds"][0];
+        assert_eq!(outbound["protocol"], "hysteria");
+        assert_eq!(outbound["settings"]["version"], 2);
+        let stream = &outbound["streamSettings"];
+        assert_eq!(stream["network"], "hysteria");
+        assert_eq!(stream["security"], "tls");
+        assert_eq!(stream["tlsSettings"], json!({"serverName":sni}));
+        assert_eq!(stream["hysteriaSettings"], json!({"version":2,"auth":auth}));
+        assert!(!format!("{p:?}").contains(auth));
+    }
+}
+
+#[test]
+fn unsupported_transport_and_tls_options_are_never_silently_removed() {
+    for opts in [
+        "insecure=1",
+        "allowInsecure=true",
+        "ALLOWINSECURE=1",
+        "security=none",
+        "pinSHA256=abc",
+        "obfs=salamander",
+        "ech=config",
+        "sni=host&sni=other",
+        "sni=bad%0Aname",
+        "sni=",
+    ] {
+        assert!(
+            parse_proxy_uri(&format!("hy2://pw@vpn.example.test/?{opts}")).is_err(),
+            "{opts}"
+        );
+    }
+    for raw in [
+        "hy2://a%0Ab@vpn.example.test",
+        "hy2://a@vpn.example.test:0",
+        "hy2://a@vpn.example.test:123,5000-6000/",
+        "hysteria2://pw@host.invalid/unknown",
+    ] {
+        assert!(parse_proxy_uri(raw).is_err());
+    }
+    for key in ["allowInsecure", "insecure", "InSecure", "skip-cert-verify"] {
+        assert!(parse_vless(
+            &uri("ws").replace("security=tls", &format!("security=tls&{key}=true"))
+        )
+        .is_err());
+    }
 }

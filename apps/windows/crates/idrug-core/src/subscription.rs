@@ -5,10 +5,7 @@ use base64::{
 };
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 use url::Url;
 
@@ -22,35 +19,13 @@ pub enum SubscriptionError {
     Unsupported,
 }
 
-#[derive(Clone)]
-pub struct AwgProfile {
-    pub name: String,
-    pub host: String,
-    pub port: u16,
-    ini: String,
-}
-impl AwgProfile {
-    pub fn backend_ini(&self) -> &str {
-        &self.ini
-    }
-}
-impl fmt::Debug for AwgProfile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AwgProfile")
-            .field("ini", &"[redacted]")
-            .finish()
-    }
-}
-
 #[derive(Clone, Debug)]
 pub enum Profile {
     Json(ImportedProfile),
-    Awg(AwgProfile),
 }
 impl Profile {
     pub fn primary_endpoint(&self) -> Option<(String, u16)> {
         match self {
-            Profile::Awg(awg) => Some((awg.host.clone(), awg.port)),
             Profile::Json(json) => json.primary_endpoint(),
         }
     }
@@ -72,12 +47,6 @@ pub fn parse_subscription(bytes: &[u8]) -> Result<Batch, SubscriptionError> {
     if raw.is_empty() {
         return Err(SubscriptionError::Invalid);
     }
-    if raw.starts_with("[Interface]") || raw.starts_with("[Device]") {
-        return Ok(Batch {
-            profiles: vec![Profile::Awg(parse_awg_ini(raw, "AmneziaWG")?)],
-            rejected: 0,
-        });
-    }
     let decoded;
     let body = if !raw.starts_with(['{', '[']) && !raw.contains("://") {
         decoded = decode64(raw)
@@ -92,20 +61,20 @@ pub fn parse_subscription(bytes: &[u8]) -> Result<Batch, SubscriptionError> {
         rejected: 0,
     };
     if body.starts_with(['{', '[']) {
-        let root: Value = serde_json::from_str(body).map_err(|_| SubscriptionError::Invalid)?;
+        let mut root: Value = serde_json::from_str(body).map_err(|_| SubscriptionError::Invalid)?;
         let resources = if root["type"] == "idrug-full-profiles" {
             if root["version"] != 1 || !root["resources"].is_object() {
                 return Err(SubscriptionError::Invalid);
             }
-            Some(std::sync::Arc::new(root["resources"].clone()))
+            Some(std::sync::Arc::new(root["resources"].take()))
         } else {
             None
         };
         let entries = if resources.is_some() {
-            root["profiles"]
-                .as_array()
-                .cloned()
-                .ok_or(SubscriptionError::Invalid)?
+            let Some(Value::Array(entries)) = root.get_mut("profiles").map(Value::take) else {
+                return Err(SubscriptionError::Invalid);
+            };
+            entries
         } else {
             match root {
                 Value::Array(v) => v,
@@ -118,30 +87,8 @@ pub fn parse_subscription(bytes: &[u8]) -> Result<Batch, SubscriptionError> {
         for entry in entries {
             if let Some(line) = entry.as_str() {
                 add_line(line, &mut batch);
-            } else if entry
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case("amneziawg"))
-            {
-                if let Some(servers) = entry.get("servers").and_then(Value::as_array) {
-                    if servers.len() > MAX_PROFILES {
-                        return Err(SubscriptionError::TooLarge);
-                    }
-                    for server in servers {
-                        match parse_awg_ini(
-                            server["config"].as_str().unwrap_or(""),
-                            server["name"].as_str().unwrap_or("AmneziaWG"),
-                        ) {
-                            Ok(p) => batch.profiles.push(Profile::Awg(p)),
-                            Err(_) => batch.rejected += 1,
-                        }
-                    }
-                } else {
-                    batch.rejected += 1;
-                }
             } else {
-                let data = serde_json::to_vec(&entry).expect("JSON value");
-                match config::import_json(&data) {
+                match config::import_value(entry) {
                     Ok(result) => {
                         batch.profiles.extend(result.profiles.into_iter().map(|p| {
                             Profile::Json(if let Some(resources) = &resources {
@@ -160,15 +107,11 @@ pub fn parse_subscription(bytes: &[u8]) -> Result<Batch, SubscriptionError> {
             }
         }
     } else {
-        let lines: Vec<_> = body
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if lines.len() > 2000 {
-            return Err(SubscriptionError::TooLarge);
-        }
-        for line in lines {
+        let lines = body.lines().map(str::trim).filter(|s| !s.is_empty());
+        for (index, line) in lines.enumerate() {
+            if index >= 2000 {
+                return Err(SubscriptionError::TooLarge);
+            }
             add_line(line, &mut batch);
             if batch.profiles.len() > MAX_PROFILES {
                 return Err(SubscriptionError::TooLarge);
@@ -179,7 +122,6 @@ pub fn parse_subscription(bytes: &[u8]) -> Result<Batch, SubscriptionError> {
     batch.profiles.retain(|profile| {
         seen.insert(match profile {
             Profile::Json(p) => p.summary().id.clone(),
-            Profile::Awg(p) => format!("awg:{}", p.ini),
         })
     });
     Ok(batch)
@@ -195,17 +137,16 @@ fn decode64(value: &str) -> Option<Vec<u8>> {
         .ok()
 }
 fn add_line(line: &str, batch: &mut Batch) {
-    let parsed = if line.to_ascii_lowercase().starts_with("vless://") {
+    // Match the short ASCII scheme once, without copying credentials or the
+    // rest of a potentially very long subscription line just to lowercase it.
+    let scheme = line.split_once("://").map_or("", |(name, _)| name);
+    let parsed = if scheme.eq_ignore_ascii_case("vless") {
         parse_vless(line).map(Profile::Json)
-    } else if ["trojan://", "ss://", "socks://", "socks5://"]
+    } else if ["trojan", "ss", "socks", "socks5", "hy2", "hysteria2"]
         .iter()
-        .any(|prefix| line.to_ascii_lowercase().starts_with(prefix))
+        .any(|supported| scheme.eq_ignore_ascii_case(supported))
     {
         parse_proxy_uri(line).map(Profile::Json)
-    } else if line.to_ascii_lowercase().starts_with("amneziawg://")
-        || line.to_ascii_lowercase().starts_with("awg://")
-    {
-        parse_awg_uri(line).map(Profile::Awg)
     } else {
         Err(SubscriptionError::Unsupported)
     };
@@ -213,6 +154,30 @@ fn add_line(line: &str, batch: &mut Batch) {
         Ok(p) => batch.profiles.push(p),
         Err(_) => batch.rejected += 1,
     }
+}
+
+fn uri_options(url: &Url) -> Result<BTreeMap<String, String>, SubscriptionError> {
+    let mut query = BTreeMap::new();
+    for (key, value) in url.query_pairs() {
+        if [
+            "allowInsecure",
+            "insecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+            "skipCertVerify",
+        ]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
+            && value != "0"
+            && !value.eq_ignore_ascii_case("false")
+        {
+            return Err(SubscriptionError::Unsupported);
+        }
+        if query.insert(key.into_owned(), value.into_owned()).is_some() {
+            return Err(SubscriptionError::Invalid);
+        }
+    }
+    Ok(query)
 }
 
 pub fn parse_vless(raw: &str) -> Result<ImportedProfile, SubscriptionError> {
@@ -236,12 +201,7 @@ pub fn parse_vless(raw: &str) -> Result<ImportedProfile, SubscriptionError> {
         .decode_utf8()
         .map_err(|_| SubscriptionError::Invalid)?;
     let id = normalize_id(&id)?;
-    let mut query = BTreeMap::new();
-    for (k, v) in url.query_pairs() {
-        if query.insert(k.to_string(), v.to_string()).is_some() {
-            return Err(SubscriptionError::Invalid);
-        }
-    }
+    let query = uri_options(&url)?;
     let get = |names: &[&str], default: &str| -> String {
         names
             .iter()
@@ -375,7 +335,7 @@ pub fn parse_vless(raw: &str) -> Result<ImportedProfile, SubscriptionError> {
     let doc = json!({"remarks":name,"log":{"loglevel":"warning"},"inbounds":[],"outbounds":[
         {"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":address,"port":port,"users":[user]}]},"streamSettings":stream},
         {"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}],"routing":{"domainStrategy":"AsIs","rules":[]}});
-    config::import_json(&serde_json::to_vec(&doc).expect("JSON value"))
+    config::import_value(doc)
         .map_err(|_| SubscriptionError::Invalid)?
         .profiles
         .into_iter()
@@ -383,20 +343,27 @@ pub fn parse_vless(raw: &str) -> Result<ImportedProfile, SubscriptionError> {
         .ok_or(SubscriptionError::Invalid)
 }
 
-/// SIP002 Shadowsocks, Trojan TLS and authenticated SOCKS. URI secrets never
+/// SIP002 Shadowsocks, Trojan TLS, Hysteria 2 and SOCKS. URI secrets never
 /// appear in errors; native core validation remains mandatory before execution.
 pub fn parse_proxy_uri(raw: &str) -> Result<ImportedProfile, SubscriptionError> {
     if raw.len() > 16384 {
         return Err(SubscriptionError::TooLarge);
     }
-    let mut text = raw.to_owned();
-    if let Some(body) = raw.strip_prefix("ss://") {
+    if raw.chars().any(char::is_control) {
+        return Err(SubscriptionError::Invalid);
+    }
+    let mut text = std::borrow::Cow::Borrowed(raw);
+    if let Some(body) = raw
+        .get(..5)
+        .filter(|s| s.eq_ignore_ascii_case("ss://"))
+        .map(|_| &raw[5..])
+    {
         if !body.split('#').next().unwrap_or("").contains('@') {
             let (encoded, name) = body.split_once('#').unwrap_or((body, "Shadowsocks"));
             let decoded = decode64(encoded)
                 .and_then(|b| String::from_utf8(b).ok())
                 .ok_or(SubscriptionError::Invalid)?;
-            text = format!("ss://{decoded}#{name}");
+            text = std::borrow::Cow::Owned(format!("ss://{decoded}#{name}"));
         }
     }
     let url = Url::parse(&text).map_err(|_| SubscriptionError::Invalid)?;
@@ -405,9 +372,10 @@ pub fn parse_proxy_uri(raw: &str) -> Result<ImportedProfile, SubscriptionError> 
         .filter(|h| !h.is_empty() && h.len() <= 253)
         .ok_or(SubscriptionError::Invalid)?
         .trim_matches(['[', ']']);
-    let port = url
-        .port()
-        .unwrap_or(if url.scheme() == "trojan" { 443 } else { 1080 });
+    let port = url.port().unwrap_or(match url.scheme() {
+        "trojan" | "hysteria2" | "hy2" => 443,
+        _ => 1080,
+    });
     if port == 0 {
         return Err(SubscriptionError::Invalid);
     }
@@ -419,23 +387,51 @@ pub fn parse_proxy_uri(raw: &str) -> Result<ImportedProfile, SubscriptionError> 
     };
     let user = decode(url.username())?;
     let password = decode(url.password().unwrap_or(""))?;
-    let mut query = BTreeMap::new();
-    for (k, v) in url.query_pairs() {
-        if query.insert(k.into_owned(), v.into_owned()).is_some() {
-            return Err(SubscriptionError::Invalid);
-        }
-    }
+    let query = uri_options(&url)?;
     if query.contains_key("plugin")
         || query
-            .get("allowInsecure")
-            .is_some_and(|v| v != "0" && v != "false")
-        || query
             .get("security")
-            .is_some_and(|v| v != "tls" && url.scheme() == "trojan")
+            .is_some_and(|v| v != "tls" && matches!(url.scheme(), "trojan" | "hy2" | "hysteria2"))
     {
         return Err(SubscriptionError::Unsupported);
     }
     let mut outbound = match url.scheme() {
+        "hy2" | "hysteria2" => {
+            // Do not silently drop pinning, obfuscation, ECH or port hopping.
+            // These URI features need a separate, tested Xray mapping.
+            if !matches!(url.path(), "" | "/")
+                || query.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "sni" | "insecure" | "allowInsecure" | "security"
+                    )
+                })
+            {
+                return Err(SubscriptionError::Unsupported);
+            }
+            let auth = if url.password().is_some() {
+                if user.is_empty() || password.is_empty() {
+                    return Err(SubscriptionError::Invalid);
+                }
+                format!("{user}:{password}")
+            } else {
+                user
+            };
+            let sni = query.get("sni").map_or(host, String::as_str);
+            if auth.chars().any(char::is_control)
+                || auth.len() > 4096
+                || sni.is_empty()
+                || sni.len() > 253
+                || (sni.parse::<std::net::IpAddr>().is_err() && url::Host::parse(sni).is_err())
+            {
+                return Err(SubscriptionError::Invalid);
+            }
+            json!({"tag":"proxy","protocol":"hysteria",
+                "settings":{"version":2,"address":host,"port":port},
+                "streamSettings":{"network":"hysteria","security":"tls",
+                    "tlsSettings":{"serverName":sni},
+                    "hysteriaSettings":{"version":2,"auth":auth}}})
+        }
         "trojan" => {
             if user.is_empty() || !password.is_empty() {
                 return Err(SubscriptionError::Invalid);
@@ -499,7 +495,7 @@ pub fn parse_proxy_uri(raw: &str) -> Result<ImportedProfile, SubscriptionError> 
     }
     let name = decode(url.fragment().unwrap_or(host))?;
     let document = json!({"remarks":name,"outbounds":[outbound,{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}],"routing":{"rules":[]}});
-    config::import_json(&serde_json::to_vec(&document).map_err(|_| SubscriptionError::Invalid)?)
+    config::import_value(document)
         .map_err(|_| SubscriptionError::Invalid)?
         .profiles
         .into_iter()
@@ -540,138 +536,4 @@ fn normalize_id(value: &str) -> Result<String, SubscriptionError> {
         &hex[16..20],
         &hex[20..]
     ))
-}
-
-pub fn parse_awg_uri(raw: &str) -> Result<AwgProfile, SubscriptionError> {
-    if raw.len() > 96 * 1024 {
-        return Err(SubscriptionError::TooLarge);
-    }
-    let rest = raw.split_once("://").ok_or(SubscriptionError::Invalid)?.1;
-    let (encoded, name) = rest.split_once('#').unwrap_or((rest, "AmneziaWG"));
-    let ini = decode64(encoded)
-        .and_then(|b| String::from_utf8(b).ok())
-        .ok_or(SubscriptionError::Invalid)?;
-    let name = percent_encoding::percent_decode_str(name)
-        .decode_utf8()
-        .map_err(|_| SubscriptionError::Invalid)?;
-    parse_awg_ini(&ini, &name)
-}
-
-pub fn parse_awg_ini(raw: &str, name: &str) -> Result<AwgProfile, SubscriptionError> {
-    if raw.len() > 65536 || raw.contains('\0') {
-        return Err(SubscriptionError::TooLarge);
-    }
-    let mut section = "";
-    let mut seen_sections = BTreeSet::new();
-    let mut fields = BTreeMap::new();
-    let mut ini = String::new();
-    const INTERFACE:&str="PrivateKey Address DNS MTU Jc Jmin Jmax S1 S2 S3 S4 H1 H2 H3 H4 HeaderProtectionKey ContentPaddingAddition RekeyAfterTime RekeyTimeout RejectAfterTime KeepaliveTimeout MaxHandshakeAttempts RandomTrailers DisableCookies I1 I2 I3 I4 I5";
-    const PEER: &str = "PublicKey PresharedKey AllowedIPs Endpoint PersistentKeepalive";
-    for line in raw
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with('#'))
-    {
-        if line.starts_with('[') {
-            let normalized = if line == "[Device]" {
-                "[Interface]"
-            } else {
-                line
-            };
-            if !matches!(normalized, "[Interface]" | "[Peer]")
-                || !seen_sections.insert(normalized.to_owned())
-            {
-                return Err(SubscriptionError::Invalid);
-            }
-            section = normalized;
-            ini.push_str(normalized);
-            ini.push('\n');
-            continue;
-        }
-        let (key, value) = line.split_once('=').ok_or(SubscriptionError::Invalid)?;
-        let key = key.trim();
-        let value = value.split('#').next().unwrap_or("").trim();
-        let allowed = if section == "[Interface]" {
-            INTERFACE
-        } else if section == "[Peer]" {
-            PEER
-        } else {
-            return Err(SubscriptionError::Invalid);
-        };
-        if !allowed.split_whitespace().any(|k| k == key)
-            || value.is_empty()
-            || value.len() > 2048
-            || fields.insert(key.to_owned(), value.to_owned()).is_some()
-        {
-            return Err(SubscriptionError::Invalid);
-        }
-        if matches!(
-            key,
-            "PrivateKey" | "PublicKey" | "PresharedKey" | "HeaderProtectionKey"
-        ) && STANDARD.decode(value).map_or(true, |b| b.len() != 32)
-        {
-            return Err(SubscriptionError::Invalid);
-        }
-        if matches!(key, "Address" | "AllowedIPs") {
-            for cidr in value.split(',') {
-                let (ip, prefix) = cidr
-                    .trim()
-                    .split_once('/')
-                    .ok_or(SubscriptionError::Invalid)?;
-                let ip: std::net::IpAddr = ip.parse().map_err(|_| SubscriptionError::Invalid)?;
-                let prefix: u8 = prefix.parse().map_err(|_| SubscriptionError::Invalid)?;
-                if prefix > if ip.is_ipv4() { 32 } else { 128 } {
-                    return Err(SubscriptionError::Invalid);
-                }
-            }
-        }
-        if key == "DNS"
-            && value
-                .split(',')
-                .any(|ip| ip.trim().parse::<std::net::IpAddr>().is_err())
-        {
-            return Err(SubscriptionError::Invalid);
-        }
-        ini.push_str(key);
-        ini.push_str(" = ");
-        ini.push_str(value);
-        ini.push('\n');
-    }
-    for required in [
-        "PrivateKey",
-        "Address",
-        "DNS",
-        "PublicKey",
-        "AllowedIPs",
-        "Endpoint",
-    ] {
-        if !fields.contains_key(required) {
-            return Err(SubscriptionError::Invalid);
-        }
-    }
-    let endpoint = Url::parse(&format!("udp://{}", fields["Endpoint"]))
-        .map_err(|_| SubscriptionError::Invalid)?;
-    if !endpoint.username().is_empty()
-        || endpoint.password().is_some()
-        || !matches!(endpoint.path(), "" | "/")
-        || endpoint.query().is_some()
-        || endpoint.fragment().is_some()
-    {
-        return Err(SubscriptionError::Invalid);
-    }
-    let host = endpoint
-        .host_str()
-        .ok_or(SubscriptionError::Invalid)?
-        .trim_matches(['[', ']'])
-        .to_owned();
-    let port = endpoint
-        .port()
-        .filter(|p| *p > 0)
-        .ok_or(SubscriptionError::Invalid)?;
-    Ok(AwgProfile {
-        name: name.chars().filter(|c| !c.is_control()).take(160).collect(),
-        host,
-        port,
-        ini,
-    })
 }

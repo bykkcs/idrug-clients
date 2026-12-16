@@ -1,0 +1,1 @@
+Upstream: https://github.com/devlsam/Zeltun commit d3c6046d0d100ffc68614c8c198109437ba96d15. iDrug changes: pinned Wintun location, authenticated SOCKS TCP/UDP and scoped network configuration.

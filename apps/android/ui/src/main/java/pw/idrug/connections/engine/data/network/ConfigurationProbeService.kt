@@ -40,16 +40,21 @@ class ConfigurationProbeService : Service() {
         }
         if (message.what != 1) return@Handler true
         val reply = message.replyTo ?: return@Handler true
-        val payload = message.data.getString("configurations") ?: return@Handler true
+        @Suppress("DEPRECATION")
+        val descriptor = message.data.getParcelable<ParcelFileDescriptor>("configurations") ?: return@Handler true
         val physicalNetworkHandle = message.data.takeIf { it.containsKey("physicalNetworkHandle") }
             ?.getLong("physicalNetworkHandle")
         if (!busy.compareAndSet(false, true)) {
+            descriptor.close()
             runCatching { reply.send(Message.obtain().apply { what = 3 }) }
             return@Handler true
         }
         scope.launch {
             try {
-                require(payload.toByteArray().size <= ProbeBatchLimits.MAX_BATCH_BYTES)
+                val payload = ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
+                    require(descriptor.statSize in 1L..ProbeBatchLimits.MAX_BATCH_BYTES.toLong())
+                    input.readBytes().toString(Charsets.UTF_8)
+                }
                 val configurations = Json.decodeFromString<List<ProxyConfiguration>>(payload)
                 require(configurations.size in 1..ProbeBatchLimits.MAX_CONFIGS)
                 probeBatch(configurations, physicalNetworkHandle) { index, delay ->
@@ -58,6 +63,7 @@ class ConfigurationProbeService : Service() {
                     }) }
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: ProbeNetworkUnavailable) { runCatching { reply.send(Message.obtain().apply { what = 4 }) } }
             catch (_: Exception) { /* Client marks only outstanding results as failed. */ }
             finally {
                 busy.set(false)
@@ -76,15 +82,26 @@ class ConfigurationProbeService : Service() {
         publish: (Int, Int) -> Unit
     ) {
         val connectivity = getSystemService(ConnectivityManager::class.java)
+        val active = connectivity.activeNetwork
+        val activeCaps = active?.let(connectivity::getNetworkCapabilities)
+        val physicalTransports = listOf(NetworkCapabilities.TRANSPORT_WIFI,
+            NetworkCapabilities.TRANSPORT_ETHERNET, NetworkCapabilities.TRANSPORT_CELLULAR)
         @Suppress("DEPRECATION")
-        val candidates = listOfNotNull(connectivity.activeNetwork) + connectivity.allNetworks.toList()
-        val network = candidates.distinct().firstOrNull { candidate ->
+        val networks = connectivity.allNetworks.mapNotNull { candidate ->
+            connectivity.getNetworkCapabilities(candidate)?.let { candidate to it }
+        }.sortedWith(compareByDescending<Pair<android.net.Network, NetworkCapabilities>> { (_, caps) ->
+            physicalTransports.any { activeCaps?.hasTransport(it) == true && caps.hasTransport(it) }
+        }.thenByDescending { (_, caps) -> caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) })
+            .map { it.first }
+        // Android may expose a standby cellular network that rejects this UID with EPERM.
+        // Prefer the active transport and verify permission before scheduling a batch.
+        val network = (listOfNotNull(active) + networks).distinct().firstOrNull { candidate ->
             if (physicalNetworkHandle != null && candidate.networkHandle != physicalNetworkHandle) return@firstOrNull false
-            connectivity.getNetworkCapabilities(candidate)?.let {
-                it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                    it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            } == true
-        } ?: return
+            val caps = connectivity.getNetworkCapabilities(candidate) ?: return@firstOrNull false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                runCatching { java.net.DatagramSocket().use { candidate.bindSocket(it) } }.isSuccess
+        } ?: throw ProbeNetworkUnavailable()
         DnsCache.initialize(this)
         DnsCache.setUnderlyingNetwork(network)
         SocketProtector.setProtector(
@@ -156,7 +173,7 @@ class ConfigurationProbeService : Service() {
                         buildJsonObject { put("outbounds", JsonArray(listOf(tagged))) }.toString()
                     }
                 } ?: listOf(builder.buildProbe(XrayOutboundConverter.convert(configuration), XrayConfigurationOptions(
-                    tunFd = -1, mtu = 1400, ipv6Enabled = true,
+                    tunFd = -1, mtu = 1400, ipv6Enabled = false,
                     dnsHijackEnabled = false, trafficSniffingEnabled = false,
                     blockQuicEnabled = false, globalProxy = true,
                     muxEnabled = mux, xudpEnabled = mux && prefs.getBoolean(xudpRule.preferenceKey, xudpRule.defaultEnabled),
@@ -200,10 +217,10 @@ class ConfigurationProbeService : Service() {
         }
         val ready = AmneziaWgConfigSupport.parseForEngine(normalized)
         val awgInterface = ready.getInterface()
-        val dns = awgInterface.dnsServers.mapNotNull { it.hostAddress }.ifEmpty { listOf("1.1.1.1") }
+        val dns = awgInterface.dnsServers.filterIsInstance<java.net.Inet4Address>().mapNotNull { it.hostAddress }.ifEmpty { listOf("1.1.1.1") }
         val payload = buildJsonObject {
             put("config", ready.toAwgUserspaceString().replace(Regex("(?m)^listen_port=.*$"), "listen_port=0"))
-            put("addresses", JsonArray(awgInterface.addresses.map { JsonPrimitive(it.address.hostAddress) }))
+            put("addresses", JsonArray(awgInterface.addresses.filter { it.address is java.net.Inet4Address }.map { JsonPrimitive(it.address.hostAddress) }))
             put("dns", JsonArray(dns.map(::JsonPrimitive)))
             put("caPem", caPem)
         }.toString()

@@ -20,7 +20,7 @@ impl Desktop {
             Page::Apps => &["apps"],
             _ => &[],
         };
-        let m = Material::new(self.light);
+        let m = Material::palette(self.light);
         let mut body = column![].spacing(16);
         for key in keys {
             if let Some(error) = self.resource_errors.get(*key) {
@@ -28,7 +28,7 @@ impl Desktop {
                     container(text(error.clone()).size(13).color(m.error))
                         .padding(16)
                         .width(Fill)
-                        .style(move |_| m.panel(m.container, 16.)),
+                        .style(move |_| m.framed(m.surface_container, 16.)),
                 );
             }
         }
@@ -40,8 +40,8 @@ impl Desktop {
         subtitle: &str,
         action: Option<(&str, &str, Message)>,
     ) -> Element<'static, Message> {
-        let m = Material::new(self.light);
-        let mut copy = column![heading(title.to_owned(), 32., 1.25)]
+        let m = Material::palette(self.light);
+        let mut copy = column![heading(title.to_owned(), typography::HEADLINE, 1.25)]
             .spacing(6)
             .width(Fill);
         if !subtitle.is_empty() {
@@ -60,7 +60,7 @@ impl Desktop {
         subtitle: &str,
         action: Option<Message>,
     ) -> Element<'static, Message> {
-        let m = Material::new(self.light);
+        let m = Material::palette(self.light);
         let mut copy = column![].spacing(6).width(Fill);
         if !eyebrow.is_empty() {
             copy = copy.push(
@@ -70,7 +70,7 @@ impl Desktop {
                     .color(m.muted),
             );
         }
-        copy = copy.push(heading(title.to_owned(), 22., 1.5));
+        copy = copy.push(heading(title.to_owned(), typography::TITLE, 1.5));
         if !subtitle.is_empty() {
             copy = copy.push(text(subtitle.to_owned()).size(13).color(m.muted));
         }
@@ -81,18 +81,18 @@ impl Desktop {
         head.into()
     }
     fn panel<'a>(&self, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-        let m = Material::new(self.light);
+        let m = Material::palette(self.light);
         container(content)
             .padding(24)
             .width(Fill)
-            .style(move |_| m.panel(m.container, 32.))
+            .style(move |_| m.framed(m.surface_container, shape::PANEL))
             .into()
     }
     fn divider(&self) -> Element<'static, Message> {
-        let m = Material::new(self.light);
+        let m = Material::palette(self.light);
         container(space().height(1))
             .width(Fill)
-            .style(move |_| m.panel(m.line, 0.))
+            .style(move |_| m.panel(m.outline_variant, 0.))
             .into()
     }
     fn switch_row(
@@ -102,7 +102,7 @@ impl Desktop {
         checked: bool,
         message: Message,
     ) -> Element<'static, Message> {
-        let m = Material::new(self.light);
+        let m = Material::palette(self.light);
         let control = button(space().width(52).height(44))
             .padding(0)
             .width(52)
@@ -111,11 +111,7 @@ impl Desktop {
         let toggle = expressive::control(
             control,
             Some(message),
-            move |s| {
-                let mut style = style(&Theme::Dark, s);
-                style.background = None;
-                style
-            },
+            style,
             expressive::Kind::Switch {
                 checked,
                 palette: m,
@@ -137,58 +133,33 @@ impl Desktop {
         .into()
     }
     fn chips(&self, options: Vec<(&str, bool, Message)>) -> Element<'static, Message> {
-        let m = Material::new(self.light);
-        let mut chips = row![].spacing(3);
+        let m = Material::palette(self.light);
+        let mut chips = row![].spacing(4);
         let count = options.len();
         for (index, (label, active, message)) in options.into_iter().enumerate() {
-            chips = chips.push(
-                button(
-                    container(
-                        text(label.to_owned())
-                            .size(13)
-                            .line_height(1.2)
-                            .font(if active { semibold() } else { FACE }),
-                    )
-                    .center_x(Fill)
-                    .center_y(Fill),
+            let tile = button(
+                container(
+                    text(label.to_owned())
+                        .size(typography::LABEL)
+                        .font(if active { semibold() } else { medium() }),
                 )
-                .height(40)
-                .width(Fill)
-                .padding(0)
-                .on_press(message)
-                .style(move |_, state| button::Style {
-                    background: Some(
-                        if active {
-                            m.secondary
-                        } else if state == button::Status::Hovered {
-                            m.highest
-                        } else {
-                            m.high
-                        }
-                        .into(),
-                    ),
-                    text_color: if active { m.on_secondary } else { m.muted },
-                    border: Border {
-                        radius: if active {
-                            24.0.into()
-                        } else {
-                            iced::border::Radius {
-                                top_left: if index == 0 { 24. } else { 6. },
-                                bottom_left: if index == 0 { 24. } else { 6. },
-                                top_right: if index + 1 == count { 24. } else { 6. },
-                                bottom_right: if index + 1 == count { 24. } else { 6. },
-                            }
-                        },
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-            );
+                .center_x(Fill)
+                .center_y(Fill),
+            )
+            .height(40)
+            .width(Fill)
+            .padding(0);
+            chips = chips.push(expressive::control(
+                tile,
+                Some(message),
+                m.segment(active, index, count, 20.),
+                expressive::Kind::Segment,
+            ));
         }
         chips.into()
     }
     fn settings_material(&self) -> Element<'_, Message> {
-        let m = Material::new(self.light);
+        let m = Material::palette(self.light);
         let startup = self.panel(
             column![
                 heading("Запуск", 22., 1.5),
@@ -209,12 +180,12 @@ impl Desktop {
                 self.divider(),
                 column![
                     text("Подключение при запуске").size(14).font(semibold()),
-                    text("Работает при каждом запуске клиента")
+                    text("При следующем запуске приложения")
                         .size(12)
                         .color(m.muted),
                     self.chips(vec![
                         (
-                            "Не подключать",
+                            "Без VPN",
                             self.startup_mode == "none",
                             Message::Preference("startupConnectionMode", json!("none"))
                         ),
@@ -234,8 +205,8 @@ impl Desktop {
                 .padding([16, 0]),
                 self.divider(),
                 self.switch_row(
-                    "Сворачивать в трей",
-                    "Кнопка «Свернуть» скрывает окно",
+                    "Скрывать в области уведомлений",
+                    "Скрывать окно при сворачивании",
                     self.minimize_to_tray,
                     Message::Preference("minimizeToTray", json!(!self.minimize_to_tray))
                 )
@@ -244,9 +215,8 @@ impl Desktop {
         );
         let behavior = self.panel(
             column![
-                heading("Поведение окна", 22., 1.5),
+                heading("Окно и оформление", 22., 1.5),
                 space().height(12),
-                self.divider(),
                 column![
                     text("При закрытии окна").size(14).font(semibold()),
                     self.chips(vec![
@@ -284,13 +254,9 @@ impl Desktop {
             text(format!("iDRUG Connections {}", env!("CARGO_PKG_VERSION")))
                 .font(semibold())
                 .size(14),
-            text(
-                update["message"]
-                    .as_str()
-                    .unwrap_or("Официальный канал обновлений")
-            )
-            .size(12)
-            .color(m.muted),
+            text(update["message"].as_str().unwrap_or("Стабильный канал"))
+                .size(12)
+                .color(m.muted),
             self.material_button(
                 "Проверить обновления",
                 Some("refresh"),
@@ -313,12 +279,18 @@ impl Desktop {
                 ))
             }
             Some("ready") => {
-                update_status = update_status.push(self.material_button(
-                    "Установить",
-                    Some("refresh"),
-                    Message::Action(Action::InstallUpdate),
-                    false,
-                ))
+                update_status = update_status
+                    .push(
+                        text("Для установки iDRUG отключит VPN и закроет приложение.")
+                            .size(12)
+                            .color(m.muted),
+                    )
+                    .push(self.material_button(
+                        "Установить",
+                        Some("refresh"),
+                        Message::InstallUpdate,
+                        false,
+                    ))
             }
             _ => {}
         }
@@ -326,8 +298,8 @@ impl Desktop {
             heading("Обновления", 22., 1.5),
             space().height(12),
             self.switch_row(
-                "Обновлять автоматически",
-                "Проверять новую версию в фоне",
+                "Автоматическая проверка",
+                "Искать новые версии в фоне",
                 self.auto_update,
                 Message::AutoUpdate(!self.auto_update)
             ),
@@ -347,7 +319,7 @@ impl Desktop {
                             .unwrap_or(if logged {
                                 "Аккаунт iDRUG"
                             } else {
-                                "Не выполнен вход"
+                                "Вы не вошли в аккаунт"
                             })
                             .to_owned()
                     )
@@ -401,17 +373,36 @@ impl Desktop {
             heading("Сеть и диагностика", 22., 1.5),
             self.switch_row(
                 "Локальная сеть",
-                "Разрешить доступ к локальным устройствам",
+                "Разрешить доступ к принтерам и другим устройствам в вашей сети",
                 self.policy.allow_lan,
                 Message::Lan(!self.policy.allow_lan)
             ),
             self.divider(),
             self.switch_row(
-                "Блокировать QUIC",
-                "UDP/443 — использовать TCP для HTTPS",
+                "Отключить QUIC",
+                "Помогает, если страницы зависают при загрузке",
                 self.policy.block_quic,
                 Message::Quic(!self.policy.block_quic)
             ),
+            self.divider(),
+            column![
+                text("Системный прокси").font(semibold()).size(14),
+                text(
+                    "Проверьте эту настройку, если после другого VPN перестали открываться сайты."
+                )
+                .size(13)
+                .color(m.muted),
+                self.material_button(
+                    "Проверить прокси",
+                    Some("globe"),
+                    Message::CheckProxy,
+                    false
+                )
+            ]
+            .spacing(8)
+            .padding([16, 0]),
+            self.divider(),
+            space().height(16),
             self.material_button(
                 "Сохранить диагностику",
                 Some("download"),
@@ -419,21 +410,21 @@ impl Desktop {
                 true
             )
         ]);
-        column![
-            self.page_head("Настройки", "", None),
-            column![
-                row![startup, behavior]
-                    .spacing(16)
-                    .align_y(alignment::Vertical::Top),
-                row![updates, account]
-                    .spacing(16)
-                    .align_y(alignment::Vertical::Top),
-                network
+        let groups: Element<'_, Message> = if self.viewport.width < 1050. {
+            column![startup, behavior, network, updates, account]
+                .spacing(16)
+                .into()
+        } else {
+            row![
+                column![startup, network].spacing(16).width(Fill),
+                column![behavior, updates, account].spacing(16).width(Fill)
             ]
             .spacing(16)
-        ]
-        .spacing(24)
-        .into()
+            .into()
+        };
+        column![self.page_head("Настройки", "", None), groups]
+            .spacing(24)
+            .into()
     }
     fn mode_tile(
         &self,
@@ -445,31 +436,24 @@ impl Desktop {
         position: (usize, usize),
     ) -> Element<'static, Message> {
         let (index, count) = position;
-        let m = Material::new(self.light);
-        let mut mark: Element<'static, Message> = container(icons::icon(glyph, m.primary, 20.))
-            .center_x(30)
-            .center_y(30)
-            .into();
-        if active {
-            mark = stack![
-                mark,
-                container(
-                    container(icons::icon("check", m.on_primary, 12.))
-                        .center_x(16)
-                        .center_y(16)
-                        .style(move |_| m.panel(m.primary, 20.))
-                )
-                .padding(Padding {
-                    left: 22.,
-                    top: 17.,
-                    ..Padding::ZERO
-                })
-            ]
-            .width(38)
-            .height(33)
-            .into();
+        let m = Material::palette(self.light);
+        let mark = row![
+            icons::icon(glyph, if active { m.primary } else { m.muted }, 20.),
+            iced::widget::space::horizontal(),
+        ];
+        let mark = if active {
+            mark.push(
+                container(icons::icon("check", m.on_primary, 12.))
+                    .center_x(18)
+                    .center_y(18)
+                    .style(move |_| m.panel(m.primary, 20.)),
+            )
+        } else {
+            mark
         }
-        button(
+        .height(24)
+        .align_y(iced::Alignment::Center);
+        let tile = button(
             column![
                 mark,
                 column![
@@ -485,39 +469,16 @@ impl Desktop {
         )
         .padding(20)
         .height(148)
-        .width(Fill)
-        .on_press(message)
-        .style(move |_, status| button::Style {
-            background: Some(
-                if active {
-                    m.secondary
-                } else if status == button::Status::Hovered {
-                    m.highest
-                } else {
-                    m.high
-                }
-                .into(),
-            ),
-            text_color: if active { m.on_secondary } else { m.text },
-            border: Border {
-                radius: if active {
-                    24.0.into()
-                } else {
-                    iced::border::Radius {
-                        top_left: if index == 0 { 24. } else { 8. },
-                        bottom_left: if index == 0 { 24. } else { 8. },
-                        top_right: if index + 1 == count { 24. } else { 8. },
-                        bottom_right: if index + 1 == count { 24. } else { 8. },
-                    }
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .into()
+        .width(Fill);
+        expressive::control(
+            tile,
+            Some(message),
+            m.segment(active, index, count, shape::DIALOG),
+            expressive::Kind::Segment,
+        )
     }
     fn apps_material(&self) -> Element<'_, Message> {
-        let m = Material::new(self.light);
+        let m = Material::palette(self.light);
         let mut profiles = row![].spacing(8);
         for profile in &self.split_profiles {
             let active = self
@@ -550,9 +511,21 @@ impl Desktop {
             )
             .padding(16)
             .height(80)
-            .width(Fill)
-            .on_press(Message::ApplyProfile(profile.clone()))
-            .style(m.button(false, active));
+            .width(Fill);
+            let tile = expressive::control(
+                tile,
+                Some(Message::ApplyProfile(profile.clone())),
+                button::Style {
+                    text_color: if active {
+                        m.on_secondary_container
+                    } else {
+                        m.text
+                    },
+                    border: iced::border::rounded(shape::CARD),
+                    ..Default::default()
+                },
+                expressive::Kind::Rounded,
+            );
             let mut actions = row![].spacing(0);
             if active {
                 actions = actions.push(self.material_icon(
@@ -560,7 +533,7 @@ impl Desktop {
                     Message::RenameList(profile.id.clone()),
                     32.,
                 ));
-                let mut remove = button(
+                let remove = button(
                     container(icons::icon(
                         "trash",
                         if self.split_profiles.len() > 1 {
@@ -573,27 +546,38 @@ impl Desktop {
                     .center_x(32)
                     .center_y(32),
                 )
-                .padding(0)
-                .style(m.text_button());
-                if self.split_profiles.len() > 1 {
-                    remove = remove.on_press(Message::DeleteProfile);
-                }
-                actions = actions.push(remove);
+                .padding(0);
+                actions = actions.push(expressive::control(
+                    remove,
+                    (self.split_profiles.len() > 1).then_some(Message::DeleteProfile),
+                    m.text_button(),
+                    expressive::Kind::Plain,
+                ));
             }
             profiles = profiles.push(
                 container(row![tile, actions].align_y(alignment::Vertical::Center))
                     .width(Fill)
-                    .style(move |_| m.panel(if active { m.secondary } else { m.container }, 24.)),
+                    .style(move |_| {
+                        m.framed(
+                            if active {
+                                m.secondary_container
+                            } else {
+                                m.surface_container
+                            },
+                            shape::CARD,
+                        )
+                    }),
             );
         }
+        let managed = self
+            .entries
+            .iter()
+            .any(|entry| entry.selected && entry.profile_routes_websites);
         let websites = self.panel(
             column![
-                self.section_head(
-                    "САЙТЫ",
-                    "Какие сайты открывать через VPN",
-                    "Выберите режим для сайтов.",
-                    None
-                ),
+                self.section_head("", "Какие сайты открывать через VPN", if managed {
+                    "Выбранный сервер использует правила подписки. Настройка ниже действует для профилей без своих правил."
+                } else { "" }, None),
                 row![
                     self.mode_tile(
                         "gauge",
@@ -606,7 +590,7 @@ impl Desktop {
                     self.mode_tile(
                         "shield-check",
                         "Все сайты",
-                        "Любой сайт открывается через выбранную локацию.",
+                        "По умолчанию сайты открываются через выбранный сервер.",
                         self.policy.website_mode == WebsiteMode::Global,
                         Message::Website(WebsiteMode::Global),
                         (1, 2),
@@ -618,17 +602,12 @@ impl Desktop {
         );
         let modes = self.panel(
             column![
-                self.section_head(
-                    "ПРИЛОЖЕНИЯ",
-                    "Где использовать VPN",
-                    "Выберите, для каких приложений действует подключение.",
-                    None
-                ),
+                self.section_head("", "Какие приложения используют VPN", "", None),
                 row![
                     self.mode_tile(
                         "shield-check",
                         "Все приложения",
-                        "Использовать VPN во всех приложениях",
+                        "Все приложения используют VPN.",
                         self.policy.split_mode == SplitMode::All,
                         Message::Split(SplitMode::All),
                         (0, 3),
@@ -636,7 +615,7 @@ impl Desktop {
                     self.mode_tile(
                         "apps",
                         "Только выбранные",
-                        "Использовать VPN только в выбранных приложениях",
+                        "Через VPN — приложения из списка. Остальные работают напрямую.",
                         self.policy.split_mode == SplitMode::Only,
                         Message::Split(SplitMode::Only),
                         (1, 3),
@@ -644,7 +623,7 @@ impl Desktop {
                     self.mode_tile(
                         "shield-off",
                         "Кроме выбранных",
-                        "Выбранные приложения работают напрямую",
+                        "Приложения из списка работают напрямую. Остальные — через VPN.",
                         self.policy.split_mode == SplitMode::Exclude,
                         Message::Split(SplitMode::Exclude),
                         (2, 3),
@@ -662,38 +641,87 @@ impl Desktop {
             ),
             profiles,
             websites,
-            modes
+            modes,
         ]
         .spacing(24);
         if self.policy.split_mode != SplitMode::All {
-            let mut names = self.policy.apps.clone();
+            let mut paths = std::collections::BTreeMap::new();
+            for selection in &self.policy.apps {
+                paths.insert(selection.to_lowercase(), (selection.as_str(), true));
+            }
             if let Some(items) = self
                 .resources
                 .get("apps")
                 .and_then(|v| v["runningApps"].as_array())
             {
-                names.extend(items.iter().filter_map(Value::as_str).map(str::to_owned));
+                for selection in items.iter().filter_map(Value::as_str) {
+                    if !NetworkPolicy::is_wsl_app(selection) {
+                        paths
+                            .entry(selection.to_lowercase())
+                            .or_insert((selection, false));
+                    }
+                }
             }
-            names.sort_by_key(|v| (!self.policy.apps.contains(v), v.to_lowercase()));
-            names.dedup();
-            names.retain(|v| v.to_lowercase().contains(&self.filter.to_lowercase()));
+            let needle = self.filter.to_lowercase();
+            let mut names: Vec<_> = paths
+                .into_iter()
+                .filter(|(key, _)| key.contains(&needle))
+                .collect();
+            names.sort_by(|(left, (_, a)), (right, (_, b))| {
+                b.cmp(a).then_with(|| {
+                    NetworkPolicy::application_name(left)
+                        .cmp(NetworkPolicy::application_name(right))
+                })
+            });
             let mut grid = column![].spacing(4);
             for chunk in names.chunks(3) {
                 let mut line = row![].spacing(4);
-                for name in chunk {
-                    let checked = self
-                        .policy
-                        .apps
-                        .iter()
-                        .any(|a| a.eq_ignore_ascii_case(name));
-                    line = line.push(
+                for (_, (name, checked)) in chunk {
+                    let checked = *checked;
+                    let short = NetworkPolicy::application_name(name);
+                    let title = short
+                        .get(..short.len().saturating_sub(4))
+                        .filter(|_| short.to_ascii_lowercase().ends_with(".exe"))
+                        .unwrap_or(short);
+                    let folder = if let Some((parent, _)) = name.rsplit_once('\\') {
+                        let last = parent.rsplit('\\').next().unwrap_or(parent);
+                        if parent == last {
+                            parent.to_owned()
+                        } else {
+                            format!("{} · {last}", parent.split('\\').next().unwrap_or(""))
+                        }
+                    } else {
+                        "По имени".to_owned()
+                    };
+                    let label = iced::widget::tooltip(
+                        container(
+                            column![
+                                text(card_title(title))
+                                    .size(13)
+                                    .font(semibold())
+                                    .wrapping(iced::widget::text::Wrapping::None),
+                                text(card_title(&folder))
+                                    .size(11)
+                                    .color(m.muted)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                            ]
+                            .spacing(2),
+                        )
+                        .height(34)
+                        .width(Fill)
+                        .clip(true),
+                        container(text((*name).to_owned()).size(12).color(m.text))
+                            .max_width(440)
+                            .padding(8)
+                            .style(move |_| m.panel(m.surface_container_highest, 8.)),
+                        iced::widget::tooltip::Position::FollowCursor,
+                    )
+                    .delay(Duration::from_millis(300));
+                    line = line.push(expressive::control(
                         button(
                             row![
                                 icons::icon("apps", m.primary, 20.),
-                                text(name.trim_end_matches(".exe").to_owned())
-                                    .size(13)
-                                    .font(semibold())
-                                    .width(Fill),
+                                label,
                                 icons::icon(
                                     if checked { "check" } else { "apps" },
                                     if checked { m.primary } else { m.outline },
@@ -703,12 +731,13 @@ impl Desktop {
                             .spacing(10)
                             .align_y(alignment::Vertical::Center),
                         )
-                        .padding([10, 12])
+                        .padding([8, 12])
                         .height(52)
-                        .width(Fill)
-                        .on_press(Message::ToggleApp(name.clone(), !checked))
-                        .style(m.button(false, checked)),
-                    );
+                        .width(Fill),
+                        Some(Message::ToggleApp((*name).to_owned(), !checked)),
+                        m.button(false, checked),
+                        expressive::Kind::Rounded,
+                    ));
                 }
                 for _ in chunk.len()..3 {
                     line = line.push(space().width(Fill));
@@ -735,13 +764,17 @@ impl Desktop {
                             .on_input(Message::Filter)
                             .padding([14, 20])
                             .size(14),
-                        grid,
-                        text_input(
-                            "Добавить процесс вручную: game.exe, firefox.exe",
-                            &self.apps
-                        )
-                        .on_input(Message::Apps)
-                        .padding(12)
+                        row![
+                            text_input("Имя EXE или полный путь к программе", &self.app_input)
+                                .on_input(Message::Apps)
+                                .on_submit(Message::AddApps)
+                                .size(14)
+                                .padding(12),
+                            self.material_button("Добавить", Some("plus"), Message::AddApps, false),
+                        ]
+                        .spacing(8)
+                        .align_y(alignment::Vertical::Center),
+                        grid
                     ]
                     .spacing(16),
                 ),
@@ -750,105 +783,66 @@ impl Desktop {
         page.into()
     }
     fn gaming_material(&self) -> Element<'_, Message> {
-        let m = Material::new(self.light);
+        let m = Material::palette(self.light);
         let ready = self.gaming_ready;
-        let gaming = self.gaming_requested;
-        let active = gaming && !matches!(self.status.phase, Phase::Idle | Phase::Failed);
-        let connected = active && self.status.phase == Phase::Connected;
-        let hero = self.panel(
+        let phase = if self.gaming_requested {
+            self.status.phase
+        } else {
+            Phase::Idle
+        };
+        let connected = self.gaming_requested && self.status.traffic_ready();
+        let content = if connected {
+            m.on_primary_container
+        } else {
+            m.text
+        };
+        let hero = container(
             row![
                 column![
                     row![
-                        icons::icon("game", m.muted, 20.),
-                        text("Для игр").size(12).color(m.muted)
-                    ]
-                    .spacing(8),
-                    text(if connected {
-                        "Подключение включено"
-                    } else if active {
-                        "Подключаемся"
-                    } else {
-                        "Подключение выключено"
-                    })
-                    .size(30)
-                    .font(medium())
-                    .line_height(1.25),
-                    text(if connected {
-                        "Подключено"
-                    } else if active {
-                        "Проверяем соединение"
-                    } else {
-                        "Включите перед запуском игры."
-                    })
-                    .size(14)
-                    .color(m.muted),
-                    row![
-                        icons::icon("globe", m.muted, 18.),
-                        text("Москва").size(13).font(semibold())
+                        icons::icon("globe", content, 18.),
+                        text(GAMING_ROUTE).size(14).font(semibold())
                     ]
                     .spacing(8)
+                    .align_y(iced::Alignment::Center),
+                    heading(gaming_status(phase, connected), typography::HEADLINE, 1.25),
+                    text("В игровом режиме трафик всех приложений идёт через российский сервер.")
+                        .size(14)
+                        .color(if connected { content } else { m.muted })
                 ]
                 .spacing(12)
                 .width(Fill),
-                self.connection_button(
-                    if gaming {
-                        self.status.phase
-                    } else {
-                        Phase::Idle
-                    },
-                    Message::GamingPower,
-                    None,
-                    None,
-                )
+                self.connection_button(phase, Message::GamingPower, None, None)
             ]
             .spacing(32)
-            .align_y(alignment::Vertical::Center),
-        );
-        let access = self.panel(
+            .align_y(iced::Alignment::Center),
+        )
+        .width(Fill)
+        .padding(28)
+        .style(move |_| container::Style {
+            text_color: Some(content),
+            ..Default::default()
+        });
+        let hero = motion::panel(hero.into(), connected, self.animations_enabled());
+        let details = self.panel(column![
             row![
-                icons::icon("globe", m.primary, 28.),
-                column![
-                    text("Для игр и голосовой связи").font(semibold()).size(14),
-                    text("Включайте, если сервис недоступен через обычное соединение.")
-                        .size(13)
-                        .color(m.muted)
-                ]
-                .spacing(5)
-                .width(Fill),
-                text("Задержка зависит от вашего соединения")
-                    .size(11)
-                    .color(m.muted)
-                    .width(200)
-            ]
-            .spacing(16)
-            .align_y(alignment::Vertical::Center),
-        );
-        let mut metrics = row![].spacing(8);
-        for (glyph, label, value) in [
-            ("gauge", "СЕРВЕР", "Москва"),
-            ("shield-check", "СОЕДИНЕНИЕ", "Проверка маршрута"),
-            ("apps", "ПРОТОКОЛ", "AmneziaWG 3+"),
-        ] {
-            metrics = metrics.push(
-                self.panel(
-                    column![
-                        icons::icon(glyph, m.primary, 24.),
-                        text(label).size(11).color(m.muted),
-                        text(value).size(15).font(semibold())
-                    ]
-                    .spacing(10),
-                ),
-            );
-        }
+                icons::icon("apps", m.primary, 24.),
+                column![text("Приложения и сайты").font(semibold()).size(16),
+                    text("Выбранные правила снова начнут действовать при переключении на обычный VPN.")
+                        .size(14).color(m.muted)].spacing(4).width(Fill)
+            ].spacing(16).align_y(iced::Alignment::Center),
+            self.divider(),
+            row![icons::icon("shield-check", m.primary, 24.), text("Протокол").size(14).width(Fill),
+                text("Hysteria 2").font(semibold()).size(14)].spacing(16).align_y(iced::Alignment::Center)
+        ].spacing(20));
         let mut page = column![
             self.page_head(
-                "Игровое подключение",
+                "Игровой режим",
                 "",
                 Some(("Обновить", "refresh", Message::Action(Action::Refresh)))
             ),
             hero,
-            access,
-            metrics
+            details
         ]
         .spacing(20);
         if !ready {
@@ -879,7 +873,7 @@ impl Desktop {
         self.account_profile.clone()
     }
     fn account_material(&self) -> Element<'_, Message> {
-        let m = Material::new(self.light);
+        let m = Material::palette(self.light);
         let profile = self.public_profile();
         let head = self.page_head(
             "Аккаунт и подписка",
@@ -898,7 +892,7 @@ impl Desktop {
                         container(icons::icon("shield", m.primary, 36.))
                             .center_x(88)
                             .center_y(88)
-                            .style(move |_| m.panel(m.secondary, 32.)),
+                            .style(move |_| m.panel(m.secondary_container, 32.)),
                         space().height(8),
                         text("Войдите в iDRUG").size(28).font(medium()),
                         text("Войдите, чтобы управлять подпиской и устройствами.")
@@ -919,7 +913,7 @@ impl Desktop {
                 .height(400)
                 .align_y(alignment::Vertical::Center)
                 .padding(24)
-                .style(move |_| m.panel(m.container, 32.))
+                .style(move |_| m.framed(m.surface_container, shape::PANEL))
             ]
             .spacing(24)
             .into();
@@ -931,25 +925,24 @@ impl Desktop {
             .or(user["username"].as_str())
             .or(user["email"].as_str())
             .unwrap_or("Аккаунт iDRUG");
+        let mut identity_text = column![text(name.to_owned()).size(26).font(semibold())]
+            .spacing(6)
+            .width(Fill);
+        let contact = user["email"].as_str().map(str::to_owned).or_else(|| {
+            user["telegram_id"]
+                .as_u64()
+                .map(|id| format!("ID {id}"))
+                .or_else(|| user["telegram_id"].as_str().map(|id| format!("ID {id}")))
+        });
+        if let Some(contact) = contact.filter(|contact| contact != name) {
+            identity_text = identity_text.push(text(contact).size(13).color(m.muted));
+        }
         let identity = row![
             container(icons::icon("user", m.primary, 48.))
                 .center_x(96)
                 .center_y(96)
-                .style(move |_| m.panel(m.secondary, 40.)),
-            column![
-                text("iDRUG").size(12).color(m.primary),
-                text(name.to_owned()).size(26).font(medium()),
-                text(
-                    user["email"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("ID {}", user["telegram_id"]))
-                )
-                .size(13)
-                .color(m.muted)
-            ]
-            .spacing(6)
-            .width(Fill),
+                .style(move |_| m.panel(m.secondary_container, 40.)),
+            identity_text,
             column![
                 self.material_button(
                     "Личный кабинет",
@@ -982,7 +975,7 @@ impl Desktop {
                 "Осталось",
                 subscription["days_left"]
                     .as_u64()
-                    .map(|n| format!("{n} дней"))
+                    .map(days_label)
                     .unwrap_or_else(|| "—".into()),
             ),
             (
@@ -1009,7 +1002,7 @@ impl Desktop {
                 )
                 .padding(16)
                 .width(Fill)
-                .style(move |_| m.panel(m.high, 12.)),
+                .style(move |_| m.panel(m.surface_container_high, 12.)),
             );
         }
         let hero = self.panel(column![identity, metrics].spacing(24));
@@ -1040,8 +1033,8 @@ impl Desktop {
             let label = profile["durations"][days.to_string()]
                 .as_str()
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("{days} дней"));
-            cards = cards.push(
+                .unwrap_or_else(|| days_label(*days as u64));
+            cards = cards.push(expressive::control(
                 button(
                     column![
                         row![
@@ -1064,10 +1057,11 @@ impl Desktop {
                 )
                 .padding(18)
                 .height(140)
-                .width(Fill)
-                .on_press(Message::Field("duration", days.to_string()))
-                .style(m.button(false, active)),
-            );
+                .width(Fill),
+                Some(Message::Field("duration", days.to_string())),
+                m.button(false, active),
+                expressive::Kind::Rounded,
+            ));
         }
         let mut renewal = column![
             self.section_head("ПРОДЛЕНИЕ", "Выберите период", "Актуальные цены", None),
@@ -1118,7 +1112,7 @@ impl Desktop {
             );
         }
         let price_val = price.unwrap_or(plans[0].1);
-        let mut pay = button(
+        let pay = button(
             row![
                 text(format!("Продлить за {price_val} ₽"))
                     .font(semibold())
@@ -1128,18 +1122,23 @@ impl Desktop {
             .spacing(10),
         )
         .padding([12, 20])
-        .height(48)
-        .style(m.button(true, false));
-        if !self.busy {
-            pay = pay.on_press(Message::Action(Action::Pay(
+        .height(48);
+        let action = (!self.busy).then(|| {
+            Message::Action(Action::Pay(
                 selected_days.parse().unwrap_or(30),
                 if applied {
                     self.promo.clone()
                 } else {
                     String::new()
                 },
-            )));
-        }
+            ))
+        });
+        let pay = expressive::control(
+            pay,
+            action,
+            m.button(true, false),
+            expressive::Kind::Rounded,
+        );
         renewal = renewal.push(
             row![
                 icons::icon("credit", m.primary, 24.),
@@ -1165,7 +1164,7 @@ impl Desktop {
         .into()
     }
     fn devices_panel(&self) -> Element<'_, Message> {
-        let m = Material::new(self.light);
+        let m = Material::palette(self.light);
         let value = self.resources.get("devices").unwrap_or(&Value::Null);
         let mut body = column![self.section_head(
             "БЕЗОПАСНОСТЬ",
@@ -1196,7 +1195,7 @@ impl Desktop {
                 )
                 .padding([12, 16])
                 .width(Fill)
-                .style(move |_| m.panel(m.high, 16.)),
+                .style(move |_| m.framed(m.surface_container_high, 16.)),
             );
         }
         if let Some(devices) = value["devices"].as_array() {
@@ -1241,7 +1240,7 @@ impl Desktop {
                         container(content)
                             .padding(16)
                             .width(Fill)
-                            .style(move |_| m.panel(m.high, 24.)),
+                            .style(move |_| m.panel(m.surface_container_high, 24.)),
                     );
                 }
                 for _ in chunk.len()..2 {
@@ -1270,11 +1269,11 @@ impl Desktop {
         self.panel(body)
     }
     fn referrals_panel(&self) -> Element<'_, Message> {
-        let m = Material::new(self.light);
+        let m = Material::palette(self.light);
         let r = self.resources.get("referrals").unwrap_or(&Value::Null);
         let mut body = column![self.section_head(
-            "ПРИГЛАШЕНИЯ",
-            "Зарабатывайте на VPN",
+            "",
+            "Приглашения друзей",
             "Получайте процент с новых оплат приглашённых друзей.",
             Some(Message::Action(Action::Referrals))
         )]
@@ -1310,7 +1309,7 @@ impl Desktop {
                     )
                     .padding(16)
                     .width(Fill)
-                    .style(move |_| m.panel(m.high, 16.)),
+                    .style(move |_| m.framed(m.surface_container_high, 16.)),
                 );
             }
             body = body.push(metrics);
@@ -1359,7 +1358,7 @@ impl Desktop {
     }
     #[allow(dead_code)]
     fn family_panel(&self) -> Element<'_, Message> {
-        let m = Material::new(self.light);
+        let m = Material::palette(self.light);
         let raw = self.resources.get("family").unwrap_or(&Value::Null);
         let family = raw.get("family").unwrap_or(raw);
         let owner = family["role"] == "owner";
@@ -1403,7 +1402,7 @@ impl Desktop {
                 )
                 .padding(16)
                 .width(Fill)
-                .style(move |_| m.panel(m.high, 24.)),
+                .style(move |_| m.panel(m.surface_container_high, 24.)),
             );
             if let Some(members) = family["members"].as_array() {
                 for member in members.iter().filter(|m| m["status"] == "active") {
@@ -1443,7 +1442,7 @@ impl Desktop {
                         container(line)
                             .padding([10, 16])
                             .width(Fill)
-                            .style(move |_| m.panel(m.high, 16.)),
+                            .style(move |_| m.framed(m.surface_container_high, 16.)),
                     );
                 }
             }
@@ -1479,9 +1478,9 @@ impl Desktop {
         } else {
             body = body.push(
                 text(if self.resource_errors.contains_key("family") {
-                    "Не удалось загрузить семью. Нажмите «Обновить»."
+                    "Не удалось загрузить список участников. Нажмите «Обновить»."
                 } else {
-                    "Загружаем семью…"
+                    "Загружаем список участников…"
                 })
                 .size(13)
                 .color(m.muted),
@@ -1490,7 +1489,7 @@ impl Desktop {
         self.panel(body)
     }
     fn support_material(&self) -> Element<'_, Message> {
-        let m = Material::new(self.light);
+        let m = Material::palette(self.light);
         let ticket = self.resources.get("support").unwrap_or(&Value::Null);
         let has_ticket = ticket.is_object() && ticket["id"].as_u64().is_some();
         let is_closed = ticket["status"].as_str() == Some("closed");
@@ -1510,7 +1509,7 @@ impl Desktop {
 
             if has_ticket {
                 top_bar = top_bar.push(self.material_button(
-                    "К открытому диалогу",
+                    "Открыть диалог",
                     Some("back"),
                     Message::SupportBackToTopics,
                     false,
@@ -1549,11 +1548,13 @@ impl Desktop {
                 .spacing(14)
                 .align_y(alignment::Vertical::Center);
 
-                let card = button(card_content)
-                    .width(Fill)
-                    .padding([12, 16])
-                    .on_press(Message::SelectSupportTopic(cat.id.into()))
-                    .style(m.button(false, active));
+                let card = button(card_content).width(Fill).padding([12, 16]);
+                let card = expressive::control(
+                    card,
+                    Some(Message::SelectSupportTopic(cat.id.into())),
+                    m.button(false, active),
+                    expressive::Kind::Rounded,
+                );
 
                 categories_col = categories_col.push(card);
             }
@@ -1566,7 +1567,7 @@ impl Desktop {
                         .on_action(Message::SupportEdit)
                         .padding([12, 14])
                         .height(96)
-                        .font(FACE)
+                        .font(typography::FACE)
                         .size(14)
                         .style(move |theme, status| {
                             let mut style = editor_style(theme, status);
@@ -1596,7 +1597,7 @@ impl Desktop {
             )
             .width(Fill)
             .padding(18)
-            .style(move |_| m.panel(m.container, 24.));
+            .style(move |_| m.framed(m.surface_container, 24.));
 
             column![
                 self.page_head(
@@ -1607,7 +1608,7 @@ impl Desktop {
                 container(column![top_bar, categories_col, compose_box].spacing(16))
                     .width(Fill)
                     .padding(20)
-                    .style(move |_| m.panel(m.container, 28.))
+                    .style(move |_| m.framed(m.surface_container, 28.))
             ]
             .spacing(20)
             .into()
@@ -1617,19 +1618,15 @@ impl Desktop {
             let cat_title = category_name(cat_id);
 
             let header = row![
-                self.material_button("← Темы", None, Message::SupportNewTicket, false),
+                self.material_button("Темы", Some("back"), Message::SupportNewTicket, false),
                 column![
-                    text(format!("Обращение #{} · {}", ticket["id"], cat_title))
+                    text(format!("Обращение №{} · {}", ticket["id"], cat_title))
                         .size(15)
                         .font(semibold()),
                     row![
                         icons::icon(
                             if is_closed { "clock" } else { "check" },
-                            if is_closed {
-                                m.muted
-                            } else {
-                                Color::from_rgb8(52, 168, 83)
-                            },
+                            if is_closed { m.muted } else { m.success },
                             12.,
                         ),
                         text(if is_closed {
@@ -1690,7 +1687,7 @@ impl Desktop {
                             ))
                             .size(11)
                             .color(if outgoing {
-                                m.on_secondary
+                                m.on_secondary_container
                             } else {
                                 m.muted
                             }),
@@ -1700,7 +1697,16 @@ impl Desktop {
                     )
                     .max_width(560)
                     .padding([12, 16])
-                    .style(move |_| m.panel(if outgoing { m.secondary } else { m.high }, 18.));
+                    .style(move |_| {
+                        m.panel(
+                            if outgoing {
+                                m.secondary_container
+                            } else {
+                                m.surface_container_high
+                            },
+                            18.,
+                        )
+                    });
 
                     messages = messages.push(container(bubble).width(Fill).align_x(if outgoing {
                         alignment::Horizontal::Right
@@ -1724,7 +1730,7 @@ impl Desktop {
             let bottom_section: Element<'_, Message> = if is_closed {
                 container(
                     row![
-                        icons::icon("check", Color::from_rgb8(52, 168, 83), 20.),
+                        icons::icon("check", m.success, 20.),
                         text("Обращение решено. Если у вас появился новый вопрос, начните новый диалог.")
                             .size(13)
                             .color(m.muted)
@@ -1750,7 +1756,7 @@ impl Desktop {
                             .on_action(Message::SupportEdit)
                             .padding([10, 14])
                             .height(60)
-                            .font(FACE)
+                            .font(typography::FACE)
                             .size(14)
                             .style(move |theme, status| {
                                 let mut style = editor_style(theme, status);
@@ -1790,7 +1796,7 @@ impl Desktop {
                     bottom_section
                 ])
                 .width(Fill)
-                .style(move |_| m.panel(m.container, 28.))
+                .style(move |_| m.framed(m.surface_container, 28.))
             ]
             .spacing(20)
             .into()
@@ -1848,12 +1854,19 @@ fn category_name(id: &str) -> &'static str {
     }
 }
 
+fn days_label(days: u64) -> String {
+    let noun = match (days % 100, days % 10) {
+        (11..=14, _) => "дней",
+        (_, 1) => "день",
+        (_, 2..=4) => "дня",
+        _ => "дней",
+    };
+    format!("{days} {noun}")
+}
+
 fn format_support_timestamp(raw: &str) -> String {
-    if raw.len() >= 16 {
-        let parts: Vec<&str> = raw[..16].split('T').collect();
-        if parts.len() == 2 {
-            return format!("{} · {}", parts[0], parts[1]);
-        }
+    if let Some((date, time)) = raw.get(..16).and_then(|s| s.split_once('T')) {
+        return format!("{date} · {time}");
     }
     raw.chars().take(19).collect()
 }
@@ -1878,7 +1891,8 @@ fn subscription_status(v: &Value) -> String {
         Some("active") => "Активна".into(),
         Some("expired") => "Истекла".into(),
         Some("inactive") => "Неактивна".into(),
-        Some(s) => s.into(),
+        Some("pending") => "Ожидает активации".into(),
+        Some(_) => "Статус уточняется".into(),
         None => "Нет подписки".into(),
     }
 }

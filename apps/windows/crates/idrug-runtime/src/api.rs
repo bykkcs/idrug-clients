@@ -62,6 +62,9 @@ impl Api {
             ),
             ("Cache-Control".into(), "no-store".into()),
         ]);
+        if path == "/api/v1/desktop/me" {
+            headers.insert("X-iDrug-Capabilities".into(), "pc-game-hy2-v1".into());
+        }
         if body.is_some() {
             headers.insert("Content-Type".into(), content_type.into());
         }
@@ -247,6 +250,7 @@ pub struct VerifiedRenewal {
     token: zeroize::Zeroizing<String>,
 }
 pub const ACCOUNT_OWNED_KEYS: &[&str] = &[
+    crate::library::SELECTION_KEY,
     "jwt",
     "userId",
     "profile",

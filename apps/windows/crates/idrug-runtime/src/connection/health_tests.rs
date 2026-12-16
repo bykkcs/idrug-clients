@@ -112,8 +112,8 @@ fn local_proxy_success_never_substitutes_for_fresh_tun_https() {
     assert_eq!(first.retry_after, CONFIRM_INTERVAL);
     let confirmed = policy.observe(&broken);
     assert!(
-        confirmed.reconnect,
-        "confirmed data-path failure requires recovery"
+        !confirmed.reconnect,
+        "an external HTTPS timeout cannot justify rebuilding local routes"
     );
     assert_ne!(confirmed.state, HealthState::Healthy);
 }
@@ -143,24 +143,34 @@ fn stale_last_success_cannot_mask_current_tun_failure() {
     assert_eq!(first.state, HealthState::Checking);
     assert!(!first.reconnect);
     let second = policy.observe(&tun_https_unavailable());
-    assert!(second.reconnect);
+    assert!(!second.reconnect);
     assert_ne!(second.state, HealthState::Healthy);
+}
+
+fn route_unavailable() -> MonitoringReport {
+    let mut report = healthy();
+    report.evidence.route = false;
+    report.failures.push(StageFailure {
+        stage: "adapter_route",
+        error: ConnectionError::TunUnavailable,
+    });
+    report
 }
 
 #[test]
 fn successful_tun_between_failures_breaks_the_reconnect_streak() {
     let mut policy = Policy::default();
-    assert!(!policy.observe(&tun_https_unavailable()).reconnect);
+    assert!(!policy.observe(&route_unavailable()).reconnect);
     let partial = policy.observe(&diagnostic_dns_timeout());
     assert_eq!(partial.state, HealthState::Degraded);
     assert!(!partial.reconnect);
-    let next_failure = policy.observe(&tun_https_unavailable());
+    let next_failure = policy.observe(&route_unavailable());
     assert_eq!(next_failure.state, HealthState::Checking);
     assert!(
         !next_failure.reconnect,
         "only consecutive data-path failures count"
     );
-    assert!(policy.observe(&tun_https_unavailable()).reconnect);
+    assert!(policy.observe(&route_unavailable()).reconnect);
 }
 
 #[test]
@@ -196,12 +206,12 @@ fn empty_or_incomplete_reports_never_produce_healthy_status() {
 #[test]
 fn resume_resets_pre_suspend_failure_confirmation() {
     let mut policy = Policy::default();
-    assert!(!policy.observe(&tun_https_unavailable()).reconnect);
+    assert!(!policy.observe(&route_unavailable()).reconnect);
     policy.reset_after_resume();
-    let first_fresh_observation = policy.observe(&tun_https_unavailable());
+    let first_fresh_observation = policy.observe(&route_unavailable());
     assert_eq!(first_fresh_observation.state, HealthState::Checking);
     assert!(!first_fresh_observation.reconnect);
-    assert!(policy.observe(&tun_https_unavailable()).reconnect);
+    assert!(policy.observe(&route_unavailable()).reconnect);
 }
 
 #[test]
@@ -231,12 +241,13 @@ fn prolonged_mixed_telemetry_never_reuses_failure_as_full_success() {
         random = random
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1);
-        let report = match (random >> 32) % 5 {
+        let report = match (random >> 32) % 6 {
             0 | 1 => healthy(),
             2 | 3 => diagnostic_dns_timeout(),
-            _ => tun_https_unavailable(),
+            4 => tun_https_unavailable(),
+            _ => route_unavailable(),
         };
-        consecutive_path_failures = if report.fresh_tun_working() {
+        consecutive_path_failures = if report.evidence.adapter && report.evidence.route {
             0
         } else {
             consecutive_path_failures + 1
@@ -299,14 +310,14 @@ fn complete_monitor_sample_refreshes_success_and_clears_old_diagnostic_issues() 
 }
 
 #[test]
-fn current_broken_tun_is_not_published_as_connected_even_after_previous_success() {
+fn lost_local_route_is_not_published_as_connected_even_after_previous_success() {
     let (tx, _) = tokio::sync::watch::channel(super::Status::default());
     super::publish_monitor(&tx, 7, 0, healthy(), HealthState::Healthy);
-    super::publish_monitor(&tx, 7, 0, tun_https_unavailable(), HealthState::Checking);
+    super::publish_monitor(&tx, 7, 0, route_unavailable(), HealthState::Checking);
     let current = tx.borrow().clone();
     assert_eq!(current.phase, super::Phase::Verifying);
     assert_eq!(current.health.state, HealthState::Checking);
-    assert!(!current.evidence.unwrap().https_v4);
+    assert!(!current.evidence.unwrap().route);
     assert!(current.error.is_some());
 }
 
@@ -342,7 +353,118 @@ fn caller_cannot_forge_healthy_status_from_a_failed_partial_sample() {
     // The evidence booleans alone are complete, but this cycle's DNS stage failed.
     super::publish_monitor(&tx, 7, 0, diagnostic_dns_timeout(), HealthState::Healthy);
     let current = tx.borrow().clone();
-    assert_eq!(current.phase, super::Phase::Verifying);
+    assert_eq!(current.phase, super::Phase::Connected);
     assert_eq!(current.health.state, HealthState::Checking);
     assert!(!current.health.issues.is_empty());
+}
+
+#[test]
+fn local_activation_waits_for_real_traffic_before_publishing_success() {
+    let (tx, _) = tokio::sync::watch::channel(super::Status::default());
+    let local_only = Evidence {
+        adapter: true,
+        route: true,
+        ..Evidence::default()
+    };
+    super::publish(
+        &tx,
+        1,
+        super::Phase::Verifying,
+        0,
+        None,
+        Some(local_only.clone()),
+    );
+    assert_eq!(tx.borrow().phase, super::Phase::Verifying);
+    assert_eq!(tx.borrow().health.last_success_unix_ms, None);
+    assert_eq!(tx.borrow().health.state, HealthState::Unknown);
+    let mut policy = Policy::default();
+    for _ in 0..4 {
+        let report = MonitoringReport {
+            evidence: local_only.clone(),
+            failures: vec![StageFailure {
+                stage: "tun_dns_udp_v4",
+                error: ConnectionError::Timeout,
+            }],
+        };
+        let decision = policy.observe(&report);
+        assert!(!decision.reconnect);
+        super::publish_monitor(&tx, 1, 0, report, decision.state);
+        assert_eq!(tx.borrow().phase, super::Phase::Verifying);
+        assert_eq!(tx.borrow().health.last_success_unix_ms, None);
+        assert_eq!(tx.borrow().health.state, HealthState::Checking);
+    }
+    super::publish_monitor(&tx, 1, 0, healthy(), HealthState::Healthy);
+    assert!(tx.borrow().health.last_success_unix_ms.is_some());
+    assert!(tx.borrow().traffic_ready());
+}
+
+#[test]
+fn monitor_deadline_without_route_failure_cannot_restart_an_owned_tunnel() {
+    let mut policy = Policy::default();
+    let report = MonitoringReport {
+        evidence: Evidence::default(),
+        failures: vec![StageFailure {
+            stage: "monitor_deadline",
+            error: ConnectionError::Timeout,
+        }],
+    };
+    for _ in 0..3 {
+        assert!(!policy.observe(&report).reconnect);
+    }
+}
+
+#[test]
+fn full_outage_retries_one_worker_per_episode_without_releasing_routes() {
+    let mut recovery = WorkerRecovery::default();
+    let mut lost = diagnostic_dns_timeout();
+    lost.evidence.proxy_https = false;
+    lost.evidence.https_v4 = false;
+    lost.evidence.dns_udp_v4 = false;
+    lost.failures.push(StageFailure {
+        stage: "proxy_https",
+        error: ConnectionError::Timeout,
+    });
+    for _ in 0..2 {
+        assert!(!recovery.observe(&lost));
+        assert!(!recovery.observe(&lost));
+        assert!(recovery.observe(&lost));
+        for _ in 0..100 {
+            assert!(!recovery.observe(&lost));
+        }
+        assert!(!recovery.observe(&healthy()));
+    }
+    for _ in 0..100 {
+        assert!(!recovery.observe(&diagnostic_dns_timeout()));
+        assert!(!recovery.observe(&tun_https_unavailable()));
+        assert!(!recovery.observe(&route_unavailable()));
+    }
+}
+
+#[test]
+fn late_udp_failure_cannot_enable_a_success_toast() {
+    let (tx, _) = tokio::sync::watch::channel(super::Status::default());
+    super::publish_monitor(&tx, 7, 0, healthy(), HealthState::Healthy);
+    assert!(tx.borrow().traffic_ready());
+    super::publish_monitor(&tx, 7, 0, diagnostic_dns_timeout(), HealthState::Degraded);
+    assert!(!tx.borrow().traffic_ready());
+    super::publish_monitor(&tx, 8, 0, diagnostic_dns_timeout(), HealthState::Healthy);
+    assert!(!tx.borrow().traffic_ready());
+}
+
+#[test]
+fn only_two_identical_new_network_samples_trigger_a_rebind() {
+    use super::health::{path_change, PathChange::*};
+    let mut pending = None;
+    for (sample, expected) in [
+        (Some(3), Unchanged),
+        (Some(4), Pending),
+        (Some(3), Unchanged),
+        (Some(4), Pending),
+        (None, Unchanged),
+        (Some(4), Pending),
+        (Some(5), Pending),
+        (Some(5), Confirmed),
+    ] {
+        assert_eq!(path_change(&3, &mut pending, sample), expected);
+    }
 }

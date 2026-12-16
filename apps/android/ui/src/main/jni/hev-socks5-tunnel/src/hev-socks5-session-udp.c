@@ -164,6 +164,9 @@ hev_socks5_session_udp_fwd_b (HevSocks5SessionUDP *self, unsigned int num)
         return -1;
     }
 
+    /* recvmmsg already consumed this batch. Drop only the affected datagram
+     * on transient pressure. Retrying the whole batch would replay packets,
+     * and no reference to the stack-backed payload may survive this call. */
     for (i = 0; i < res; i++) {
         ip_addr_t saddr;
         struct pbuf *b;
@@ -178,14 +181,14 @@ hev_socks5_session_udp_fwd_b (HevSocks5SessionUDP *self, unsigned int num)
             ret = hev_socks5_addr_into_lwip (msgv[i].addr, &saddr, &port);
             if (ret < 0) {
                 LOG_D ("%p socks5 session udp fwd b addr", self);
-                return -1;
+                continue;
             }
         }
 
         b = pbuf_alloc_reference (msgv[i].buf, msgv[i].len, PBUF_REF);
         if (!b) {
             LOG_D ("%p socks5 session udp fwd b buf", self);
-            return -1;
+            continue;
         }
 
         hev_task_mutex_lock (self->mutex);
@@ -193,6 +196,8 @@ hev_socks5_session_udp_fwd_b (HevSocks5SessionUDP *self, unsigned int num)
         hev_task_mutex_unlock (self->mutex);
 
         pbuf_free (b);
+        if (err == ERR_WOULDBLOCK || err == ERR_MEM || err == ERR_BUF)
+            continue;
         if (err != ERR_OK) {
             LOG_D ("%p socks5 session udp fwd b send", self);
             return -1;
@@ -312,7 +317,6 @@ hev_socks5_session_udp_splice (HevSocks5Session *base)
 {
     HevSocks5SessionUDP *self = HEV_SOCKS5_SESSION_UDP (base);
     HevTask *task = hev_task_self ();
-    int res_f = 1, res_b = 1;
     int num;
     int fd;
 
@@ -325,6 +329,7 @@ hev_socks5_session_udp_splice (HevSocks5Session *base)
 
     for (;;) {
         HevTaskYieldType type;
+        int res_f, res_b;
 
         if (HEV_SOCKS5 (self)->timeout == 0)
             break; /* Explicit shutdown must never open another association. */
@@ -344,21 +349,18 @@ hev_socks5_session_udp_splice (HevSocks5Session *base)
             }
             if (udp_reassociate (self) < 0)
                 break;
-            res_f = res_b = 1;
         }
 
-        if (res_f >= 0)
-            res_f = hev_socks5_session_udp_fwd_f (self, num);
-        if (res_b >= 0)
-            res_b = hev_socks5_session_udp_fwd_b (self, num);
-
-        if (res_f > 0 || res_b > 0)
-            type = HEV_TASK_YIELD;
-        else if ((res_f & res_b) == 0)
-            type = HEV_TASK_WAITIO;
-        else
+        /* UDP has no half-close. Retire a broken association instead of
+         * keeping it alive indefinitely on traffic in the other direction. */
+        res_f = hev_socks5_session_udp_fwd_f (self, num);
+        if (res_f < 0)
+            break;
+        res_b = hev_socks5_session_udp_fwd_b (self, num);
+        if (res_b < 0)
             break;
 
+        type = (res_f || res_b) ? HEV_TASK_YIELD : HEV_TASK_WAITIO;
         if (task_io_yielder (type, self))
             break;
     }

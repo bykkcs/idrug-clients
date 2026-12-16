@@ -65,9 +65,13 @@ internal object ConfigurationProbeClient {
             for (indices in batches) {
                 val entries = indices.map(encoded::get)
                 val payload = entries.joinToString(",", "[", "]") { it.second }
-                withContext(Dispatchers.Main.immediate) {
-                    runBatch(entries.map { it.first }, payload, physicalNetworkHandle) { index, raw ->
-                        trySend(entries[index].first.id to ProbeLatency.result(raw))
+                withContext(Dispatchers.IO) {
+                    openProbeBatch(Application.get().cacheDir, payload).use { descriptor ->
+                        withContext(Dispatchers.Main.immediate) {
+                            runBatch(entries.map { it.first }, descriptor, physicalNetworkHandle) { index, raw ->
+                                trySend(entries[index].first.id to ProbeLatency.result(raw))
+                            }
+                        }
                     }
                 }
             }
@@ -77,7 +81,7 @@ internal object ConfigurationProbeClient {
 
     private suspend fun runBatch(
         configurations: List<ProxyConfiguration>,
-        payload: String,
+        descriptor: android.os.ParcelFileDescriptor,
         physicalNetworkHandle: Long?,
         publish: (Int, Int) -> Unit
     ) {
@@ -100,7 +104,7 @@ internal object ConfigurationProbeClient {
                             what = 1
                             replyTo = message.replyTo
                             data = Bundle().apply {
-                                putString("configurations", payload)
+                                putParcelable("configurations", descriptor)
                                 physicalNetworkHandle?.let { putLong("physicalNetworkHandle", it) }
                             }
                         }) }.onFailure { finished.complete(Unit) }
@@ -116,6 +120,7 @@ internal object ConfigurationProbeClient {
                     }
                 }
                 3 -> finished.complete(Unit)
+                4 -> finished.completeExceptionally(ProbeNetworkUnavailable())
             }
             true
         })
@@ -144,6 +149,8 @@ internal object ConfigurationProbeClient {
             for (index in received.indices) if (!received[index]) publish(index, -1)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (unavailable: ProbeNetworkUnavailable) {
+            throw unavailable
         } catch (_: Exception) {
             for (index in received.indices) if (!received[index]) publish(index, -1)
         } finally {

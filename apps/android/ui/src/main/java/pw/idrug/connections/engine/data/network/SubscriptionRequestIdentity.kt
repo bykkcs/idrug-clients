@@ -168,5 +168,5 @@ internal object SubscriptionRequestIdentityFactory {
     // Cache validators also scope the locally parsed representation. Bump this
     // whenever a parser fix must re-read an otherwise unchanged HTTP payload.
     private const val IDENTITY_REVISION_VERSION =
-        "subscription-identity-v3-full-profiles"
+        "subscription-identity-v7-app-exclusions"
 }

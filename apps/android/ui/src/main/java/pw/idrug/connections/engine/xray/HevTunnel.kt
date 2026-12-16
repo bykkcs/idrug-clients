@@ -112,8 +112,8 @@ internal class HevTunnel(
         appendLine("  udp-copy-buffer-nums: 8")
         appendLine("  max-session-count: $maxSessions")
         appendLine("  connect-timeout: 10000")
-        appendLine("  tcp-read-write-timeout: 300000")
-        appendLine("  udp-read-write-timeout: 60000")
+        appendLine("  tcp-read-write-timeout: 120000")
+        appendLine("  udp-read-write-timeout: 45000")
         appendLine("  log-file: null")
         appendLine("  log-level: error")
     }

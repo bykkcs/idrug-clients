@@ -1,2 +1,0 @@
-# Unified-diff context requires a leading space before source indentation.
-*.patch -whitespace

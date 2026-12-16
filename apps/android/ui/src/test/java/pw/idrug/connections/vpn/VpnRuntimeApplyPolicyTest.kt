@@ -13,7 +13,7 @@ class VpnRuntimeApplyPolicyTest {
             runtimeApplyScopeForPreference("routingChanged")
         )
         assertEquals(
-            VpnRuntimeApplyScope.TUN,
+            VpnRuntimeApplyScope.WEBSITE,
             runtimeApplyScopeForPreference("proxyMode")
         )
         assertEquals(
@@ -33,6 +33,7 @@ class VpnRuntimeApplyPolicyTest {
             runtimeApplyScopeForPreference(SystemTrafficRule.XUDP.preferenceKey)
         )
         assertEquals(VpnRuntimeApplyScope.TUN, runtimeApplyScopeForPreference("dnsProvider"))
+        assertEquals(VpnRuntimeApplyScope.WEBSITE, runtimeApplyScopeForPreference("smartOverlayFullProfile"))
         assertNull(runtimeApplyScopeForPreference("liveUsageChip"))
     }
 

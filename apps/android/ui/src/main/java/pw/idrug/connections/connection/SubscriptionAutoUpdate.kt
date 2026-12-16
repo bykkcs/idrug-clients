@@ -34,7 +34,7 @@ object SubscriptionAutoUpdateScheduler {
 
         val preferences = context.getSharedPreferences(IDrugPreferences.ENGINE, Context.MODE_PRIVATE)
         val intervalHours = SubscriptionRefreshPolicy.interval(
-            preferences.getInt(SubscriptionRefreshPolicy.INTERVAL_KEY, 1)
+            preferences.getInt(SubscriptionRefreshPolicy.INTERVAL_KEY, SubscriptionRefreshPolicy.DEFAULT_INTERVAL_HOURS)
         ).toLong()
         val request = PeriodicWorkRequestBuilder<SubscriptionAutoUpdateWorker>(
             intervalHours,
@@ -63,19 +63,25 @@ class SubscriptionAutoUpdateWorker(
     workerParameters: WorkerParameters
 ) : CoroutineWorker(appContext, workerParameters) {
     override suspend fun doWork(): Result {
+        val preferences = applicationContext.getSharedPreferences(IDrugPreferences.ENGINE, Context.MODE_PRIVATE)
+        if (!preferences.getBoolean(SubscriptionAutoUpdateScheduler.PREFERENCE_KEY, true)) return Result.success()
         val repository = Application.getConnectionRepository()
+        // Standalone profiles can use Smart even when there is no subscription to refresh.
+        runCatchingPreservingCancellation { repository.refreshSmartRouting(SMART_BACKGROUND_MIN_INTERVAL_MS) }
         val subscriptions = repository.externalSubscriptionsDueForAutomaticRefresh()
         if (subscriptions.isEmpty()) return Result.success()
 
         var refreshed = 0
+        var failed = 0
         var retryableFailures = 0
         subscriptions.forEach { subscriptionId ->
             currentCoroutineContext().ensureActive()
             runCatchingPreservingCancellation {
-                repository.refreshSubscription(subscriptionId)
+                repository.refreshSubscriptionIfDue(subscriptionId)
             }
-                .onSuccess { refreshed++ }
+                .onSuccess { performed -> if (performed) refreshed++ }
                 .onFailure { failure ->
+                    failed++
                     if (
                         failure.subscriptionFailureRetryability() ==
                         SubscriptionFailureRetryability.RETRYABLE
@@ -85,7 +91,7 @@ class SubscriptionAutoUpdateWorker(
                 }
         }
 
-        if (refreshed > 0) {
+        if (refreshed > 0 || failed > 0) {
             applicationContext.sendBroadcast(
                 Intent(SubscriptionAutoUpdateScheduler.ACTION_SUBSCRIPTIONS_UPDATED)
                     .setPackage(applicationContext.packageName)

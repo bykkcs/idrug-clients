@@ -190,11 +190,9 @@ async fn deployed_profile_dto_uses_canonical_telegram_id_not_database_row_id() {
 
 #[tokio::test]
 async fn gaming_entitlement_uses_separate_profile_and_explicit_revocation_wins() {
-    use base64::Engine;
     use idrug_core::subscription::Profile;
     let f = fixture(vec![]);
-    let key = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
-    let ini=format!("[Interface]\nPrivateKey = {key}\nAddress = 10.66.0.2/32\nDNS = 1.1.1.1\nJc = 4\n[Peer]\nPublicKey = {key}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = vpn.example.com:443\nPersistentKeepalive = 25");
+    let ini = json!({"outbounds":[{"tag":"gaming","protocol":"hysteria","settings":{"version":2,"address":"vpn.example.com","port":443},"streamSettings":{"network":"hysteria","security":"tls","hysteriaSettings":{"version":2,"auth":"test-only"}}}]});
     f.store
         .lock()
         .unwrap()
@@ -205,7 +203,7 @@ async fn gaming_entitlement_uses_separate_profile_and_explicit_revocation_wins()
         .unwrap();
     assert!(matches!(
         f.account.gaming_profile().unwrap(),
-        Profile::Awg(_)
+        Profile::Json(_)
     ));
     f.store
         .lock()
@@ -221,10 +219,7 @@ async fn gaming_entitlement_uses_separate_profile_and_explicit_revocation_wins()
         .unwrap()
         .set_many(BTreeMap::from([("profile".into(), json!({}))]))
         .unwrap();
-    assert!(matches!(
-        f.account.gaming_profile().unwrap(),
-        Profile::Awg(_)
-    ));
+    assert!(f.account.gaming_profile().is_err());
     f.account.logout().await.unwrap();
     assert!(f.account.gaming_profile().is_err());
 }

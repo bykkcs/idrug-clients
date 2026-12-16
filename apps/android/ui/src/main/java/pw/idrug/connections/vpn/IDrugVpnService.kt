@@ -77,7 +77,8 @@ private data class NetworkCapabilityFingerprint(
     val transports: Int,
     val validated: Boolean,
     val notSuspended: Boolean,
-    val notMetered: Boolean
+    val notMetered: Boolean,
+    val captivePortal: Boolean
 )
 
 class IDrugVpnService : VpnService() {
@@ -185,14 +186,40 @@ class IDrugVpnService : VpnService() {
     private var lastNotificationTx = 0L
     private var lastNotificationSampleAt = 0L
     @Volatile private var activeProbeClient: OkHttpClient? = null
+    private fun canRunBackgroundProbes(): Boolean =
+        getSystemService(PowerManager::class.java).allowsTunnelProbes()
+
+    // Serialize the power sample AND the write with loss/idle callbacks. A worker
+    // resuming after SCREEN_ON must never apply a previously sampled "asleep".
+    // During core preparation the new binding is not yet published as connected.
+    private fun reconcileNativeProbes(core: ProxyTunnelCore? = xrayCore, preparingPath: Boolean = false) {
+        if (core == null) return
+        synchronized(networkCapabilityFingerprints) {
+            if (xrayCore !== core || serviceDestroyed || stopping) return
+            val usable = preparingPath || healthPathGeneration() != null
+            core.physicalNetworkAvailable(usable && canRunBackgroundProbes())
+        }
+    }
+
+    private fun pauseNativeProbes() {
+        synchronized(networkCapabilityFingerprints) { xrayCore?.physicalNetworkAvailable(false) }
+    }
+
+    private val screenOffQuiesce = Runnable {
+        if (!isDeviceInteractive()) {
+            pauseNativeProbes()
+            val request = lifecycleRequest.get()
+            val core = xrayCore
+            enqueueLifecycle {
+                if (ownsLifecycleRequest(request) && !serviceDestroyed &&
+                    core != null && xrayCore === core && core.isReady) {
+                    core.retireIdleTransports()
+                }
+            }
+        }
+    }
     // Duplicate ownership keeps Android's VPN route installed across native engine replacement.
     @Volatile private var continuityFd: ParcelFileDescriptor? = null
-    @Volatile private var automaticRecovery = false
-    @Volatile internal var automaticFailoverChecking = false
-        private set
-    @Volatile private var automaticTarget: ProxyConfiguration? = null
-    internal val automaticTargetConfigurationId: java.util.UUID?
-        get() = automaticTarget?.id?.takeIf { automaticFailoverChecking || failoverHolding }
     private val notificationPublisher = ConnectionNotificationPublisher()
     private val liveNotificationUpdater = object : Runnable {
         override fun run() {
@@ -296,15 +323,16 @@ class IDrugVpnService : VpnService() {
         if (!ownsLifecycleRequest(request)) return
         IDrugDiagnostics.mark("runtime apply scopes=${scopes.sortedBy { it.ordinal }}")
 
+        val rebuildTun = VpnRuntimeApplyScope.TUN in scopes || VpnRuntimeApplyScope.WEBSITE in scopes
         var applied = true
         var packetsReplaced = false
         if (scopes.any { it == VpnRuntimeApplyScope.ROUTING ||
-                it == VpnRuntimeApplyScope.XRAY || it == VpnRuntimeApplyScope.TUN
+                it == VpnRuntimeApplyScope.XRAY || rebuildTun
             }
         ) {
             applied = reconfigureActiveXray(core, config) { packetsReplaced = true }
         }
-        if (applied && !packetsReplaced && VpnRuntimeApplyScope.TUN in scopes) {
+        if (applied && !packetsReplaced && rebuildTun) {
             applied = reapplyTunnelSettings(config)
         } else if (applied && !packetsReplaced && VpnRuntimeApplyScope.HEV in scopes) {
             applied = reapplyHevSettings()
@@ -487,7 +515,9 @@ class IDrugVpnService : VpnService() {
             } catch (failure: Exception) {
                 synchronized(lifecycleStateLock) {
                     if (!ownsLifecycleRequest(expectedRequest)) return@enqueueLifecycle
-                    clearRestartIntent()
+                    // A failed durable claim never starts native resources and must not
+                    // erase the existing crash-loop accounting as a side effect.
+                    if (failure !is VpnIntentPersistenceException) clearRestartIntent()
                     lastError = failure.message
                     lifecycleState = LifecycleState.IDLE
                     runtimeRequestedConnectionNonce = null
@@ -631,7 +661,6 @@ class IDrugVpnService : VpnService() {
         IDrugDiagnostics.warn("service onDestroy core=$hasTunnelCore tunFd=${tunFd != null}")
         val destroyRequest = if (!lifecycleExecutor.isShutdown) {
             synchronized(lifecycleStateLock) {
-                automaticRecovery = false
                 activeProbeClient?.dispatcher?.cancelAll()
                 lifecycleRequest.incrementAndGet()
             }
@@ -672,29 +701,22 @@ class IDrugVpnService : VpnService() {
         requestedAllowed: List<String>,
         requestedDisallowed: List<String>,
         preferInPlaceSwitch: Boolean,
-        expectedRequest: Long? = null,
         restoringProcess: Boolean = false
     ): Long? {
         val (request, switchInPlace) = synchronized(lifecycleStateLock) {
             if (subscriptionAccessStore.isConfigurationBlocked(config.id)) return null
-            if (expectedRequest != null && failoverToken() != expectedRequest) return null
-            if (expectedRequest != null) {
-                val prefs = currentPreferences()
-                val settings = pw.idrug.connections.connection.AutoFailoverSettings
-                // Recheck at acceptance, not just before asynchronous preparation/cancellation.
-                if (!prefs.getBoolean(settings.ENABLED, false) ||
-                    config.id.toString() !in settings.reserves(prefs)) return null
-            }
             // Persist accepted intent before creating native resources. Automatic
             // switches and process restores must not reset the crash-loop budget.
-            restartJournal.remember(config.id.toString(), bootCount, SystemClock.elapsedRealtime(),
-                preserveBudget = restoringProcess || expectedRequest != null)
+            try {
+                restartJournal.remember(config.id.toString(), bootCount, SystemClock.elapsedRealtime(),
+                    preserveBudget = restoringProcess)
+            } catch (failure: VpnIntentPersistenceException) {
+                IDrugDiagnostics.warn("connection intent persistence rejected")
+                throw failure
+            }
+            notificationHealth = null
             pendingNetworkStart = null
-            automaticRecovery = expectedRequest != null ||
-                pw.idrug.connections.connection.AutoFailoverSettings.canRecover(currentPreferences())
-            automaticFailoverChecking = expectedRequest != null
             recoveringPhysicalPath = false
-            automaticTarget = config.takeIf { expectedRequest != null }
             activeProbeClient?.dispatcher?.cancelAll()
             val routingUnchanged = requestedAllowed == allowedApplications &&
                 requestedDisallowed == disallowedApplications
@@ -745,29 +767,11 @@ class IDrugVpnService : VpnService() {
         return request
     }
 
-    private fun queueStop(
-        stopStartId: Int?,
-        expectedRequest: Long? = null,
-        onlyWhenRecoveryDisabled: Boolean = false
-    ) {
+    private fun queueStop(stopStartId: Int?) {
         val request = synchronized(lifecycleStateLock) {
-            // Settings cancellation cannot stop a newer manual START/SWITCH,
-            // nor a recovery that the user has enabled again in the meantime.
-            if (expectedRequest != null && expectedRequest != lifecycleRequest.get()) return
-            if (onlyWhenRecoveryDisabled &&
-                !pw.idrug.connections.connection.AutoFailoverSettings.mustStopCancelledRecovery(
-                    canRecover = pw.idrug.connections.connection.AutoFailoverSettings
-                        .canRecover(currentPreferences()),
-                    checking = automaticFailoverChecking,
-                    holdingWithoutCore = lifecycleState == LifecycleState.ERROR &&
-                        !hasTunnelCore && continuityFd != null
-                )) return
             clearRestartIntent()
             pendingNetworkStart = null
-            automaticRecovery = false
-            automaticFailoverChecking = false
             recoveringPhysicalPath = false
-            automaticTarget = null
             activeProbeClient?.dispatcher?.cancelAll()
             lifecycleRequest.incrementAndGet().also {
                 lifecycleState = LifecycleState.STOPPING
@@ -871,7 +875,13 @@ class IDrugVpnService : VpnService() {
             IDrugDiagnostics.error("switchVpn failed; previous Xray config retained", switchFailure)
             previousConfig?.let {
                 currentConfig = it
-                restartJournal.remember(it.id.toString(), bootCount, SystemClock.elapsedRealtime(), preserveBudget = true)
+                try {
+                    restartJournal.remember(it.id.toString(), bootCount, SystemClock.elapsedRealtime(), preserveBudget = true)
+                } catch (_: VpnIntentPersistenceException) {
+                    // A failed rollback intent must never authorize restoring the rejected target.
+                    clearRestartIntent()
+                    IDrugDiagnostics.warn("switch rollback intent persistence failed")
+                }
             }
             failStart(request, switchFailure?.message ?: "Xray profile switch timed out")
             if (!core.isReady || hevTunnel?.isReady != true) {
@@ -992,7 +1002,6 @@ class IDrugVpnService : VpnService() {
         DnsCache.setActiveProxyDomain(config.serverAddress)
 
         val prefs = currentPreferences()
-        val ipv6Dns = prefs.getBoolean("ipv6DnsEnabled", true)
 
         // Register protection and the physical path before Xray starts. The
         // local SOCKS endpoint can be prepared without owning Android's VPN
@@ -1043,7 +1052,7 @@ class IDrugVpnService : VpnService() {
         var startFailure: Throwable? = null
         val core: ProxyTunnelCore = XrayTunnelCore(this)
         xrayCore = core
-        core.physicalNetworkAvailable(true)
+        reconcileNativeProbes(core, preparingPath = true)
         val prewarmStartedAt = SystemClock.elapsedRealtime()
         IDrugDiagnostics.mark("startVpn xray prewarm begin")
         core.start(
@@ -1080,7 +1089,7 @@ class IDrugVpnService : VpnService() {
         }
 
         val handoverStartedAt = SystemClock.elapsedRealtime()
-        val fd = buildTunInterface(config) ?: run {
+        val fd = buildTunInterface() ?: run {
             logger.error("[VPN] Failed to set tunnel settings: Failed to establish TUN interface")
             IDrugDiagnostics.error("startVpn establish failed")
             failStart(
@@ -1103,7 +1112,7 @@ class IDrugVpnService : VpnService() {
                 socksPort = core.localProxyPort(),
                 credentials = core.localCredentials,
                 mtu = BuildConfig.TUNNEL_MTU,
-                ipv6Enabled = true,
+                ipv6Enabled = false,
                 icmpReplyEnabled = prefs.getBoolean(
                     SystemTrafficRule.ICMP_BYPASS.preferenceKey,
                     SystemTrafficRule.ICMP_BYPASS.defaultEnabled
@@ -1126,11 +1135,12 @@ class IDrugVpnService : VpnService() {
             acknowledgedConnectionNonce = connectionNonce
         }
         if (!publishedConnected) return
+        reconcileNativeProbes()
         IDrugRuntimeProfiler.recordVpnConnected()
         showForegroundNotification(config.name, connected = true, request = request)
         notifyTunnelStateChanged()
         startXrayPreferenceMonitoring()
-        IDrugDiagnostics.mark("startVpn engine=${core.choice.preference}-hev ready ipv6Dns=$ipv6Dns")
+        IDrugDiagnostics.mark("startVpn engine=${core.choice.preference}-hev ready ipv4")
 
         // Both monitors start in ensureRuntimeMonitoring().
     }
@@ -1191,8 +1201,9 @@ class IDrugVpnService : VpnService() {
                 return
             }
         val awgInterface = parsed.getInterface()
-        if (awgInterface.addresses.isEmpty()) {
-            failStart(request, "AmneziaWG configuration has no tunnel Address")
+        if (awgInterface.addresses.none { it.address is java.net.Inet4Address } ||
+            parsed.peers.any { it.endpoint.orElse(null)?.host?.contains(':') == true }) {
+            failStart(request, "AmneziaWG requires an IPv4 tunnel address and IPv4 endpoints")
             stopVpnBlocking(request = request, stopService = true, preserveError = true)
             return
         }
@@ -1244,19 +1255,18 @@ class IDrugVpnService : VpnService() {
         lastTunSetupError = null
         val builder = Builder().setSession(config.name).setBlocking(true)
         builder.setUnderlyingNetworks(arrayOf(selectedNetwork))
-        awgInterface.addresses.forEach { builder.addAddress(it.address, it.mask) }
-        awgInterface.dnsServers.forEach(builder::addDnsServer)
+        awgInterface.addresses.filter { it.address is java.net.Inet4Address }.forEach { builder.addAddress(it.address, it.mask) }
+        awgInterface.dnsServers.filterIsInstance<java.net.Inet4Address>().forEach(builder::addDnsServer)
         awgInterface.dnsSearchDomains.forEach(builder::addSearchDomain)
         var sawDefaultRoute = false
         parsed.peers.forEach { peer ->
-            peer.allowedIps.forEach { route ->
+            peer.allowedIps.filter { it.address is java.net.Inet4Address }.forEach { route ->
                 if (route.mask == 0) sawDefaultRoute = true
                 builder.addRoute(route.address, route.mask)
             }
         }
         if (!(sawDefaultRoute && parsed.peers.size == 1)) {
             builder.allowFamily(OsConstants.AF_INET)
-            builder.allowFamily(OsConstants.AF_INET6)
         }
         builder.setMtu(awgInterface.mtu.orElse(1280))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
@@ -1498,18 +1508,15 @@ class IDrugVpnService : VpnService() {
     ) {
         IDrugDiagnostics.warn("finishStopVpn stopService=$stopService tunFd=${tunFd != null}")
         val finalization = synchronized(lifecycleStateLock) {
-            val holdForRecovery = automaticRecovery &&
-                pw.idrug.connections.connection.AutoFailoverSettings.canRecover(currentPreferences()) &&
-                preserveError && continuityFd != null
             val decision = VpnLifecyclePolicy.stopFinalization(
                 completedRequest = request,
                 latestRequest = lifecycleRequest.get(),
-                stopServiceRequested = stopService && !holdForRecovery
+                stopServiceRequested = stopService
             )
             if (decision.ownsLatestRequest) {
                 if (processOwnership.owns(processOwnerToken)) IDrugRuntimeProfiler.recordVpnStopped()
                 val cleanupDisposition = VpnLifecyclePolicy.cleanupDisposition(
-                    restartAfterCleanup = restartAfterCleanup || holdForRecovery,
+                    restartAfterCleanup = restartAfterCleanup,
                     preserveDiagnosticError = preserveError
                 )
                 stopNetworkMonitoring()
@@ -1525,7 +1532,7 @@ class IDrugVpnService : VpnService() {
                 socketBinding.select(null)
                 tunFd?.close()
                 tunFd = null
-                if (!restartAfterCleanup && !holdForRecovery) {
+                if (!restartAfterCleanup) {
                     if (!serviceDestroyed) clearRestartIntent()
                     continuityFd?.close()
                     continuityFd = null
@@ -1535,15 +1542,14 @@ class IDrugVpnService : VpnService() {
                 amneziaWgTunnel = null
                 currentConfig = null
                 activeProbeClient?.let { client ->
+                    client.dispatcher.cancelAll()
                     client.connectionPool.evictAll()
-                    client.dispatcher.executorService.shutdown()
                 }
                 activeProbeClient = null
+                mainHandler.removeCallbacks(screenOffQuiesce)
                 acknowledgedConnectionNonce = null
-                if (!holdForRecovery) {
-                    allowedApplications = emptyList()
-                    disallowedApplications = emptyList()
-                }
+                allowedApplications = emptyList()
+                disallowedApplications = emptyList()
                 mainHandler.removeCallbacks(liveNotificationUpdater)
                 lastNotificationRx = 0L
                 lastNotificationTx = 0L
@@ -1554,7 +1560,6 @@ class IDrugVpnService : VpnService() {
                     // never expose an intermediate IDLE state to tile/UI.
                     lifecycleState = LifecycleState.CONNECTING
                     if (cleanupDisposition.clearDiagnosticError) lastError = null
-                    if (holdForRecovery) lifecycleState = LifecycleState.ERROR
                 } else {
                     if (cleanupDisposition.publishIdle) lifecycleState = LifecycleState.IDLE
                     if (cleanupDisposition.clearDiagnosticError) lastError = null
@@ -1667,11 +1672,11 @@ class IDrugVpnService : VpnService() {
                     lifecycleState == LifecycleState.CONNECTED && isRunning
                 } else {
                     lifecycleState == LifecycleState.PREPARING ||
-                        lifecycleState == LifecycleState.CONNECTING || failoverHolding
+                        lifecycleState == LifecycleState.CONNECTING
                 }
                 if (!ownsLifecycleRequest(request) || !stateMatches) return@notification
 
-                val verifiedConnected = connected && !automaticFailoverChecking
+                val verifiedConnected = connected
                 val content = notificationContent(configName, verifiedConnected)
                 publishForegroundNotification(content)
                 mainHandler.removeCallbacks(liveNotificationUpdater)
@@ -1732,15 +1737,10 @@ class IDrugVpnService : VpnService() {
         }
     }
 
-    private fun buildTunInterface(config: ProxyConfiguration): ParcelFileDescriptor? {
+    private fun buildTunInterface(): ParcelFileDescriptor? {
         lastTunSetupError = null
         IDrugDiagnostics.mark("buildTun begin allowed=${allowedApplications.size} disallowed=${disallowedApplications.size}")
         val prefs = getSharedPreferences(IDrugPreferences.ENGINE, Context.MODE_PRIVATE)
-        // Capture public IPv6 regardless of DNS preference or node reachability.
-        // A failed reachability probe must NEVER turn a VPN route into ISP bypass.
-        // Disabled IPv6 is rejected by Xray; no synchronous network probe on start.
-        val ipv6Enabled = prefs.getBoolean("ipv6DnsEnabled", true)
-
         val builder = Builder()
             // TUN IP
             .addAddress("192.0.2.2", 32)
@@ -1758,22 +1758,6 @@ class IDrugVpnService : VpnService() {
             .forEach(builder::addDnsServer)
 
         if (!applyApplicationRouting(builder)) return null
-
-        // IPv6: route public traffic plus the fake-IP prefix used by DNS interception.
-        // Excluded ranges:
-        //   fc00::/7  — unique-local (includes our fake IPv6 range fc00::x)
-        //   fe80::/10 — link-local
-        // Previously issued synthetic IPv6 addresses remain valid even after
-        // disabling new AAAA answers/public IPv6 routing in a later generation.
-        builder.addAddress("2001:db8::2", 128)
-        TunnelRoutePolicy.tunneledIpv6Routes.forEach { route ->
-            builder.addRoute(route.address, route.prefixLength)
-        }
-        if (ipv6Enabled) {
-            // IPv6 DNS queries also enter the local fake-IP interceptor.
-            selectedIpv6DnsServers(prefs.getString("dnsProvider", "cloudflare"))
-                .forEach(builder::addDnsServer)
-        }
 
         // Apply IPv4 bypass (exclude private/local ranges) via split routing.
         // Android has no addExcludedRoute API, so we replace the catch-all 0.0.0.0/0
@@ -1797,6 +1781,7 @@ class IDrugVpnService : VpnService() {
                 // network. Passing emptyArray() explicitly disables all
                 // underlying connectivity for the VPN.
                 selected.network?.let { builder.setUnderlyingNetworks(arrayOf(it)) }
+                // Android blocks IPv6 for included UIDs when no IPv6 configuration is supplied.
                 builder.establish().also {
                     IDrugDiagnostics.mark("buildTun establish returned=${it != null} networkGeneration=${selected.generation}")
                 }
@@ -1894,7 +1879,7 @@ class IDrugVpnService : VpnService() {
             IDrugDiagnostics.error("reapplyTunnelSettings HEV stop failed", it)
             return false
         }
-        val newFd = buildTunInterface(config)
+        val newFd = buildTunInterface()
         if (newFd != null) {
             retainContinuity(newFd)
             val newHev = newHevTunnel()
@@ -1904,7 +1889,7 @@ class IDrugVpnService : VpnService() {
                     socksPort = core.localProxyPort(),
                     credentials = core.localCredentials,
                     mtu = BuildConfig.TUNNEL_MTU,
-                    ipv6Enabled = true,
+                    ipv6Enabled = false,
                     icmpReplyEnabled = currentPreferences().getBoolean(
                         SystemTrafficRule.ICMP_BYPASS.preferenceKey,
                         SystemTrafficRule.ICMP_BYPASS.defaultEnabled
@@ -1946,7 +1931,7 @@ class IDrugVpnService : VpnService() {
                 socksPort = core.localProxyPort(),
                 credentials = core.localCredentials,
                 mtu = BuildConfig.TUNNEL_MTU,
-                ipv6Enabled = true,
+                ipv6Enabled = false,
                 icmpReplyEnabled = prefs.getBoolean(
                     SystemTrafficRule.ICMP_BYPASS.preferenceKey,
                     SystemTrafficRule.ICMP_BYPASS.defaultEnabled
@@ -1963,7 +1948,7 @@ class IDrugVpnService : VpnService() {
                     socksPort = core.localProxyPort(),
                     credentials = core.localCredentials,
                     mtu = BuildConfig.TUNNEL_MTU,
-                    ipv6Enabled = true,
+                    ipv6Enabled = false,
                     icmpReplyEnabled = prefs.getBoolean(
                         SystemTrafficRule.ICMP_BYPASS.preferenceKey,
                         SystemTrafficRule.ICMP_BYPASS.defaultEnabled
@@ -2011,10 +1996,10 @@ class IDrugVpnService : VpnService() {
             .mapNotNull { network ->
                 val capabilities = cm.getNetworkCapabilities(network)
                     ?: return@mapNotNull null
-                if (!capabilities.isUsableUnderlyingNetwork() ||
-                    !capabilities.toUnderlyingNetworkFingerprint().notSuspended
-                ) return@mapNotNull null
-                network to underlyingNetworkScore(capabilities.toUnderlyingNetworkFingerprint())
+                if (!capabilities.isUsableUnderlyingNetwork()) return@mapNotNull null
+                val path = capabilities.toUnderlyingNetworkFingerprint()
+                if (!path.notSuspended) return@mapNotNull null
+                network to underlyingNetworkScore(path)
             }
         return selectRankedNetwork(candidates, socketBinding.snapshot().network, cm.activeNetwork)
     }
@@ -2031,7 +2016,8 @@ class IDrugVpnService : VpnService() {
             // usable network as suspended merely because they cannot report it.
             notSuspended = Build.VERSION.SDK_INT < Build.VERSION_CODES.P ||
                 hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED),
-            notMetered = hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            notMetered = hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+            captivePortal = hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
         )
 
     private fun underlyingNetworkScore(fingerprint: NetworkCapabilityFingerprint): Int {
@@ -2100,8 +2086,9 @@ class IDrugVpnService : VpnService() {
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities): Unit = synchronized(networkCapabilityFingerprints) {
                 if (networkCallback !== this) return
                 IDrugRuntimeProfiler.recordNetworkCallback(IDrugRuntimeProfiler.NetworkCallbackType.CAPABILITIES)
+                val selected = socketBinding.snapshot().network
                 if (!caps.isUsableUnderlyingNetwork()) {
-                    if (network == socketBinding.snapshot().network) {
+                    if (network == selected) {
                         // A short INTERNET-capability loss can recover before
                         // the debounced refresh sees it. Keep that edge so the
                         // native health gate is reopened on the same Network.
@@ -2115,20 +2102,26 @@ class IDrugVpnService : VpnService() {
                     return
                 }
                 val fingerprint = caps.toUnderlyingNetworkFingerprint()
-                if (network == socketBinding.snapshot().network && !fingerprint.notSuspended)
+                if (network == selected && !fingerprint.notSuspended)
                     xrayCore?.physicalNetworkAvailable(false)
                 // Keep the interruption edge even if resume arrives inside the
                 // debounce window. The Network ID need not change on LTE loss.
                 networkInterruptions.observe(
-                    network, socketBinding.snapshot().network, fingerprint.notSuspended
+                    network, selected, fingerprint.notSuspended
                 )
                 val previous = networkCapabilityFingerprints.put(network, fingerprint)
-                networkInterruptions.observeValidation(network, socketBinding.snapshot().network,
+                networkInterruptions.observeValidation(network, selected,
                     previous?.validated, fingerprint.validated)
                 // Android frequently reports bandwidth-only capability updates.
                 // They do not change the socket path and must not trigger a
                 // complete network scan or a tunnel restart.
                 if (previous == fingerprint) return
+                // Portal login can complete without a new Network or tunnel.
+                // Wake the passive monitor on this edge even if validation is unchanged.
+                if (network == selected && (previous?.captivePortal == true) != fingerprint.captivePortal) {
+                    reconcileNativeProbes()
+                    notifyTunnelStateChanged()
+                }
                 IDrugDiagnostics.mark(
                     "network capabilities changed network=$network " +
                         "transports=${transportSummary(fingerprint.transports)} " +
@@ -2178,7 +2171,12 @@ class IDrugVpnService : VpnService() {
     private fun LinkProperties.fingerprint() = NetworkLinkFingerprint(
         interfaceName = interfaceName,
         addresses = linkAddresses.map { "${it.address.hostAddress}/${it.prefixLength}" }.toSet(),
-        routes = routes.map { "${it.destination}|${it.gateway?.hostAddress}|${it.`interface`}|${it.type}" }.toSet(),
+        routes = routes.map { route ->
+            // RouteInfo.getType is public only since API33. Older devices still
+            // track destination/gateway/interface changes without invoking it.
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) route.type.toString() else "legacy"
+            "${route.destination}|${route.gateway?.hostAddress}|${route.`interface`}|$type"
+        }.toSet(),
         dnsServers = dnsServers.mapNotNull { it.hostAddress }.sorted(),
         searchDomains = domains,
         privateDnsActive = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && isPrivateDnsActive,
@@ -2241,15 +2239,16 @@ class IDrugVpnService : VpnService() {
     private fun startScreenStateMonitoring() {
         if (screenStateReceiver != null) return
         val powerManager = getSystemService(PowerManager::class.java)
-        fun lightIdle() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            powerManager?.isDeviceLightIdleMode == true
-        val idleTransition = DeviceIdleTransition(powerManager?.isDeviceIdleMode == true, lightIdle())
+        val idleTransition = DeviceIdleTransition(
+            powerManager?.isDeviceIdleMode == true, powerManager.inLightIdle()
+        ) { pauseNativeProbes() }
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 when (intent.action) {
                     PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED,
                     PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED -> {
-                        if (idleTransition.update(powerManager?.isDeviceIdleMode == true, lightIdle())) {
+                        if (idleTransition.update(powerManager?.isDeviceIdleMode == true, powerManager.inLightIdle())) {
+                            reconcileNativeProbes()
                             val request = lifecycleRequest.get()
                             val core = xrayCore
                             enqueueLifecycle {
@@ -2269,14 +2268,28 @@ class IDrugVpnService : VpnService() {
                         // A live speed chip is not visible with the display off.
                         // Stop its five-second notification wakeups until wake.
                         mainHandler.removeCallbacks(liveNotificationUpdater)
+                        mainHandler.removeCallbacks(screenOffQuiesce)
+                        mainHandler.postDelayed(screenOffQuiesce, SCREEN_OFF_QUIESCE_DELAY_MS)
                     }
                     Intent.ACTION_SCREEN_ON -> {
+                        mainHandler.removeCallbacks(screenOffQuiesce)
                         val sleepSecs = if (sleepTimestampMillis == 0L) 0L else
                             (SystemClock.elapsedRealtime() - sleepTimestampMillis) / 1000L
                         // SCREEN_ON is the single authoritative wake edge.
                         // Connectivity callbacks still cover a real path
                         // change that happens between screen-on and unlock.
                         sleepTimestampMillis = 0L
+                        reconcileNativeProbes()
+                        if (sleepSecs >= 60L) {
+                            val request = lifecycleRequest.get()
+                            val core = xrayCore
+                            enqueueLifecycle {
+                                if (ownsLifecycleRequest(request) && !serviceDestroyed &&
+                                    core != null && xrayCore === core && core.isReady) {
+                                    core.retireIdleTransports()
+                                }
+                            }
+                        }
                         val runningAtWake = isRunning
                         val liveUsageChipEnabled = runningAtWake && currentConfig != null &&
                             getSharedPreferences(IDrugPreferences.ENGINE, Context.MODE_PRIVATE)
@@ -2331,6 +2344,7 @@ class IDrugVpnService : VpnService() {
     }
 
     private fun stopScreenStateMonitoring() {
+        mainHandler.removeCallbacks(screenOffQuiesce)
         val r = screenStateReceiver ?: return
         screenStateReceiver = null
         sleepTimestampMillis = 0L
@@ -2512,7 +2526,7 @@ class IDrugVpnService : VpnService() {
             check(socketBinding.select(network)) { "Physical network selection failed" }
             DnsCache.setUnderlyingNetwork(network)
             DnsCache.invalidateUnderlyingNetwork(network)
-            core?.physicalNetworkAvailable(true)
+            reconcileNativeProbes(core, preparingPath = true)
             Unit
         }
         if (awg != null) {
@@ -2539,21 +2553,35 @@ class IDrugVpnService : VpnService() {
             scheduleNetworkPathRefresh()
             return
         }
+        // Xray restarted its SOCKS listeners. On a physical handover the old TUN
+        // still contains streams bound to the retired listeners. Replace it so
+        // clients receive a new Android Network and establish fresh connections.
+        val replaceTun = core != null &&
+            lastUnderlyingNetwork != network
+        if (replaceTun && !reapplyTunnelSettings(config)) {
+            lastNetworkAvailable = false
+            updateLifecycleIfOwned(request) { recoveringPhysicalPath = false }
+            failStart(request, "Failed to re-establish the VPN interface after network change")
+            scheduleNetworkRecoveryRetry(network, request, revision)
+            return
+        }
         lastUnderlyingNetwork = network
         lastUnderlyingTransports = transportBitmask(currentCaps)
         lastNetworkAvailable = true
         hasObservedUnderlyingNetwork = true
         networkInterruptions.acknowledge(network, revision)
         cancelNetworkRecoveryRetry()
-        updateLifecycleIfOwned(request) {
+        val connected = updateLifecycleIfOwned(request) {
             recoveringPhysicalPath = false
             lifecycleState = LifecycleState.CONNECTED
             lastError = null
             acknowledgedConnectionNonce = nonce
         }
+        if (!connected) return
+        reconcileNativeProbes()
         showForegroundNotification(config.name, true, request)
         notifyTunnelStateChanged()
-        IDrugDiagnostics.mark("engine network recovery complete tunRetained=true")
+        IDrugDiagnostics.mark("engine network recovery complete tunRetained=${!replaceTun}")
     }
 
     private fun cancelNetworkRecoveryRetry() = synchronized(lifecycleStateLock) {
@@ -2577,12 +2605,12 @@ class IDrugVpnService : VpnService() {
                 stopping = stopping || lifecycleState == LifecycleState.STOPPING,
                 ownsResources = owned,
                 physicalPathAvailable = physicalPathAvailable,
-                checkingReserve = automaticFailoverChecking,
-                waitingReserve = failoverHolding,
+                checkingReserve = false,
+                waitingReserve = false,
                 recoveringNetwork = recoveringPhysicalPath
             ),
             activeConfigurationId = currentConfig?.id,
-            targetConfigurationId = automaticTargetConfigurationId,
+            targetConfigurationId = null,
             ownsResources = owned
         )
     }
@@ -2630,6 +2658,32 @@ class IDrugVpnService : VpnService() {
         return if (parts.isEmpty()) "unknown" else parts.joinToString("+")
     }
 
+    @Volatile private var notificationHealth: pw.idrug.connections.connection.HealthState? = null
+
+    /** Evidence publication shares command acceptance's lock, so a completed STOP wins. */
+    internal fun publishHealthIfCurrent(request: Long, pathGeneration: Long?, publication: () -> Unit): Boolean {
+        var published = false
+        lifecycleRequest.publishIfCurrent(request) {
+            if (!serviceDestroyed && liveInstance === this && failoverToken() == request &&
+                (pathGeneration == null || socketBinding.snapshot().generation == pathGeneration)) {
+                publication()
+                published = true
+            }
+        }
+        return published
+    }
+
+    internal fun refreshHealthNotification(request: Long, health: pw.idrug.connections.connection.ConnectionHealthSnapshot) {
+        val quality = health.status.takeIf {
+            it == pw.idrug.connections.connection.HealthState.DEGRADED
+        }
+        synchronized(lifecycleStateLock) {
+            if (failoverToken() != request || notificationHealth == quality) return
+            notificationHealth = quality
+        }
+        showForegroundNotification(currentConfig?.name.orEmpty(), connected = true, request = request)
+    }
+
     private fun notificationContent(configName: String?, connected: Boolean): ConnectionNotificationContent {
         val prefs = getSharedPreferences(IDrugPreferences.ENGINE, Context.MODE_PRIVATE)
         val detailed = prefs.getBoolean("detailedNotification", true)
@@ -2637,17 +2691,15 @@ class IDrugVpnService : VpnService() {
         val cleanConfigName = configName?.let(::cleanProfileName)
         val speed = if (connected && liveUpdatesEnabled) currentNotificationSpeed() else null
         val statusTitle = getString(
-            if (automaticFailoverChecking) {
-                pw.idrug.connections.R.string.failover_reconnecting
-            } else if (failoverHolding) {
-                pw.idrug.connections.R.string.failover_waiting
-            } else if (connected) {
+            if (connected) {
                 pw.idrug.connections.R.string.vpn_notification_connected
             } else {
                 pw.idrug.connections.R.string.vpn_notification_connecting
             }
         )
         val contentDetail = when {
+            connected && notificationHealth == pw.idrug.connections.connection.HealthState.DEGRADED ->
+                getString(pw.idrug.connections.R.string.health_quality_degraded)
             connected && detailed && cleanConfigName != null && speed != null -> getString(
                 pw.idrug.connections.R.string.vpn_notification_connected_profile_speed,
                 cleanConfigName,
@@ -2745,12 +2797,6 @@ class IDrugVpnService : VpnService() {
         else -> listOf("1.1.1.1", "1.0.0.1")
     }
 
-    private fun selectedIpv6DnsServers(provider: String?): List<String> = when (provider) {
-        "google" -> listOf("2001:4860:4860::8888", "2001:4860:4860::8844")
-        "adguard" -> listOf("2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff")
-        else -> listOf("2606:4700:4700::1111", "2606:4700:4700::1001")
-    }
-
     private fun currentPreferences(): SharedPreferences =
         getSharedPreferences(IDrugPreferences.ENGINE, Context.MODE_PRIVATE)
 
@@ -2767,12 +2813,15 @@ class IDrugVpnService : VpnService() {
             SystemTrafficRule.MUX.defaultEnabled
         )
         return XrayConfigurationOptions(
+            applyDownloadedSmartRules = config.fullProfile?.hasRoutingRules == false &&
+                pw.idrug.connections.connection.resolveUserWebsiteRoutingMode(prefs.getString("userProxyMode", null),
+                    prefs.getString("proxyMode", null)) == pw.idrug.connections.connection.WebsiteRoutingMode.SMART,
             diagnosticLoggingEnabled = IDrugDiagnostics.isEnabled(),
             // The local-SOCKS topology does not pass this fd to Xray, but the
             // shared configuration model keeps it for direct-TUN unit tests.
             tunFd = tunFd?.fd ?: -1,
             mtu = BuildConfig.TUNNEL_MTU,
-            ipv6Enabled = prefs.getBoolean("ipv6DnsEnabled", true),
+            ipv6Enabled = false,
             dnsProvider = prefs.getString("dnsProvider", "cloudflare") ?: "cloudflare",
             dnsHijackEnabled = prefs.getBoolean(
                 SystemTrafficRule.DNS_HIJACK.preferenceKey,
@@ -2837,14 +2886,25 @@ class IDrugVpnService : VpnService() {
     internal fun failoverToken(): Long? = synchronized(lifecycleStateLock) {
         if (runtimeRequestedConnectionNonce == null || lifecycleState == LifecycleState.STOPPING ||
             lifecycleState == LifecycleState.IDLE) null
-        else if (isRunning || automaticFailoverChecking ||
-            (automaticRecovery && lifecycleState == LifecycleState.ERROR)) lifecycleRequest.get() else null
+        else if (isRunning) lifecycleRequest.get() else null
     }
 
     internal val nativeAutomaticSelection: Boolean get() = currentConfig?.fullProfile?.automatic == true
 
     internal fun failoverTransitioning(): Boolean =
         lifecycleState == LifecycleState.PREPARING || lifecycleState == LifecycleState.CONNECTING || stopping
+
+    /** Cached identity for timer invalidation. No ConnectivityManager calls on passive traffic. */
+    internal fun healthPathGeneration(): Long? {
+        if (physicalPathAvailable != true || recoveringPhysicalPath) return null
+        val selected = socketBinding.snapshot()
+        val network = selected.network ?: return null
+        synchronized(networkCapabilityFingerprints) {
+            if (networkCapabilityFingerprints[network]?.captivePortal == true ||
+                networkInterruptions.revision(network) != 0L) return null
+        }
+        return selected.generation
+    }
 
     internal fun failoverNetworkGeneration(): Pair<Long, Long>? {
         val network = findUnderlyingNetwork() ?: return null
@@ -2860,93 +2920,75 @@ class IDrugVpnService : VpnService() {
         // VPN fd for automatic recovery. In that one state, probe the current
         // physical path; a normal handover must still wait for route ownership.
         if (!pw.idrug.connections.connection.FailoverNetworkPathPolicy.canProbe(
-                network.networkHandle, selected.network?.networkHandle, failoverHolding)) return null
+                network.networkHandle, selected.network?.networkHandle, false)) return null
         return network.networkHandle to selected.generation
     }
 
-    internal val failoverHolding: Boolean
-        get() = automaticRecovery && continuityFd != null && lifecycleState == LifecycleState.ERROR
-
-    internal fun refreshAutomaticRecoverySettings() {
-        val stopRequest = synchronized(lifecycleStateLock) {
-            val settings = pw.idrug.connections.connection.AutoFailoverSettings
-            val enabled = settings.canRecover(currentPreferences())
-            activeProbeClient?.dispatcher?.cancelAll()
-            automaticRecovery = enabled
-            // Keep the verification marker when reserves change: only a
-            // successful traffic probe may promote a provisional successor.
-            if (settings.mustStopCancelledRecovery(
-                    canRecover = enabled,
-                    checking = automaticFailoverChecking,
-                    holdingWithoutCore = lifecycleState == LifecycleState.ERROR &&
-                        !hasTunnelCore && continuityFd != null
-                )) lifecycleRequest.get() else null
-        }
-        if (stopRequest != null) {
-            // Cancelling an unverified transition stops it, not the last
-            // healthy connection. Ordinary connected tunnels stay untouched.
-            queueStop(null, expectedRequest = stopRequest, onlyWhenRecoveryDisabled = true)
-        } else {
-            notifyTunnelStateChanged()
-        }
+    /** Layered evidence; an excluded UID cannot prove the packet path. */
+    internal suspend fun probeConnectionHealth(request: Long): pw.idrug.connections.connection.ConnectionHealthProbe {
+        val awg = amneziaWgTunnel != null
+        val core = if (awg) null else probeActiveTraffic(request)
+        if (failoverToken() != request) return pw.idrug.connections.connection.ConnectionHealthProbe(null, null)
+        val eligible = if (allowedApplications.isNotEmpty()) packageName in allowedApplications || awg
+            else awg // Xray's effective exclude-list always excludes this UID.
+        val path = if (eligible) probeActiveTraffic(request, vpnPath = true) else null
+        return pw.idrug.connections.connection.ConnectionHealthProbe(core, path, bypassed = !eligible)
     }
 
-    internal fun switchAutomatically(expectedRequest: Long, config: ProxyConfiguration): Long? {
-        return queueConfig(config, runtimeRequestedConnectionNonce ?: return null,
-            allowedApplications, disallowedApplications, preferInPlaceSwitch = true,
-            expectedRequest = expectedRequest)
-    }
-
-    internal fun reportFailoverExhausted(request: Long) {
-        if (updateLifecycleIfOwned(request) {
-            lastError = getString(pw.idrug.connections.R.string.failover_exhausted)
-            automaticFailoverChecking = false
-            lifecycleState = LifecycleState.ERROR
-        }) {
-            showForegroundNotification(currentConfig?.name.orEmpty(), connected = false, request = request)
-            notifyTunnelStateChanged()
+    private fun ownedProbeNetwork(): android.net.Network? {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return null
+        @Suppress("DEPRECATION")
+        val candidates = cm.allNetworks.filter { network ->
+            cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
         }
-    }
-
-    internal fun confirmAutomaticConnection(request: Long) {
-        if (updateLifecycleIfOwned(request) {
-            if (currentConfig != null && hasTunnelCore) {
-                automaticFailoverChecking = false
-                lifecycleState = LifecycleState.CONNECTED
-                lastError = null
-                acknowledgedConnectionNonce = runtimeRequestedConnectionNonce
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return candidates.singleOrNull { network ->
+                cm.getNetworkCapabilities(network)?.ownerUid == android.os.Process.myUid()
             }
-        }) {
-            showForegroundNotification(currentConfig?.name.orEmpty(), connected = true, request = request)
-            notifyTunnelStateChanged()
+        }
+        // API24-29 has no ownerUid. Match a unique visible VPN to this prepared
+        // package and the actual configured interface, never an arbitrary VPN.
+        // AWG transfers its fd to native code, so tunFd alone is not ownership.
+        if (!hasTunnelCore || (tunFd == null && amneziaWgTunnel?.isReady != true) ||
+            runCatching { VpnService.prepare(this) != null }.getOrDefault(true)) return null
+        val expected = if (amneziaWgTunnel != null) {
+            val raw = currentConfig?.amneziaWgConfig ?: return null
+            runCatching { AmneziaWgConfigSupport.parseForEngine(raw).getInterface().addresses
+                .map { it.address }.toSet() }.getOrNull() ?: return null
+        } else {
+            setOf(java.net.InetAddress.getByName("192.0.2.2"), java.net.InetAddress.getByName("2001:db8::2"))
+        }
+        if (expected.isEmpty()) return null
+        return candidates.singleOrNull { network ->
+            val links = runCatching { cm.getLinkProperties(network) }.getOrNull()
+            links != null && matchesLegacyVpnAddresses(expected, links.linkAddresses.map { it.address }.toSet())
         }
     }
 
     /** null means no safe probe route, not a failed server. Never holds a lifecycle/controller lock. */
-    internal suspend fun probeActiveTraffic(request: Long): Boolean? {
+    internal suspend fun probeActiveTraffic(request: Long, vpnPath: Boolean = amneziaWgTunnel != null): Boolean? {
         if (failoverToken() != request) return null
         if (!hasTunnelCore) return false
-        val builder = OkHttpClient.Builder()
+        val builder = SHARED_PROBE_HTTP_CLIENT.newBuilder()
             .connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.SECONDS))
             .connectTimeout(4, TimeUnit.SECONDS).readTimeout(4, TimeUnit.SECONDS)
             .callTimeout(5, TimeUnit.SECONDS)
             .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
-        if (amneziaWgTunnel != null) {
+        var selectedVpn: android.net.Network? = null
+        if (vpnPath) {
             val config = currentConfig ?: return null
-            val parsed = pw.idrug.connections.engine.data.model.AmneziaWgConfigSupport
-                .parseForEngine(requireNotNull(config.amneziaWgConfig))
-            val routes = parsed.peers.flatMap { it.allowedIps }
-            val ipv4 = routes.any { it.mask == 0 && it.address is java.net.Inet4Address }
-            val ipv6 = routes.any { it.mask == 0 && it.address !is java.net.Inet4Address }
+            val routes = config.amneziaWgConfig?.let {
+                pw.idrug.connections.engine.data.model.AmneziaWgConfigSupport.parseForEngine(it)
+                    .peers.flatMap { peer -> peer.allowedIps }
+            }
+            val ipv4 = routes == null || routes.any { it.mask == 0 && it.address is java.net.Inet4Address }
+            val ipv6 = routes == null || routes.any { it.mask == 0 && it.address !is java.net.Inet4Address }
             // Internet endpoints cannot diagnose a deliberately LAN-only tunnel.
-            if (!ipv4 && !ipv6) return null
-            val cm = getSystemService(ConnectivityManager::class.java) ?: return null
-            @Suppress("DEPRECATION")
-            val vpn = cm.allNetworks.firstOrNull {
-                cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-            } ?: return null
+            if (!ipv4) return null
+            val vpn = ownedProbeNetwork() ?: return null
+            selectedVpn = vpn
             builder.proxy(Proxy.NO_PROXY).socketFactory(vpn.socketFactory)
-                .dns { host -> vpn.getAllByName(host).filter { if (it is java.net.Inet4Address) ipv4 else ipv6 } }
+                .dns { host -> vpn.getAllByName(host).filterIsInstance<java.net.Inet4Address>() }
         } else {
             val core = xrayCore?.takeIf { it.isReady } ?: return false
             if (hevTunnel?.isReady != true) return false
@@ -2965,24 +3007,23 @@ class IDrugVpnService : VpnService() {
         val client = builder.build()
         synchronized(lifecycleStateLock) {
             if (failoverToken() != request) {
-                client.dispatcher.executorService.shutdown()
                 return null
             }
             activeProbeClient = client
         }
         try {
             val healthy = pw.idrug.connections.engine.data.network.trafficHealthProbe { url ->
-                failoverToken() == request && pw.idrug.connections.engine.data.network.probeHttp(client, url) > 0
+                failoverToken() == request && (selectedVpn == null || ownedProbeNetwork() == selectedVpn) &&
+                    pw.idrug.connections.engine.data.network.probeHttp(client, url) > 0
             }
             if (failoverToken() == request) {
                 IDrugDiagnostics.mark(if (healthy) "active tunnel health success" else "active tunnel health failure")
             }
-            return if (failoverToken() == request) healthy else null
+            return if (failoverToken() == request && (selectedVpn == null || ownedProbeNetwork() == selectedVpn)) healthy else null
         } finally {
             synchronized(lifecycleStateLock) { if (activeProbeClient === client) activeProbeClient = null }
             client.dispatcher.cancelAll()
             client.connectionPool.evictAll()
-            client.dispatcher.executorService.shutdown()
         }
     }
 
@@ -3021,6 +3062,17 @@ class IDrugVpnService : VpnService() {
         private const val AWG_DNS_RESOLUTION_ATTEMPTS = 3
         private const val AWG_DNS_RETRY_DELAY_MS = 500L
         private const val WAKE_PATH_REFRESH_MIN_SLEEP_SECONDS = 30L
+        private const val SCREEN_OFF_QUIESCE_DELAY_MS = 25_000L
+        private val SHARED_PROBE_HTTP_CLIENT: OkHttpClient by lazy {
+            val probeExecutor = java.util.concurrent.ThreadPoolExecutor(
+                0, 4, 30L, TimeUnit.SECONDS,
+                java.util.concurrent.SynchronousQueue()
+            ) { r -> Thread(r, "idrug-health-probe").apply { isDaemon = true } }
+            OkHttpClient.Builder()
+                .dispatcher(okhttp3.Dispatcher(probeExecutor))
+                .connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.SECONDS))
+                .build()
+        }
         const val ACTION_START = "pw.idrug.connections.START"
         const val ACTION_STOP = "pw.idrug.connections.STOP"
         const val ACTION_SWITCH_CONFIG = "pw.idrug.connections.SWITCH_CONFIG"

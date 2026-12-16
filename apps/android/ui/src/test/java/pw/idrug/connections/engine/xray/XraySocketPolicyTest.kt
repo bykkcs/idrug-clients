@@ -79,8 +79,8 @@ class XraySocketPolicyTest {
             assertEquals(overrides, preserved.getValue("streamSettings").jsonObject.getValue("sockopt"))
             val zeros = withSocketOptions(proxy(protocol), parse("""{"tcpKeepAliveIdle":0,"tcpKeepAliveInterval":0}"""))
             assertPolicy(XraySocketPolicy.apply(zeros).getValue("streamSettings").jsonObject,
-                idle = if (protocol == "freedom") 300 else 30,
-                interval = if (protocol == "freedom") 60 else 10)
+                idle = if (protocol == "freedom") 300 else 120,
+                interval = if (protocol == "freedom") 60 else 30)
         }
     }
 
@@ -161,7 +161,7 @@ class XraySocketPolicyTest {
     fun `runtime updates retain reverse pools and FakeDNS sniffing even when issuance stops`() {
         val baseline = build(proxy("vless"))
         val pools = baseline.getValue("fakeDns")
-        assertEquals(setOf("198.18.0.0/15", "fc00::/96"), pools.jsonArray.map {
+        assertEquals(setOf("198.18.0.0/15"), pools.jsonArray.map {
             it.jsonObject.getValue("ipPool").jsonPrimitive.content
         }.toSet())
         repeat(2) {
@@ -226,11 +226,11 @@ class XraySocketPolicyTest {
         return JsonObject(source + ("streamSettings" to JsonObject(stream + ("sockopt" to options))))
     }
 
-    private fun assertPolicy(stream: JsonObject, idle: Int = 30, interval: Int = 10) {
+    private fun assertPolicy(stream: JsonObject, idle: Int = 120, interval: Int = 30) {
         val options = stream.getValue("sockopt").jsonObject
         assertEquals(idle, options.getValue("tcpKeepAliveIdle").jsonPrimitive.int)
         assertEquals(interval, options.getValue("tcpKeepAliveInterval").jsonPrimitive.int)
-        assertEquals(12000, options.getValue("tcpUserTimeout").jsonPrimitive.int)
+        assertEquals(20000, options.getValue("tcpUserTimeout").jsonPrimitive.int)
     }
 
     private fun proxy(protocol: String, transport: String = "tcp"): JsonObject {

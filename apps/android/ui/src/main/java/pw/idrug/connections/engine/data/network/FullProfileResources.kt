@@ -86,13 +86,18 @@ class FullProfileResources(private val directory: File) {
         fun validate(resources: JsonObject) {
             require(resources.toString().toByteArray().size <= MAX_BYTES)
             require(resources.keys == setOf("domain", "ip"))
-            resources.values.forEach { kind ->
+            resources.forEach { (type, kind) ->
                 require(kind is JsonObject && kind.size <= 32)
                 kind.forEach { (name, entries) ->
                     require(name.matches(Regex("[a-z0-9_-]{1,64}")))
                     require(entries is JsonArray && entries.size <= 100_000)
                     entries.forEach { entry ->
                         require(entry is JsonPrimitive && entry.isString && entry.content.length in 1..2048)
+                        if (type == "ip" && '/' in entry.content) {
+                            val prefix = entry.content.substringAfterLast('/').toIntOrNull()
+                            val bits = if (':' in entry.content) 128 else 32
+                            require(prefix != null && prefix in 0..bits) { "Неверная маска сети в правилах подписки" }
+                        }
                         require(entry.content.none { it.code < 32 })
                     }
                 }

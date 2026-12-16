@@ -51,6 +51,7 @@ data class SubscriptionMetadata(
     val announceUrl: String? = null,
     val botUrl: String? = null,
     val updatedAt: Long = System.currentTimeMillis(),
+    val lastRefreshFailureAt: Long? = null,
     val source: ProfileSource = ProfileSource.EXTERNAL_SUBSCRIPTION,
     val isNameCustomized: Boolean = false,
     val etag: String? = null,
@@ -63,7 +64,8 @@ data class SubscriptionMetadata(
     val validatorIdentityRevision: String? = null,
     /** Set only by an authoritative device-limit rejection, never by device counts. */
     val deviceLimitBlocked: Boolean = false,
-    val accountBlockReason: AccountSubscriptionBlockReason? = null
+    val accountBlockReason: AccountSubscriptionBlockReason? = null,
+    val excludedApps: List<String>? = null
 )
 
 internal val SubscriptionMetadata.blocksConnection: Boolean
@@ -102,18 +104,49 @@ data class StoredProfilePayload(
 
 data class SubscriptionFetchSnapshot(val metadata: SubscriptionMetadata, val revision: String)
 
+/** A single read of one group. No decoded profiles are retained by the store. */
+internal class ProfileReadSnapshot(
+    val metadata: StoredProfileMetadata,
+    val profiles: List<ProxyConfiguration>,
+    val selected: ProxyConfiguration?,
+    val migratedIds: Map<String, List<String>> = emptyMap()
+)
+
+internal inline fun ProfileSnapshotStorage.readGroup(
+    name: String,
+    legacy: (StoredProfileMetadata) -> ProfileReadSnapshot
+): ProfileReadSnapshot? = synchronized(ProfileSnapshotStorage.lock) {
+    val record = runCatching { metadata(name) }.getOrNull() ?: return null
+    val group = payload(name) ?: return legacy(record)
+    ProfileReadSnapshot(record, group.profiles, group.selected, group.migratedIds)
+}
+
 @Serializable
 enum class AppRoutingMode {
     @SerialName("all") ALL,
     @SerialName("only") ONLY_SELECTED,
-    @SerialName("except") EXCEPT_SELECTED
+    @SerialName("except") EXCEPT_SELECTED,
+    @SerialName("subscription") SUBSCRIPTION
 }
 
 @Serializable
 data class AppRoutingSettings(
     val mode: AppRoutingMode = AppRoutingMode.ALL,
-    val selectedApplications: List<String> = emptyList()
+    val selectedApplications: List<String> = emptyList(),
+    // Older editors persisted the inverse checkbox as "keepInVpn". Start those
+    // subscriptions from the server defaults. Preserve explicit opt-ins made in this editor.
+    @SerialName("manualVpnInclusions") val keepInVpn: List<String> = emptyList(),
+    val extraExclusions: List<String> = emptyList()
 )
+
+internal fun resolveAppRouting(stored: AppRoutingSettings?, packages: List<String>?): AppRoutingSettings =
+    if (stored != null && stored.mode != AppRoutingMode.SUBSCRIPTION) stored
+    else {
+        val overrides = stored?.keepInVpn.orEmpty()
+        val extras = stored?.extraExclusions.orEmpty()
+        val excluded = (packages.orEmpty() + extras).distinct() - overrides.toSet()
+        AppRoutingSettings(AppRoutingMode.SUBSCRIPTION, excluded, overrides, extras)
+    }
 
 /** Reads the previous app's routing payload so existing installs migrate silently. */
 @Serializable
@@ -244,6 +277,11 @@ class ConnectionProfileStore(context: Context) {
 
     fun contains(name: String): Boolean = loadSelectedProfile(name) != null
 
+    internal fun readGroup(name: String): ProfileReadSnapshot? = snapshots.readGroup(name) { record ->
+        val selected = legacySelectedProfile(name)
+        ProfileReadSnapshot(record, legacyProfiles(name) { selected }, selected)
+    }
+
     fun loadSelectedProfile(name: String): ProxyConfiguration? = synchronized(storeLock) {
         loadMetadata(name) ?: return null
         loadPayload(name)?.let { return it.selected }
@@ -257,10 +295,10 @@ class ConnectionProfileStore(context: Context) {
 
     fun saveProfile(name: String, profile: ProxyConfiguration): Unit = synchronized(storeLock) {
         check(!profileIndex.contains(name) && !isPayloadKey(name)) { "Подключение с таким названием уже существует" }
-        val normalized = FullProfileIdentity.assign(normalizeRoutingMetadata(listOf(profile)), name).single()
+        val profiles = FullProfileIdentity.assign(normalizeRoutingMetadata(listOf(profile)), name)
         saveMetadata(name, StoredProfileMetadata(title = name, source = ProfileSource.MANUAL,
-            payload = StoredProfilePayload(listOf(normalized), normalized.id.toString())))
-        collectFullResources()
+            payload = StoredProfilePayload(profiles, profiles.single().id.toString())))
+        collectFullResources(name, profiles)
     }
 
     fun saveSubscription(
@@ -272,24 +310,24 @@ class ConnectionProfileStore(context: Context) {
     ): Unit = synchronized(storeLock) {
         require(profiles.isNotEmpty()) { "Подписка не содержит подключений" }
         reconcilePendingIdentityReferences()
-        val previous = loadMetadata(name)
-        requireCurrentRevision(previous, expectedRevision)
-        val previousProfiles = loadProfiles(name)
+        val previous = readGroup(name)
+        requireCurrentRevision(previous?.metadata, expectedRevision)
+        val previousProfiles = previous?.profiles.orEmpty()
         val normalizedProfiles = FullProfileIdentity.assign(normalizeRoutingMetadata(
             profiles = profiles, previousProfiles = previousProfiles), name)
         val migratedIds = identityReplacements(previousProfiles, normalizedProfiles)
-        val existing = previous?.subscription
+        val existing = previous?.metadata?.subscription
         val persistedInfo = if (existing?.isNameCustomized == true && !info.isNameCustomized) {
             info.copy(title = existing.title, isNameCustomized = true)
         } else info
         val selected = FullProfileIdentity.selectedReplacement(
-            normalizedProfiles, selectedProfile ?: loadSelectedProfile(name)) ?: normalizedProfiles.first()
+            normalizedProfiles, selectedProfile ?: previous?.selected) ?: normalizedProfiles.first()
         saveMetadata(name, StoredProfileMetadata(title = persistedInfo.title,
             subscription = persistedInfo, source = persistedInfo.source,
             payload = StoredProfilePayload(normalizedProfiles, selected.id.toString(), migratedIds),
             identityReferencesPending = migratedIds.isNotEmpty()))
         reconcilePendingIdentityReferences()
-        collectFullResources()
+        collectFullResources(name, normalizedProfiles)
     }
 
     fun renameSubscription(name: String, title: String): Unit = synchronized(storeLock) {
@@ -303,7 +341,7 @@ class ConnectionProfileStore(context: Context) {
         val metadata = loadMetadata(name) ?: return
         val subscription = metadata.subscription ?: return
         val updated = subscription.copy(url = url, updatedAt = System.currentTimeMillis(),
-            etag = null, lastModified = null, validatorIdentityRevision = null)
+            etag = null, lastModified = null, validatorIdentityRevision = null, lastRefreshFailureAt = null)
         saveMetadata(name, metadata.copy(subscription = updated, source = updated.source))
     }
 
@@ -320,24 +358,32 @@ class ConnectionProfileStore(context: Context) {
         requireCurrentRevision(metadata, expectedRevision)
         val current = metadata ?: return
         val subscription = current.subscription ?: return
-        val updated = subscription.copy(updatedAt = checkedAt,
+        val updated = subscription.copy(updatedAt = checkedAt, lastRefreshFailureAt = null,
             etag = etag ?: subscription.etag, lastModified = lastModified ?: subscription.lastModified,
             updateIntervalHours = updateIntervalHours ?: subscription.updateIntervalHours,
             validatorIdentityRevision = validatorIdentityRevision)
         saveMetadata(name, current.copy(subscription = updated, source = updated.source))
     }
 
+    /** Records only a timestamp, never a server response or credential-bearing URL in an error. */
+    fun markSubscriptionRefreshFailed(name: String, expectedUrl: String, at: Long): Unit = synchronized(storeLock) {
+        val metadata = loadMetadata(name) ?: return
+        val subscription = metadata.subscription ?: return
+        if (subscription.url != expectedUrl) return
+        saveMetadata(name, metadata.copy(subscription = subscription.copy(lastRefreshFailureAt = at)))
+    }
+
     fun updateConfiguration(name: String, updated: ProxyConfiguration): Boolean = synchronized(storeLock) {
-        val metadata = loadMetadata(name) ?: return false
-        val profiles = loadProfiles(name)
+        val group = readGroup(name) ?: return false
+        val profiles = group.profiles
         val index = profiles.indexOfFirst { it.id == updated.id }
         if (index < 0) return false
         val normalized = normalizeRoutingMetadata(listOf(updated), listOf(profiles[index])).single()
         val next = profiles.toMutableList().also { it[index] = normalized }
-        val selected = loadSelectedProfile(name)?.id?.toString() ?: next.first().id.toString()
-        saveMetadata(name, metadata.copy(payload = StoredProfilePayload(next, selected,
-            loadPayload(name)?.migratedIds.orEmpty())))
-        collectFullResources()
+        val selected = group.selected?.id?.toString() ?: next.first().id.toString()
+        saveMetadata(name, group.metadata.copy(payload = StoredProfilePayload(next, selected, group.migratedIds)))
+        collectFullResources(name, next)
+        if (selected == updated.id.toString()) lastProfileName = name
         true
     }
 
@@ -347,8 +393,11 @@ class ConnectionProfileStore(context: Context) {
         return legacyProfiles(name)
     }
 
-    private fun legacyProfiles(name: String): List<ProxyConfiguration> {
-        val raw = profileGroups.getString(name, null) ?: return listOfNotNull(legacySelectedProfile(name))
+    private inline fun legacyProfiles(
+        name: String,
+        fallback: () -> ProxyConfiguration? = { legacySelectedProfile(name) }
+    ): List<ProxyConfiguration> {
+        val raw = profileGroups.getString(name, null) ?: return listOfNotNull(fallback())
         return runCatching { json.decodeFromString(ListSerializer(ProxyConfiguration.serializer()), raw) }
             .getOrDefault(emptyList())
     }
@@ -356,20 +405,28 @@ class ConnectionProfileStore(context: Context) {
     fun loadSubscriptionMetadata(name: String): SubscriptionMetadata? = loadMetadata(name)?.subscription
 
     fun selectProfile(name: String, profile: ProxyConfiguration): Unit = synchronized(storeLock) {
-        val metadata = loadMetadata(name) ?: error("Подписка была удалена")
-        val profiles = loadProfiles(name)
-        val selected = FullProfileIdentity.selectedReplacement(profiles, profile)
+        val group = readGroup(name) ?: error("Подписка была удалена")
+        val selected = FullProfileIdentity.selectedReplacement(group.profiles, profile)
             ?: error("Подключение изменилось. Обновите список")
-        saveMetadata(name, metadata.copy(payload = StoredProfilePayload(profiles, selected.id.toString(),
-            loadPayload(name)?.migratedIds.orEmpty())))
+        saveMetadata(name, group.metadata.copy(payload = StoredProfilePayload(group.profiles,
+            selected.id.toString(), group.migratedIds)))
     }
 
     private fun requireCurrentRevision(metadata: StoredProfileMetadata?, expected: String?) {
         ProfileSnapshotStorage.requireRevision(metadata, expected)
     }
 
-    private fun collectFullResources() {
-        val referenced = profileNames().flatMap { loadProfiles(it) }.mapNotNull { it.fullProfile?.resourcesId }.toSet()
+    // Called under storeLock immediately after publication. Reuse the committed
+    // group and retain only resource IDs while visiting the other groups.
+    private fun collectFullResources(
+        publishedName: String? = null,
+        published: List<ProxyConfiguration> = emptyList()
+    ) {
+        val referenced = mutableSetOf<String>()
+        for (name in profileNames()) {
+            val profiles = if (name == publishedName) published else loadProfiles(name)
+            profiles.mapNotNullTo(referenced) { it.fullProfile?.resourcesId }
+        }
         fullResources.collect(referenced)
     }
 
@@ -384,12 +441,14 @@ class ConnectionProfileStore(context: Context) {
                 null
             }
             ?: legacyProfileName?.let { appRouting.getString(it, null) }
-            ?: return AppRoutingSettings()
-        return decodeRoutingSettings(raw)
+        val stored = raw?.let(::decodeRoutingSettings)
+        return resolveAppRouting(stored, legacyProfileName?.let(::loadSubscriptionMetadata)?.excludedApps)
     }
 
     private fun decodeRoutingSettings(raw: String): AppRoutingSettings =
         runCatching {
+            val fields = json.parseToJsonElement(raw) as kotlinx.serialization.json.JsonObject
+            require("includedApplications" !in fields && "excludedApplications" !in fields)
             json.decodeFromString(AppRoutingSettings.serializer(), raw)
         }.getOrElse {
             runCatching {
@@ -506,7 +565,8 @@ class ConnectionProfileStore(context: Context) {
         if (state.getBoolean(KEY_ROUTING_METADATA_MIGRATED, false)) return
         val serializer = ListSerializer(ProxyConfiguration.serializer())
         profileNames().forEach { name ->
-            val profiles = loadProfiles(name)
+            val group = readGroup(name) ?: return@forEach
+            val profiles = group.profiles
             if (profiles.isEmpty()) return@forEach
             val normalized = normalizeRoutingMetadata(profiles)
             if (normalized != profiles && profileGroups.contains(name)) {
@@ -514,7 +574,7 @@ class ConnectionProfileStore(context: Context) {
                     .putString(name, json.encodeToString(serializer, normalized))
                     .commit())
             }
-            val selected = loadSelectedProfile(name)
+            val selected = group.selected
             val normalizedSelected = selected?.let { current ->
                 normalized.firstOrNull {
                     it.id == current.id || it.contentEquals(current)
@@ -545,7 +605,7 @@ class ConnectionProfileStore(context: Context) {
                 identityChanges.getOrPut(before) { linkedSetOf() }.addAll(after)
             }
             if (payload != null && metadata.revision != null) return@forEach
-            val old = loadProfiles(name)
+            val old = payload?.profiles ?: legacyProfiles(name)
             if (old.isEmpty()) return@forEach
             val profiles = FullProfileIdentity.assign(old, name)
             val migrated = linkedMapOf<String, MutableSet<String>>()
@@ -555,15 +615,12 @@ class ConnectionProfileStore(context: Context) {
                     migrated.getOrPut(before.id.toString()) { linkedSetOf() }.add(after.id.toString())
                 }
             }
-            val selected = FullProfileIdentity.selectedReplacement(profiles, loadSelectedProfile(name)) ?: profiles.first()
+            val previous = if (payload == null) legacySelectedProfile(name) else payload.selected
+            val selected = FullProfileIdentity.selectedReplacement(profiles, previous) ?: profiles.first()
             saveMetadata(name, metadata.copy(payload = StoredProfilePayload(profiles, selected.id.toString(),
                 migrated.mapValues { it.value.toList() })))
         }
         if (identityChanges.isNotEmpty()) {
-            val prefs = appContext.getSharedPreferences(IDrugPreferences.ENGINE, Context.MODE_PRIVATE)
-            val reserves = AutoFailoverSettings.reserves(prefs)
-            val migrated = ProfileIdentityReferences.reserves(reserves, identityChanges.mapValues { it.value.toList() })
-            if (migrated != reserves) check(prefs.edit().putString(AutoFailoverSettings.RESERVES, AutoFailoverSettings.encode(migrated)).commit())
             migrateLatencyReferences(identityChanges.mapValues { it.value.toList() })
         }
         check(state.edit().putBoolean(KEY_ATOMIC_PAYLOADS_MIGRATED, true).commit())
@@ -590,11 +647,6 @@ class ConnectionProfileStore(context: Context) {
             // Names are sorted like the pre-migration lookup: one old choice stays one choice.
             changes.putIfAbsent(old, next)
         } }
-        val prefs = appContext.getSharedPreferences(IDrugPreferences.ENGINE, Context.MODE_PRIVATE)
-        val reserves = AutoFailoverSettings.reserves(prefs)
-        val migrated = ProfileIdentityReferences.reserves(reserves, changes)
-        if (migrated != reserves) check(prefs.edit()
-            .putString(AutoFailoverSettings.RESERVES, AutoFailoverSettings.encode(migrated)).commit())
         migrateLatencyReferences(changes)
         pending.forEach { (name, metadata) ->
             saveMetadata(name, metadata.copy(identityReferencesPending = false))

@@ -48,6 +48,56 @@ pub fn public_ip(ip: IpAddr) -> bool {
 fn cidr(ip: u32, net: u32, bits: u32) -> bool {
     ip >> (32 - bits) == net >> (32 - bits)
 }
+// A local VPN may resolve the official HTTPS origin into its fake-IP pool.
+fn allowed_address(url: &Url, ip: IpAddr) -> bool {
+    public_ip(ip)
+        || (url.host_str() == Some("idrug.pw")
+            && url.port_or_known_default() == Some(443)
+            && matches!(ip, IpAddr::V4(a) if cidr(u32::from(a), 0xc6120000, 15)))
+}
+
+const ERROR_PREFIX: usize = 16 * 1024;
+
+fn append_prefix(dst: &mut Vec<u8>, chunk: &[u8]) {
+    let count = chunk.len().min(ERROR_PREFIX.saturating_sub(dst.len()));
+    dst.extend_from_slice(&chunk[..count]);
+}
+
+fn device_limit(message: &str) -> bool {
+    let value = message.to_lowercase();
+    [
+        "device_limit",
+        "hwid_limit",
+        "too_many_devices",
+        "лимит устройств",
+    ]
+    .iter()
+    .any(|key| value.contains(key))
+}
+
+/// Use the same hard byte limit for dropped files, command-line validation
+/// and subscription downloads. A concurrent file growth cannot bypass it.
+pub fn read_import_file(path: &std::path::Path) -> Result<String, String> {
+    use idrug_core::config::MAX_IMPORT_BYTES;
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|_| "Не удалось открыть файл")?;
+    let meta = file.metadata().map_err(|_| "Не удалось проверить файл")?;
+    if !meta.is_file() {
+        return Err("Выберите обычный файл".to_owned());
+    }
+    if meta.len() > MAX_IMPORT_BYTES as u64 {
+        return Err("Файл превышает 32 МиБ".to_owned());
+    }
+    let mut text = String::new();
+    file.take(MAX_IMPORT_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| "Не удалось прочитать текстовый профиль")?;
+    if text.len() > MAX_IMPORT_BYTES {
+        return Err("Файл превышает 32 МиБ".to_owned());
+    }
+    Ok(text)
+}
+
 pub async fn fetch(url: &str, headers: BTreeMap<String, String>) -> Result<Vec<u8>, HttpError> {
     let url = normalize(url)?;
     let host = url
@@ -56,18 +106,31 @@ pub async fn fetch(url: &str, headers: BTreeMap<String, String>) -> Result<Vec<u
         .trim_matches(['[', ']']);
     let port = url.port_or_known_default().ok_or(HttpError::InvalidUrl)?;
     tokio::time::timeout(Duration::from_secs(25), async {
+        #[cfg(windows)]
+        let addresses = {
+            let host = host.to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::connection::windows_network::endpoint_v4(host)
+            })
+            .await
+            .map_err(|_| HttpError::Network)?
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect::<Vec<_>>()
+        };
+        #[cfg(not(windows))]
         let addresses = tokio::net::lookup_host((host, port))
             .await
             .map_err(|_| HttpError::Network)?
             .collect::<Vec<_>>();
         if addresses.is_empty()
             || addresses.len() > 64
-            || addresses.iter().any(|s| !public_ip(s.ip()))
+            || addresses.iter().any(|s| !allowed_address(&url, s.ip()))
         {
             return Err(HttpError::InvalidUrl);
         }
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = reqwest::Client::builder()
+        let client = crate::http::client_builder()
             .https_only(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -92,41 +155,41 @@ pub async fn fetch(url: &str, headers: BTreeMap<String, String>) -> Result<Vec<u
             return Err(HttpError::Redirect);
         }
         if !response.status().is_success() {
-            let headers = response.headers();
-            let mut is_device_limit = false;
-            for h in [
+            if [
                 "x-error-code",
                 "x-problem-code",
                 "x-status",
                 "x-idrug-error",
-            ] {
-                if let Some(val) = headers.get(h).and_then(|v| v.to_str().ok()) {
-                    let val_lower = val.to_lowercase();
-                    if val_lower.contains("device_limit")
-                        || val_lower.contains("hwid_limit")
-                        || val_lower.contains("too_many_devices")
-                    {
-                        is_device_limit = true;
-                        break;
-                    }
-                }
+            ]
+            .iter()
+            .any(|name| {
+                response
+                    .headers()
+                    .get(*name)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(device_limit)
+            }) {
+                return Err(HttpError::DeviceLimit);
             }
-            if !is_device_limit {
-                if let Ok(body) = response.bytes().await {
-                    let text = String::from_utf8_lossy(&body).to_lowercase();
-                    if text.contains("device_limit")
-                        || text.contains("hwid_limit")
-                        || text.contains("too_many_devices")
-                        || text.contains("лимит устройств")
-                    {
-                        is_device_limit = true;
-                    }
-                }
+            // Only a short prefix is needed for localized account-limit errors.
+            // Never collect an unbounded error body or put any of it in logs.
+            let mut prefix = Vec::new();
+            while prefix.len() < ERROR_PREFIX {
+                let Ok(Some(chunk)) = response.chunk().await else {
+                    break;
+                };
+                append_prefix(&mut prefix, &chunk);
             }
-            if is_device_limit {
+            if device_limit(&String::from_utf8_lossy(&prefix)) {
                 return Err(HttpError::DeviceLimit);
             }
             return Err(HttpError::Network);
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > idrug_core::config::MAX_IMPORT_BYTES as u64)
+        {
+            return Err(HttpError::TooLarge);
         }
         let mut bytes = vec![];
         while let Some(chunk) = response.chunk().await.map_err(|_| HttpError::Network)? {
@@ -139,4 +202,32 @@ pub async fn fetch(url: &str, headers: BTreeMap<String, String>) -> Result<Vec<u
     })
     .await
     .map_err(|_| HttpError::Network)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn limited_error_body_handles_chunk_boundaries() {
+        let mut data = Vec::new();
+        append_prefix(&mut data, b"HWID_");
+        append_prefix(&mut data, b"LIMIT");
+        append_prefix(&mut data, &vec![b'a'; ERROR_PREFIX * 2]);
+        append_prefix(&mut data, b"ignored");
+        assert_eq!(data.len(), ERROR_PREFIX);
+        assert!(device_limit(&String::from_utf8_lossy(&data)));
+        assert!(device_limit("Лимит устройств"));
+        assert!(!device_limit("generic error"));
+    }
+
+    #[test]
+    fn fake_dns_exception_is_limited_to_official_origin_and_benchmark_pool() {
+        let ip = "198.19.0.7".parse().unwrap();
+        let official = normalize("https://idrug.pw/sub").unwrap();
+        assert!(allowed_address(&official, ip));
+        assert!(!allowed_address(&official, "127.0.0.1".parse().unwrap()));
+        for url in ["https://external.example/sub", "https://idrug.pw:8443/sub"] {
+            assert!(!allowed_address(&normalize(url).unwrap(), ip));
+        }
+    }
 }

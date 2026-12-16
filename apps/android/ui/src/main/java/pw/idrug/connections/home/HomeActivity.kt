@@ -359,7 +359,7 @@ class HomeActivity : ComponentActivity() {
                                 onSubscriptionDetailsExpansionChange =
                                     viewModel::updateSubscriptionDetailsExpansion,
                                 onToggle = {
-                                    if (state.connected || state.connectionCancellable || state.automaticReconnecting) {
+                                    if (state.connected || state.connectionCancellable) {
                                         viewModel.toggleSelected()
                                     } else if (!pw.idrug.connections.play.PlayConsentStore.accepted(this@HomeActivity)) {
                                         showVpnDisclosure = true
@@ -402,6 +402,7 @@ class HomeActivity : ComponentActivity() {
                                 onLoadRouting = viewModel::loadRoutingEditor,
                                 onRoutingMode = { tapHaptic(); viewModel.updateRoutingMode(it) },
                                 onRoutingSearch = viewModel::updateRoutingSearch,
+                                onSystemApps = viewModel::showSystemApps,
                                 onRoutingSelectedFilter = {
                                     tapHaptic()
                                     viewModel.setRoutingSelectedFilter(it)
@@ -500,7 +501,6 @@ class HomeActivity : ComponentActivity() {
                                 maintenanceOperation = maintenanceOperation,
                                 onCollectDiagnostics = { tapHaptic(); collectDiagnostics() },
                                 onSubscriptionRefreshHours = viewModel::updateSubscriptionRefreshHours,
-                                onFailoverReserves = viewModel::updateFailoverReserves,
                                 onDismissError = { tapHaptic(); viewModel.dismissError() }
                         )
                     } else {
@@ -717,6 +717,7 @@ private fun HomeShell(
     onLoadRouting: (String?) -> Unit,
     onRoutingMode: (pw.idrug.connections.connection.AppRoutingMode) -> Unit,
     onRoutingSearch: (String) -> Unit,
+    onSystemApps: (Boolean) -> Unit,
     onRoutingSelectedFilter: (Boolean) -> Unit,
     onRoutingApp: (String) -> Unit,
     onRoutingClear: () -> Unit,
@@ -749,7 +750,6 @@ private fun HomeShell(
     maintenanceOperation: MaintenanceOperation?,
     onCollectDiagnostics: () -> Unit,
     onSubscriptionRefreshHours: (Int) -> Unit,
-    onFailoverReserves: (List<String>) -> Unit,
     onDismissError: () -> Unit
 ) {
     var destination by rememberSaveable { mutableStateOf(requestedDestination) }
@@ -762,10 +762,12 @@ private fun HomeShell(
         TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     }
     LaunchedEffect(requestedDestination) { destination = requestedDestination }
-    LaunchedEffect(destination) {
+    LaunchedEffect(destination, state.selectedLocation?.profileName) {
         if (destination == HomeDestination.ROUTES) {
             onLoadRouting(GLOBAL_APP_ROUTING_KEY)
         }
+    }
+    LaunchedEffect(destination) {
         if (destination == HomeDestination.TRAFFIC_RULES) {
             trafficRulesSection = TrafficRulesSection.BASICS
         }
@@ -893,6 +895,7 @@ private fun HomeShell(
                             state = state,
                             onMode = onRoutingMode,
                             onSearch = onRoutingSearch,
+                            onShowSystem = onSystemApps,
                             onSelectedFilter = onRoutingSelectedFilter,
                             onToggleApp = onRoutingApp,
                             onClear = onRoutingClear,
@@ -941,7 +944,6 @@ private fun HomeShell(
                         HomeDestination.SETTINGS -> SettingsScreen(
                             settings = state.settings,
                             locations = state.locations,
-                            onFailoverReserves = onFailoverReserves,
                             notificationsGranted = notificationsGranted,
                             onRequestNotifications = onRequestNotifications,
                             onBooleanSetting = onBooleanSetting,
@@ -1164,8 +1166,6 @@ private fun RowScope.HomeTopBarActions(
                 stopping = state.connectionState == pw.idrug.connections.connection.ConnectionState.DISCONNECTING,
                 connected = state.connected,
                 working = state.working,
-                automaticReconnecting = state.automaticReconnecting,
-                waitingForReserve = state.waitingForReserve,
                 selectedLocation = state.selectedLocation,
                 onToggle = onToggle
             )

@@ -26,7 +26,7 @@ static uint64_t first_fast_ms;
 static int clear_fast, slow_creates_fast;
 static int timer_token, caller_token;
 static HevTask *current_task;
-static unsigned int wakeups;
+static unsigned int wakeups, clock_reads;
 static unsigned int last_sleep;
 static int ip4_pending, ip6_pending, clear_maintenance;
 static struct {
@@ -39,6 +39,7 @@ static int
 fake_clock_gettime (clockid_t clock, struct timespec *ts)
 {
     assert (clock == CLOCK_MONOTONIC);
+    clock_reads++;
     ts->tv_sec = (time_t) (now_ms / 1000);
     ts->tv_nsec = (long) (now_ms % 1000) * 1000000;
     return 0;
@@ -121,7 +122,7 @@ reset (void)
     tcp_calls = slow_calls = ip4_calls = ip6_calls = nd_calls = sleeps = waits = 0;
     clear_fast = slow_creates_fast = 0;
     first_fast_ms = 0;
-    wakeups = 0;
+    wakeups = clock_reads = 0;
     task_lwip_timer = (HevTask *)&timer_token;
     current_task = task_lwip_timer;
     memset (&test_pcb, 0, sizeof (test_pcb));
@@ -155,6 +156,42 @@ main (void)
     execute ();
     assert (!tcp_calls && !sleeps && waits == 1);
     puts ("PASS no sessions: no timer");
+
+    reset ();
+    current_task = (HevTask *)&caller_token;
+    WRITE_ONCE (run, 1);
+    for (int i = 0; i < 10000; i++)
+        lwip_timer_update (LWIP_TIMER_UNSAMPLED);
+    assert (!clock_reads && !wakeups);
+
+    now_ms = 100;
+    tcp_active_pcbs = &test_pcb;
+    tcp_fast_active = 1;
+    lwip_timer_update (LWIP_TIMER_UNSAMPLED);
+    assert (clock_reads == 1 && wakeups == 1);
+    now_ms = 200;
+    for (int i = 0; i < 10000; i++)
+        lwip_timer_update (LWIP_TIMER_UNSAMPLED);
+    assert (clock_reads == 1 && wakeups == 1);
+    assert (deadlines[0].due == 350 && deadlines[1].due == 350);
+
+    /* A new ND6 entry or fragment still arms its own timer during traffic. */
+    ip4_pending = ip6_pending = 1;
+    neighbor_cache[0].state = ND6_REACHABLE;
+    lwip_timer_update (LWIP_TIMER_UNSAMPLED);
+    assert (clock_reads == 2 && wakeups == 2);
+    assert (deadlines[0].due == 350 && deadlines[1].due == 350);
+    assert (deadlines[2].due == 1200 && deadlines[3].due == 1200 &&
+            deadlines[4].due == 1200);
+    ip4_pending = ip6_pending = 0;
+    neighbor_cache[0].state = ND6_NO_ENTRY;
+    lwip_timer_update (LWIP_TIMER_UNSAMPLED);
+    assert (clock_reads == 2 && wakeups == 3);
+    assert (!deadlines[2].due && !deadlines[3].due && !deadlines[4].due);
+    WRITE_ONCE (run, 0);
+    lwip_timer_update (LWIP_TIMER_UNSAMPLED);
+    assert (clock_reads == 2 && wakeups == 3);
+    puts ("PASS 20000 stable updates read no clock; new deadlines share one sample per update");
 
     reset ();
     hev_list_add_tail (&session_set, &udp_node);

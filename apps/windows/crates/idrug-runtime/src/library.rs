@@ -1,9 +1,10 @@
 //! Durable profile documents, source identity, selection and refresh publication.
 mod presentation;
+mod refresh;
 use crate::store::Store;
 use idrug_core::subscription::{parse_subscription, Profile};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,6 +12,7 @@ use std::{
 };
 use thiserror::Error;
 
+pub(crate) const SELECTION_KEY: &str = "selectedLibraryEntry";
 pub const STORAGE_KEY: &str = "profileLibrary";
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum LibraryError {
@@ -22,6 +24,10 @@ pub enum LibraryError {
     Invalid,
     #[error("Источник или профиль уже изменился")]
     Stale,
+    #[error("Добавьте подписку или войдите через idrug.pw")]
+    Empty,
+    #[error("Выбранная локация недоступна. Выберите локацию в списке.")]
+    NoSelection,
     #[error("Превышен лимит источников/профилей")]
     Limit,
 }
@@ -43,7 +49,7 @@ struct Source {
     revision: u64,
     entries: Vec<StoredEntry>,
     #[serde(default)]
-    resources: Option<Value>,
+    resources: Option<Arc<Value>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,24 +62,21 @@ struct StoredEntry {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "format", content = "value", rename_all = "snake_case")]
 enum Document {
-    Json(Value),
+    Json(Arc<Value>),
     Awg { name: String, ini: String },
 }
 impl Document {
-    fn profile(&self, resources: Option<&Value>) -> Result<Profile, LibraryError> {
-        let bytes = match self {
-            Self::Json(v) => serde_json::to_vec(v).map_err(|_| LibraryError::Corrupt)?,
-            Self::Awg { ini, .. } => ini.as_bytes().to_vec(),
+    fn profile(&self, resources: Option<&Arc<Value>>) -> Result<Profile, LibraryError> {
+        let Self::Json(document) = self else {
+            return Err(LibraryError::Invalid);
         };
-        let mut b = parse_subscription(&bytes).map_err(|_| LibraryError::Corrupt)?;
-        let mut p = b.profiles.pop().ok_or(LibraryError::Corrupt)?;
-        if let (Self::Awg { name, .. }, Profile::Awg(a)) = (self, &mut p) {
-            a.name = name.clone();
+        let mut imported =
+            idrug_core::config::ImportedProfile::from_shared_document(document.clone())
+                .map_err(|_| LibraryError::Corrupt)?;
+        if let Some(resources) = resources {
+            imported = imported.with_resources(Arc::clone(resources));
         }
-        if let (Profile::Json(profile), Some(resources)) = (&mut p, resources) {
-            *profile = profile.clone().with_resources(Arc::new(resources.clone()));
-        }
-        Ok(p)
+        Ok(Profile::Json(imported))
     }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -84,13 +87,27 @@ struct State {
     selected: Option<String>,
     favorites: BTreeSet<String>,
 }
+/// Equality token for results measured against an exact profile document.
+/// A digest including credentials must never be shown in diagnostics or JSON.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ProfileRevision(String);
+
+impl std::fmt::Debug for ProfileRevision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProfileRevision(..)")
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Entry {
     pub id: String,
+    #[serde(skip)]
+    pub revision: ProfileRevision,
     pub name: String,
     pub protocol: String,
     pub location_name: String,
     pub location_key: String,
+    pub profile_routes_websites: bool,
     pub transport: String,
     pub source_id: String,
     pub source_name: String,
@@ -153,10 +170,13 @@ impl Library {
                             presentation::metadata(&s.id, &e.name, &e.document);
                         Entry {
                             id: e.id.clone(),
+                            revision: ProfileRevision(e.revision.clone()),
                             name: e.name.clone(),
                             protocol,
                             location_name,
                             location_key,
+                            profile_routes_websites: matches!(&e.document,Document::Json(v)
+                                if crate::connection::plan::profile_routes_websites(v)),
                             transport,
                             source_id: s.id.clone(),
                             source_name: s.name.clone(),
@@ -192,7 +212,10 @@ impl Library {
         if cache.0 != store.revision() {
             *cache = (store.revision(), Arc::new(read(&store)?));
         }
-        f(&cache.1)
+        let snapshot = Arc::clone(&cache.1);
+        drop(cache);
+        drop(store);
+        f(&snapshot)
     }
     fn change<T>(
         &self,
@@ -212,10 +235,13 @@ impl Library {
         }
         state.version = 1;
         store
-            .set_many(BTreeMap::from([(
-                STORAGE_KEY.into(),
-                serde_json::to_value(&state).map_err(|_| LibraryError::Storage)?,
-            )]))
+            .transaction(
+                BTreeMap::from([(
+                    STORAGE_KEY.into(),
+                    serde_json::to_value(&state).map_err(|_| LibraryError::Storage)?,
+                )]),
+                &[SELECTION_KEY],
+            )
             .map_err(|_| LibraryError::Storage)?;
         *cache = (store.revision(), Arc::new(state));
         Ok(result)
@@ -243,8 +269,8 @@ impl Library {
         if name.is_empty() {
             return Err(LibraryError::Invalid);
         }
-        let id = random_id()?;
-        let (entries, resources) = make_entries(&id, bytes, kind != SourceKind::Manual)?;
+        let id = random_id::<16>()?;
+        let (entries, resources) = make_entries(bytes, kind != SourceKind::Manual)?;
         self.change(move |state| {
             if let Some(existing) = state
                 .sources
@@ -252,6 +278,20 @@ impl Library {
                 .find(|s| s.url.is_some() && s.url == url && s.owner == owner)
             {
                 return Ok(existing.id.clone());
+            }
+            if kind == SourceKind::Official
+                && state
+                    .sources
+                    .iter()
+                    .any(|s| s.kind == SourceKind::Official && s.owner == owner)
+            {
+                // A concurrent first refresh has already created this account's source.
+                return Err(LibraryError::Stale);
+            }
+            // Only a new library gets an initial default. A missing selection
+            // in an existing library means we need an explicit user choice.
+            if state.sources.is_empty() {
+                state.selected = entries.first().map(|entry| entry.id.clone());
             }
             state.sources.push(Source {
                 id: id.clone(),
@@ -268,31 +308,43 @@ impl Library {
         })
     }
     pub fn profile(&self, id: &str) -> Result<Profile, LibraryError> {
-        self.with_state(|state| {
-            for source in &state.sources {
-                if let Some(entry) = source.entries.iter().find(|e| e.id == id) {
-                    return entry.document.profile(source.resources.as_ref());
-                }
-            }
-            Err(LibraryError::Stale)
+        self.with_state(|state| state.profile(id))
+    }
+    /// Resolve choice and document in one snapshot, including per-source resources.
+    pub fn selected_profile(&self) -> Result<Profile, LibraryError> {
+        self.with_state(|state| match state.selected.as_deref() {
+            Some(id) => state.profile(id),
+            None if state.sources.iter().all(|s| s.entries.is_empty()) => Err(LibraryError::Empty),
+            None => Err(LibraryError::NoSelection),
         })
     }
     pub fn selected(&self) -> Result<Option<String>, LibraryError> {
         self.with_state(|s| Ok(s.selected.clone()))
     }
     pub fn select(&self, id: &str) -> Result<(), LibraryError> {
-        self.change(|s| {
-            if !s
-                .sources
-                .iter()
-                .flat_map(|s| &s.entries)
-                .any(|e| e.id == id)
-            {
-                return Err(LibraryError::Stale);
-            }
-            s.selected = Some(id.into());
-            Ok(())
-        })
+        let mut store = self.store.lock().map_err(|_| LibraryError::Storage)?;
+        let mut cache = self.cache.lock().map_err(|_| LibraryError::Storage)?;
+        if cache.0 != store.revision() {
+            *cache = (store.revision(), Arc::new(read(&store)?));
+        }
+        if cache.1.selected.as_deref() == Some(id) {
+            return Ok(());
+        }
+        if !cache
+            .1
+            .sources
+            .iter()
+            .flat_map(|s| &s.entries)
+            .any(|entry| entry.id == id)
+        {
+            return Err(LibraryError::Stale);
+        }
+        store
+            .set_many(BTreeMap::from([(SELECTION_KEY.into(), Value::from(id))]))
+            .map_err(|_| LibraryError::Storage)?;
+        Arc::make_mut(&mut cache.1).selected = Some(id.into());
+        cache.0 = store.revision();
+        Ok(())
     }
     pub fn favorite(&self, id: &str, value: bool) -> Result<(), LibraryError> {
         self.change(|s| {
@@ -339,7 +391,29 @@ impl Library {
         })
     }
     pub fn commit_refresh(&self, ticket: Refresh, bytes: &[u8]) -> Result<(), LibraryError> {
-        let (entries, resources) = make_entries(&ticket.id, bytes, true)?;
+        self.publish_refresh(ticket, None, bytes)
+    }
+    /// An account may rotate its subscription URL without changing the source.
+    pub fn commit_official_refresh(
+        &self,
+        ticket: Refresh,
+        owner: &str,
+        url: String,
+        bytes: &[u8],
+    ) -> Result<(), LibraryError> {
+        if ticket.owner.as_deref() != Some(owner) {
+            return Err(LibraryError::Stale);
+        }
+        crate::subscription_fetch::normalize(&url).map_err(|_| LibraryError::Invalid)?;
+        self.publish_refresh(ticket, Some(url), bytes)
+    }
+    fn publish_refresh(
+        &self,
+        ticket: Refresh,
+        new_url: Option<String>,
+        bytes: &[u8],
+    ) -> Result<(), LibraryError> {
+        let (mut entries, resources) = make_entries(bytes, true)?;
         self.change(|s| {
             let source = s
                 .sources
@@ -351,6 +425,13 @@ impl Library {
                         && s.owner == ticket.owner
                 })
                 .ok_or(LibraryError::Stale)?;
+            if let Some(url) = new_url {
+                if source.kind != SourceKind::Official {
+                    return Err(LibraryError::Stale);
+                }
+                source.url = Some(url);
+            }
+            refresh::preserve_ids(&source.entries, &mut entries);
             source.entries = entries;
             source.resources = resources;
             source.revision = source.revision.checked_add(1).ok_or(LibraryError::Stale)?;
@@ -371,6 +452,16 @@ impl Library {
         serde_json::to_value(state).map_err(|_| LibraryError::Storage)
     }
 }
+impl State {
+    fn profile(&self, id: &str) -> Result<Profile, LibraryError> {
+        for source in &self.sources {
+            if let Some(entry) = source.entries.iter().find(|e| e.id == id) {
+                return entry.document.profile(source.resources.as_ref());
+            }
+        }
+        Err(LibraryError::Stale)
+    }
+}
 fn retain_owner(state: &mut State, owner: Option<&str>) {
     state
         .sources
@@ -384,18 +475,16 @@ fn repair_selection(s: &mut State) {
         .flat_map(|s| &s.entries)
         .map(|e| e.id.as_str())
         .collect::<BTreeSet<_>>();
-    if s.selected.as_deref().is_none_or(|v| !ids.contains(v)) {
-        s.selected = s
-            .sources
-            .iter()
-            .flat_map(|s| &s.entries)
-            .next()
-            .map(|e| e.id.clone());
+    if s.selected.as_deref().is_some_and(|v| !ids.contains(v)) {
+        s.selected = None;
     }
     s.favorites.retain(|id| ids.contains(id.as_str()));
 }
 fn read(store: &Store) -> Result<State, LibraryError> {
-    let Some(raw) = store.get(STORAGE_KEY) else {
+    let Some(mut state) = store
+        .read_secret::<State>(STORAGE_KEY)
+        .map_err(|_| LibraryError::Corrupt)?
+    else {
         if store.is_locked(STORAGE_KEY) {
             return Err(LibraryError::Storage);
         }
@@ -404,14 +493,24 @@ fn read(store: &Store) -> Result<State, LibraryError> {
             ..State::default()
         });
     };
-    let state: State = serde_json::from_value(raw).map_err(|_| LibraryError::Corrupt)?;
     if state.version != 1 {
         return Err(LibraryError::Corrupt);
     }
+    for source in &mut state.sources {
+        source
+            .entries
+            .retain(|entry| matches!(entry.document, Document::Json(_)));
+    }
+    if let Some(id) = store.get(SELECTION_KEY) {
+        // A later click supersedes the older selection embedded in the library,
+        // even when that click no longer points at an available profile.
+        state.selected = id.as_str().map(str::to_owned);
+    }
+    repair_selection(&mut state);
     Ok(state)
 }
-fn random_id() -> Result<String, LibraryError> {
-    let mut b = [0; 16];
+fn random_id<const N: usize>() -> Result<String, LibraryError> {
+    let mut b = [0; N];
     getrandom::fill(&mut b).map_err(|_| LibraryError::Storage)?;
     Ok(b.iter().map(|v| format!("{v:02x}")).collect())
 }
@@ -426,60 +525,24 @@ fn clean(s: &str) -> String {
         .into()
 }
 fn make_entries(
-    source: &str,
     bytes: &[u8],
     strict: bool,
-) -> Result<(Vec<StoredEntry>, Option<Value>), LibraryError> {
+) -> Result<(Vec<StoredEntry>, Option<Arc<Value>>), LibraryError> {
     let batch = parse_subscription(bytes).map_err(|_| LibraryError::Invalid)?;
     if batch.profiles.is_empty() || (strict && batch.rejected > 0) {
         return Err(LibraryError::Invalid);
     }
-    let mut occurrences = BTreeMap::<String, usize>::new();
     let mut entries = vec![];
     let mut resources = None;
-    for profile in batch.profiles {
-        let (name, document, identity) = match profile {
-            Profile::Json(p) => {
-                if resources.is_none() {
-                    resources = p.backend_resources().cloned();
-                }
-                let name = p.summary().name.clone();
-                let v = p.backend_document().clone();
-                let endpoint_ids = v["outbounds"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|o| {
-                        json!([
-                            o.get("tag"),
-                            o.get("protocol"),
-                            o.get("type"),
-                            o.get("server"),
-                            o.pointer("/settings/vnext/0/address"),
-                            o.pointer("/settings/servers/0/address")
-                        ])
-                    })
-                    .collect::<Vec<_>>();
-                let identity = serde_json::to_string(&json!([name, endpoint_ids]))
-                    .map_err(|_| LibraryError::Invalid)?;
-                (name, Document::Json(v), identity)
-            }
-            Profile::Awg(p) => {
-                let name = clean(&p.name);
-                let identity = format!("{name}|{}|{}", p.host, p.port);
-                let document = Document::Awg {
-                    name: name.clone(),
-                    ini: p.backend_ini().into(),
-                };
-                (name, document, identity)
-            }
-        };
-        let n = occurrences.entry(identity.clone()).or_default();
-        let id = format!(
-            "profile:{:x}",
-            Sha256::digest(format!("{source}\0{identity}\0{n}"))
-        );
-        *n += 1;
+    for Profile::Json(p) in batch.profiles {
+        if resources.is_none() {
+            resources = p.shared_resources();
+        }
+        let name = p.summary().name.clone();
+        let document = Document::Json(p.shared_document());
+        // Never recycle a removed profile's ID by position. Refresh transfers
+        // existing IDs (including v1 hashes) only to unambiguous matches.
+        let id = format!("profile:{}", random_id::<32>()?);
         let revision = format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&document).map_err(|_| LibraryError::Invalid)?)

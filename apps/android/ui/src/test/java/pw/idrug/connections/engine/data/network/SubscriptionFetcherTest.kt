@@ -8,6 +8,15 @@ import org.junit.Test
 import java.net.URL
 
 class SubscriptionFetcherTest {
+    @Test fun incyRepresentationRetainsAndroidIdentity() {
+        val identity = realIdentity()
+        val headers = SubscriptionFetcher.requestHeaders(identity, SubscriptionFetcher.CacheValidators(),
+            SubscriptionFetcher.RequestScope(), incyFormat = true)
+        assertTrue(headers.getValue("User-Agent").startsWith("Incy (compatible; iDrugConnections/"))
+        assertEquals(identity.hwid, headers["X-Hwid"])
+        assertFalse(headers.containsKey("X-iDrug-Capabilities"))
+    }
+
     @Test
     fun `profile update interval accepts positive hours`() {
         assertEquals(1L, SubscriptionFetcher.parseUpdateIntervalHours("1"))

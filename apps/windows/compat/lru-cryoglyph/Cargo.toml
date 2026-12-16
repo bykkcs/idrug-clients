@@ -1,0 +1,9 @@
+[package]
+name = "lru"
+version = "0.16.4+compat.0.19.2"
+edition = "2021"
+publish = false
+description = "Compatibility import for cryoglyph 0.1.0 until it supports current lru"
+
+[dependencies]
+lru_patched = { package = "lru", version = "=0.19.2", default-features = false }

@@ -1,100 +1,51 @@
-//! Material 3 Expressive motion from the legacy client, retained in widget state.
+//! Fixed hit targets, frame-driven interaction and selection in widget state.
 //! Local redraws stop when settled; no application messages or network timers.
 use super::*;
+use crate::theme::{self, Spring, FILL, HOVER_EFFECT, PRESS, SELECTION};
 use iced::advanced::Renderer as _;
 use iced::advanced::{
     layout, mouse, overlay, renderer,
     widget::{self, operation::Focusable, tree, Tree},
     Clipboard, Layout, Shell, Widget,
 };
-use iced::{Background, Event, Length, Point, Rectangle, Shadow, Transformation, Vector};
-use std::time::{Duration, Instant};
+use iced::{Background, Event, Length, Point, Rectangle, Vector};
+use std::time::Instant;
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
     Plain,
     Rounded,
-    Power { checked: bool },
-    Nav { active: bool, palette: Material },
-    Switch { checked: bool, palette: Material },
+    Segment,
+    Disclosure {
+        expanded: bool,
+    },
+    Card {
+        selected: bool,
+        palette: &'static Material,
+    },
+    Power {
+        checked: bool,
+    },
+    Nav {
+        active: bool,
+        palette: &'static Material,
+    },
+    Switch {
+        checked: bool,
+        palette: &'static Material,
+    },
 }
 impl Kind {
     fn selection(self) -> f32 {
         match self {
-            Self::Nav { active, .. } => u8::from(active) as f32,
-            Self::Switch { checked, .. } => u8::from(checked) as f32,
+            Self::Nav { active, .. }
+            | Self::Card {
+                selected: active, ..
+            } => f32::from(active),
+            Self::Power { checked } | Self::Switch { checked, .. } => f32::from(checked),
+            Self::Disclosure { expanded } => f32::from(expanded),
             _ => 0.,
         }
     }
-    fn radius(self, fallback: f32, pressed: bool) -> f32 {
-        match self {
-            Self::Power { checked } => {
-                if pressed {
-                    22.
-                } else if checked {
-                    52.
-                } else {
-                    32.
-                }
-            }
-            _ => fallback,
-        }
-    }
-    fn scale(self, pressed: bool) -> f32 {
-        if !pressed {
-            1.
-        } else {
-            match self {
-                Self::Power { .. } => 0.94,
-                Self::Rounded => 0.98,
-                _ => 1.,
-            }
-        }
-    }
-    fn ripple(self) -> bool {
-        matches!(self, Self::Power { .. } | Self::Rounded)
-    }
-}
-#[derive(Clone, Copy)]
-struct Spring {
-    value: f32,
-    velocity: f32,
-}
-impl Spring {
-    fn new(value: f32) -> Self {
-        Self {
-            value,
-            velocity: 0.,
-        }
-    }
-    fn step(&mut self, target: f32, dt: f32) {
-        if dt > 0.25 {
-            self.value = target;
-            self.velocity = 0.;
-            return;
-        }
-        let omega = 800f32.sqrt();
-        let damping = 0.6;
-        let wd = omega * (1f32 - damping * damping).sqrt();
-        let decay = (-damping * omega * dt).exp();
-        let x = self.value - target;
-        let b = (self.velocity + damping * omega * x) / wd;
-        self.value = target + decay * (x * (wd * dt).cos() + b * (wd * dt).sin());
-        self.velocity = decay
-            * ((-damping * omega * x + wd * b) * (wd * dt).cos()
-                + (-damping * omega * b - wd * x) * (wd * dt).sin());
-        if (self.value - target).abs() < 0.001 && self.velocity.abs() < 0.01 {
-            self.value = target;
-            self.velocity = 0.;
-        }
-    }
-    fn moving(self, target: f32) -> bool {
-        (self.value - target).abs() > 0.001 || self.velocity.abs() > 0.01
-    }
-}
-struct Ripple {
-    start: Instant,
-    #[allow(dead_code)]
-    point: Point,
 }
 struct State {
     pressed: bool,
@@ -102,18 +53,15 @@ struct State {
     hovered: bool,
     focused: bool,
     keyboard_focus: bool,
-    scale: Spring,
-    radius: Spring,
+    corners: Option<[Spring; 4]>,
+    press: Spring,
+    pressed_at: Option<Instant>,
+    kind: std::mem::Discriminant<Kind>,
+    entry: Option<String>,
     selection: Spring,
+    layer: Spring,
+    fill: [Spring; 4],
     last: Instant,
-    ripple: Option<Ripple>,
-    background: Color,
-    from: Color,
-    to: Color,
-    color_since: Instant,
-    scale_target: f32,
-    radius_target: f32,
-    selection_target: f32,
 }
 impl Focusable for State {
     fn is_focused(&self) -> bool {
@@ -124,22 +72,29 @@ impl Focusable for State {
     }
     fn unfocus(&mut self) {
         self.focused = false;
+        if self.keyboard_pressed {
+            self.pressed = false;
+        }
         self.keyboard_pressed = false;
     }
 }
 struct Control<'a> {
     content: Element<'a, Message>,
     action: Option<Message>,
-    styles: [button::Style; 4],
+    style: button::Style,
     kind: Kind,
 }
-fn index(status: button::Status) -> usize {
-    match status {
-        button::Status::Active => 0,
-        button::Status::Hovered => 1,
-        button::Status::Pressed => 2,
-        button::Status::Disabled => 3,
+impl Control<'_> {
+    fn entry(&self) -> Option<&str> {
+        match &self.action {
+            Some(Message::Select(id) | Message::CardMenu(id)) => Some(id),
+            _ => None,
+        }
     }
+}
+
+fn channels(c: Color) -> [f32; 4] {
+    [c.r, c.g, c.b, c.a]
 }
 fn background(style: button::Style) -> Color {
     match style.background {
@@ -150,86 +105,70 @@ fn background(style: button::Style) -> Color {
 pub(super) fn control<'a>(
     control: button::Button<'a, Message>,
     action: Option<Message>,
-    style: impl Fn(button::Status) -> button::Style,
+    style: button::Style,
     kind: Kind,
 ) -> Element<'a, Message> {
-    let styles = [
-        style(button::Status::Active),
-        style(button::Status::Hovered),
-        style(button::Status::Pressed),
-        style(button::Status::Disabled),
-    ];
+    // The outer widget paints the entire surface. The inner button only
+    // needs a text color, not a second background, border and shadow.
+    let text_color = style.text_color;
     let content = control
         .on_press_maybe(action.clone())
-        .style(move |_, status| {
-            let mut s = styles[index(status)];
-            s.background = None;
-            s.border.width = 0.;
-            s.shadow = Shadow::default();
-            if status == button::Status::Disabled {
-                s.text_color.a *= 0.45;
-            }
-            s
+        .style(move |_, status| button::Style {
+            text_color: if status == button::Status::Disabled {
+                text_color.scale_alpha(0.45)
+            } else {
+                text_color
+            },
+            ..Default::default()
         })
         .into();
     Element::new(Control {
         content,
         action,
-        styles,
+        style,
         kind,
     })
 }
 fn blend(a: Color, b: Color, t: f32) -> Color {
-    crate::material::mix(a, b, t.clamp(0., 1.))
-}
-fn ease(x: f32) -> f32 {
-    let (mut lo, mut hi) = (0., 1.);
-    for _ in 0..12 {
-        let t = (lo + hi) * 0.5;
-        let at = 3. * (1. - t) * (1. - t) * t * 0.2 + t * t * t;
-        if at < x {
-            lo = t
-        } else {
-            hi = t
-        }
-    }
-    let t = (lo + hi) * 0.5;
-    3. * (1. - t) * t * t + t * t * t
+    crate::theme::mix(a, b, t.clamp(0., 1.))
 }
 impl Widget<Message, Theme, iced::Renderer> for Control<'_> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
     fn state(&self) -> tree::State {
-        let radius = self
-            .kind
-            .radius(self.styles[0].border.radius.top_left, false);
-        let color = background(self.styles[0]);
         tree::State::new(State {
             pressed: false,
             keyboard_pressed: false,
             hovered: false,
             focused: false,
             keyboard_focus: true,
-            scale: Spring::new(1.),
-            radius: Spring::new(radius),
+            corners: None,
+            press: Spring::new(0.),
+            pressed_at: None,
+            kind: std::mem::discriminant(&self.kind),
+            entry: self.entry().map(str::to_owned),
             selection: Spring::new(self.kind.selection()),
+            layer: Spring::new(0.),
+            fill: channels(background(self.style)).map(Spring::new),
             last: Instant::now(),
-            ripple: None,
-            background: color,
-            from: color,
-            to: color,
-            color_since: Instant::now(),
-            scale_target: 1.,
-            radius_target: radius,
-            selection_target: self.kind.selection(),
         })
     }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(self.content.as_widget())]
     }
     fn diff(&self, tree: &mut Tree) {
-        tree.children[0].diff(self.content.as_widget());
+        let state = tree.state.downcast_ref::<State>();
+        if state.kind != std::mem::discriminant(&self.kind)
+            || state.entry.as_deref() != self.entry()
+        {
+            // A reordered subscription can place a different card under the
+            // pointer while pressed. Never hand a pending click to that card.
+            tree.state = self.state();
+            tree.children = self.children();
+        } else {
+            tree.children[0].diff(self.content.as_widget());
+        }
     }
     fn size(&self) -> Size<Length> {
         self.content.as_widget().size()
@@ -261,23 +200,15 @@ impl Widget<Message, Theme, iced::Renderer> for Control<'_> {
         let bounds = layout.bounds();
         let enabled = self.action.is_some();
         let state = tree.state.downcast_mut::<State>();
-        let now = Instant::now();
-        let over = cursor.is_over(bounds);
+        let over = cursor.is_over(bounds) && cursor.is_over(*viewport);
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
             | Event::Touch(iced::touch::Event::FingerPressed { .. }) => {
                 if enabled && over && !shell.is_event_captured() {
                     state.pressed = true;
+                    state.pressed_at = Some(Instant::now());
                     state.focused = true;
                     state.keyboard_focus = false;
-                    if self.kind.ripple() {
-                        state.ripple = Some(Ripple {
-                            start: now,
-                            point: cursor
-                                .position_in(bounds)
-                                .unwrap_or(Point::new(bounds.width / 2., bounds.height / 2.)),
-                        });
-                    }
                     shell.request_redraw();
                 } else if !over {
                     state.focused = false;
@@ -285,15 +216,17 @@ impl Widget<Message, Theme, iced::Renderer> for Control<'_> {
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
             | Event::Touch(iced::touch::Event::FingerLifted { .. }) => {
-                state.pressed = false;
-                shell.request_redraw();
+                if state.pressed {
+                    state.pressed = false;
+                    shell.request_redraw();
+                }
             }
             Event::Mouse(mouse::Event::CursorLeft)
             | Event::Touch(iced::touch::Event::FingerLost { .. })
             | Event::Window(window::Event::Unfocused) => {
                 state.pressed = false;
                 state.keyboard_pressed = false;
-                state.ripple = None;
+                state.pressed_at = None;
                 shell.request_redraw();
             }
             Event::Keyboard(iced::keyboard::Event::KeyPressed { key, repeat, .. }) => {
@@ -311,12 +244,7 @@ impl Widget<Message, Theme, iced::Renderer> for Control<'_> {
                     if !repeat {
                         state.keyboard_pressed = true;
                         state.pressed = true;
-                        if self.kind.ripple() {
-                            state.ripple = Some(Ripple {
-                                start: now,
-                                point: Point::new(bounds.width / 2., bounds.height / 2.),
-                            });
-                        }
+                        state.pressed_at = Some(Instant::now());
                     }
                     shell.capture_event();
                     shell.request_redraw();
@@ -347,83 +275,69 @@ impl Widget<Message, Theme, iced::Renderer> for Control<'_> {
         if !enabled {
             state.pressed = false;
             state.keyboard_pressed = false;
-            state.ripple = None;
+            state.pressed_at = None;
             state.focused = false;
         }
         if state.hovered != over {
             state.hovered = over;
             if !over && state.pressed && !state.keyboard_pressed {
                 state.pressed = false;
-                state.ripple = None;
             }
             shell.request_redraw();
         }
-        let status = if !enabled {
-            button::Status::Disabled
-        } else if state.pressed {
-            button::Status::Pressed
-        } else if over {
-            button::Status::Hovered
-        } else {
-            button::Status::Active
-        };
-        let style = self.styles[index(status)];
-        let target = background(style);
-        if state.to != target {
-            state.from = state.background;
-            state.to = target;
-            state.color_since = now;
-            shell.request_redraw();
-        }
-        let targets = (
-            self.kind.scale(state.pressed),
-            self.kind
-                .radius(style.border.radius.top_left, state.pressed),
-            self.kind.selection(),
-        );
-        if targets
-            != (
-                state.scale_target,
-                state.radius_target,
-                state.selection_target,
-            )
-        {
-            state.last = now;
-            state.scale_target = targets.0;
-            state.radius_target = targets.1;
-            state.selection_target = targets.2;
-        }
-        let dt = now.duration_since(state.last).as_secs_f32().min(0.05);
-        state.last = now;
-        state.scale.step(self.kind.scale(state.pressed), dt);
-        state.radius.step(
-            self.kind
-                .radius(style.border.radius.top_left, state.pressed),
-            dt,
-        );
-        state.selection.step(self.kind.selection(), dt);
-        state.background = blend(
-            state.from,
-            state.to,
-            ease((now.duration_since(state.color_since).as_secs_f32() / 0.18).min(1.)),
-        );
-        if state
-            .ripple
-            .as_ref()
-            .is_some_and(|v| now.duration_since(v.start) > Duration::from_millis(450))
-        {
-            state.ripple = None;
-        }
-        if state.scale.moving(self.kind.scale(state.pressed))
-            || state.radius.moving(
-                self.kind
-                    .radius(style.border.radius.top_left, state.pressed),
-            )
-            || state.selection.moving(self.kind.selection())
-            || state.ripple.is_some()
-            || now.duration_since(state.color_since) < Duration::from_millis(180)
-        {
-            shell.request_redraw();
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            let dt = now.saturating_duration_since(state.last).as_secs_f32();
+            state.last = *now;
+            // Keep the visual contact visible for a quick click without
+            // delaying the action or changing the clickable rectangle.
+            let contact = state.pressed_at.is_some_and(|start| {
+                now.saturating_duration_since(start) < Duration::from_millis(64)
+            });
+            if !contact {
+                state.pressed_at = None;
+            }
+            let pressed = state.pressed || contact;
+            let layer = if !enabled {
+                0.
+            } else if pressed {
+                theme::PRESSED
+            } else if state.focused && state.keyboard_focus {
+                theme::FOCUS
+            } else if over {
+                theme::HOVER
+            } else {
+                0.
+            };
+            let mut moving = state.layer.advance(layer, dt, HOVER_EFFECT);
+            let mut radius = self.style.border.radius;
+            if let Kind::Power { checked } = self.kind {
+                radius = (if checked { 44. } else { shape::PANEL }).into();
+            }
+            let rest = [
+                radius.top_left,
+                radius.top_right,
+                radius.bottom_right,
+                radius.bottom_left,
+            ]
+            .map(|r| r.min(bounds.height.min(bounds.width) * 0.5));
+            let corners = state.corners.get_or_insert_with(|| rest.map(Spring::new));
+            for (corner, normal) in corners.iter_mut().zip(rest) {
+                moving |= corner.advance(normal, dt, theme::CORNER);
+            }
+            moving |= state
+                .selection
+                .advance(self.kind.selection(), dt, SELECTION);
+            moving |= state.press.advance(
+                f32::from(pressed),
+                dt,
+                if pressed { PRESS } else { SELECTION },
+            );
+            for (channel, target) in state.fill.iter_mut().zip(channels(background(self.style))) {
+                moving |= channel.advance(target, dt, FILL);
+            }
+            if (moving || contact) && bounds.intersects(viewport) {
+                frame::next(shell, *now);
+            }
         }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -451,167 +365,208 @@ impl Widget<Message, Theme, iced::Renderer> for Control<'_> {
         if !bounds.intersects(viewport) {
             return;
         }
-        let status = if self.action.is_none() {
-            button::Status::Disabled
-        } else if state.pressed {
-            button::Status::Pressed
-        } else if state.hovered {
-            button::Status::Hovered
-        } else {
-            button::Status::Active
+        let mut style = self.style;
+        let press = state.press.value.clamp(0., 1.);
+        let selected = state.selection.value.clamp(0., 1.);
+        let inset = match self.kind {
+            Kind::Power { .. } => 2.5,
+            Kind::Card { .. } => 1.,
+            Kind::Nav { .. } | Kind::Switch { .. } => 0.,
+            _ => 1.25,
+        } * press;
+        let original = bounds;
+        let bounds = Rectangle {
+            x: bounds.x + inset,
+            y: bounds.y + inset,
+            width: (bounds.width - 2. * inset).max(0.),
+            height: (bounds.height - 2. * inset).max(0.),
         };
-        let mut style = self.styles[index(status)];
-        if matches!(self.kind, Kind::Power { .. }) {
-            style.border.radius = state.radius.value.max(0.).into();
+        if let Some(corners) = state.corners {
+            let [top_left, top_right, bottom_right, bottom_left] = corners.map(|s| {
+                (s.value * (1. - 0.20 * press)).clamp(0., bounds.height.min(bounds.width) * 0.5)
+            });
+            style.border.radius = iced::border::Radius {
+                top_left,
+                top_right,
+                bottom_right,
+                bottom_left,
+            };
         }
-        let center = bounds.center();
-        let scale = state.scale.value;
-        let transform = Transformation::translate(center.x, center.y)
-            * Transformation::scale(scale)
-            * Transformation::translate(-center.x, -center.y);
-        r.with_transformation(transform, |r| {
-            match self.kind {
-                Kind::Nav { palette, .. } => {
-                    let mark = Rectangle {
+        if let Kind::Card { palette, .. } = self.kind {
+            let hover = (state.layer.value / theme::HOVER).clamp(0., 1.);
+            let idle = blend(palette.edge(), palette.outline, hover * 0.75);
+            style.border.color = blend(idle, palette.primary, selected);
+            style.border.width = 1. + 0.5 * selected;
+        }
+        match self.kind {
+            Kind::Nav { palette, .. } => {
+                let mark = Rectangle {
+                    x: bounds.center_x() - 30.,
+                    y: bounds.y + 4.,
+                    width: 60.,
+                    height: 34.,
+                };
+                let progress = selected;
+                let width = 60. * (0.65 + 0.35 * progress) - 3. * press;
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: mark.center_x() - width / 2.,
+                            width,
+                            ..mark
+                        },
+                        border: iced::border::rounded(40.),
+                        ..Default::default()
+                    },
+                    Color {
+                        a: progress.min(1.),
+                        ..palette.secondary_container
+                    },
+                );
+            }
+            Kind::Switch { palette, .. } => {
+                let t = selected;
+                let track = Rectangle {
+                    x: bounds.x,
+                    y: bounds.center_y() - 16.,
+                    width: 52.,
+                    height: 32.,
+                };
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: track,
+                        border: Border {
+                            color: blend(palette.outline, palette.primary, t),
+                            width: 2.,
+                            radius: 32.0.into(),
+                        },
+                        ..Default::default()
+                    },
+                    blend(palette.surface_container_highest, palette.primary, t),
+                );
+                let size = 16. + 8. * t + 2. * press;
+                let c = Point::new(bounds.x + 16. + 20. * t, bounds.center_y());
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: c.x - size / 2.,
+                            y: c.y - size / 2.,
+                            width: size,
+                            height: size,
+                        },
+                        border: iced::border::rounded(24.),
+                        ..Default::default()
+                    },
+                    blend(palette.outline, palette.on_primary, t),
+                );
+            }
+            _ => {
+                if style.background.is_some() || style.border.width > 0. {
+                    let [red, g, b, a] = state.fill.map(|s| s.value.clamp(0., 1.));
+                    let mut color = Color { r: red, g, b, a };
+                    if self.action.is_none() {
+                        color.a *= 0.45;
+                    }
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds,
+                            border: style.border,
+                            shadow: style.shadow,
+                            snap: false,
+                        },
+                        color,
+                    );
+                }
+            }
+        }
+        if state.layer.value > 0. {
+            let (layer_bounds, radius) = match self.kind {
+                Kind::Nav { .. } => (
+                    Rectangle {
                         x: bounds.center_x() - 30.,
                         y: bounds.y + 4.,
                         width: 60.,
                         height: 34.,
-                    };
-                    if state.hovered {
-                        r.fill_quad(
-                            renderer::Quad {
-                                bounds: mark,
-                                border: iced::border::rounded(40.),
-                                ..Default::default()
-                            },
-                            palette.high,
-                        );
-                    }
-                    let progress = state.selection.value.clamp(0., 1.1);
-                    let width = 60. * (0.45 + 0.55 * progress);
-                    r.fill_quad(
-                        renderer::Quad {
-                            bounds: Rectangle {
-                                x: mark.center_x() - width / 2.,
-                                width,
-                                ..mark
-                            },
-                            border: iced::border::rounded(40.),
-                            ..Default::default()
-                        },
-                        Color {
-                            a: progress.min(1.),
-                            ..palette.secondary
-                        },
-                    );
-                }
-                Kind::Switch { checked, palette } => {
-                    let t = state.selection.value.clamp(0., 1.);
-                    let track = Rectangle {
+                    },
+                    17.0.into(),
+                ),
+                Kind::Switch { .. } => (
+                    Rectangle {
                         x: bounds.x,
                         y: bounds.center_y() - 16.,
                         width: 52.,
                         height: 32.,
-                    };
-                    r.fill_quad(
-                        renderer::Quad {
-                            bounds: track,
-                            border: Border {
-                                color: blend(palette.outline, palette.primary, t),
-                                width: 2.,
-                                radius: 32.0.into(),
-                            },
-                            ..Default::default()
-                        },
-                        blend(palette.highest, palette.primary, t),
-                    );
-                    let size = 16. + 8. * t;
-                    let c = Point::new(
-                        bounds.x + 16. + 20. * state.selection.value,
-                        bounds.center_y(),
-                    );
-                    r.fill_quad(
-                        renderer::Quad {
-                            bounds: Rectangle {
-                                x: c.x - size / 2.,
-                                y: c.y - size / 2.,
-                                width: size,
-                                height: size,
-                            },
-                            border: iced::border::rounded(24.),
-                            ..Default::default()
-                        },
-                        blend(palette.outline, palette.on_primary, t),
-                    );
-                    let _ = checked;
-                }
-                _ => {
-                    if style.background.is_some() || style.border.width > 0. {
-                        let mut color = state.background;
-                        if self.action.is_none() {
-                            color.a *= 0.45;
-                        }
-                        r.fill_quad(
-                            renderer::Quad {
-                                bounds,
-                                border: style.border,
-                                shadow: style.shadow,
-                                snap: true,
-                            },
-                            color,
-                        );
-                    }
-                }
-            }
-            self.content.as_widget().draw(
-                &tree.children[0],
-                r,
-                theme,
-                defaults,
-                layout,
-                cursor,
-                viewport,
-            );
-            if let Some(ripple) = &state.ripple {
-                let progress = (ripple.start.elapsed().as_secs_f32() / 0.45).clamp(0., 1.);
-                let alpha = if progress < 0.4 {
-                    0.14 * (progress / 0.4)
-                } else {
-                    0.14 * (1. - (progress - 0.4) / 0.6)
-                };
-                let color = style.text_color;
-                r.fill_quad(
-                    renderer::Quad {
-                        bounds,
-                        border: style.border,
-                        shadow: Shadow::default(),
-                        snap: true,
                     },
-                    Color { a: alpha, ..color },
-                );
-            }
-            if state.focused && state.keyboard_focus {
-                let color = theme.palette().primary;
-                r.fill_quad(
-                    renderer::Quad {
-                        bounds: Rectangle {
-                            x: bounds.x - 3.,
-                            y: bounds.y - 3.,
-                            width: bounds.width + 6.,
-                            height: bounds.height + 6.,
-                        },
-                        border: Border {
-                            radius: style.border.radius,
-                            width: 3.,
-                            color,
-                        },
+                    16.0.into(),
+                ),
+                _ => (bounds, style.border.radius),
+            };
+            r.fill_quad(
+                renderer::Quad {
+                    bounds: layer_bounds,
+                    border: Border {
+                        radius,
                         ..Default::default()
                     },
-                    Color::TRANSPARENT,
+                    ..Default::default()
+                },
+                Color {
+                    a: state.layer.value,
+                    ..style.text_color
+                },
+            );
+        }
+        if matches!(self.kind, Kind::Disclosure { .. }) {
+            use iced::advanced::svg::{Renderer as _, Svg};
+            let icon = Rectangle {
+                x: original.x + original.width - 22.,
+                y: original.center_y() - 8.,
+                width: 16.,
+                height: 16.,
+            };
+            if let Some(clip) = icon.intersection(viewport) {
+                r.draw_svg(
+                    Svg {
+                        handle: icons::handle("down", 1.8),
+                        color: Some(style.text_color),
+                        rotation: iced::Radians(std::f32::consts::PI * selected),
+                        opacity: 1.,
+                    },
+                    icon,
+                    clip,
                 );
             }
-        });
+        }
+        self.content.as_widget().draw(
+            &tree.children[0],
+            r,
+            theme,
+            defaults,
+            layout,
+            cursor,
+            viewport,
+        );
+        if state.focused && state.keyboard_focus {
+            let bounds = original;
+            let color = theme.palette().primary;
+            r.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle {
+                        x: bounds.x - 3.,
+                        y: bounds.y - 3.,
+                        width: bounds.width + 6.,
+                        height: bounds.height + 6.,
+                    },
+                    border: Border {
+                        radius: style.border.radius,
+                        width: 3.,
+                        color,
+                    },
+                    ..Default::default()
+                },
+                Color::TRANSPARENT,
+            );
+        }
     }
     fn mouse_interaction(
         &self,
@@ -652,27 +607,32 @@ impl Widget<Message, Theme, iced::Renderer> for Control<'_> {
             .overlay(&mut tree.children[0], layout, r, viewport, offset)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn spring_settles_and_reverses_without_a_jump() {
-        let mut s = Spring::new(1.);
-        for _ in 0..4 {
-            s.step(0.94, 1. / 60.);
-        }
-        let pressed = s.value;
-        s.step(1., 1. / 60.);
-        assert!((s.value - pressed).abs() < 0.02);
-        for _ in 0..90 {
-            s.step(1., 1. / 60.);
-        }
-        assert!(!s.moving(1.));
-    }
-    #[test]
-    fn motion_settles_after_a_hidden_window_gap() {
-        let mut s = Spring::new(0.);
-        s.step(1., 2.);
-        assert!(!s.moving(1.));
+    fn pressing_a_card_never_selects_the_entry_reordered_into_its_place() {
+        let palette = Material::palette(false);
+        let card = |id: &str| {
+            control(
+                button(space()),
+                Some(Message::Select(id.into())),
+                palette.button(false, false),
+                Kind::Card {
+                    selected: false,
+                    palette,
+                },
+            )
+        };
+        let mut tree = Tree::new(card("fi").as_widget());
+        tree.state.downcast_mut::<State>().pressed = true;
+        tree.diff(card("fi").as_widget());
+        assert!(tree.state.downcast_ref::<State>().pressed);
+        tree.diff(card("auto").as_widget());
+        let next = tree.state.downcast_ref::<State>();
+        assert!(!next.pressed && !next.keyboard_pressed);
+        assert_eq!(next.entry.as_deref(), Some("auto"));
     }
 }

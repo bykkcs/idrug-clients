@@ -13,9 +13,9 @@ Windows 10/11 x64. Установщик создаёт отдельное при
 Инструкция и диагностика: [RUNNING.md](packaging/RUNNING.md).
 
 Общие модули Connection, Account и Profile Library используются GUI и CLI.
-Реализованы Xray/sing-box/AWG, реальный Windows TUN через UAC-брокер,
+Реализованы игровой Hysteria 2 через Xray, реальный Windows TUN через UAC-брокер,
 проверки HTTPS/UDP/DNS, жизненный цикл и cleanup, авторизация, подписки,
-импорт JSON/URI/Base64/AWG, DPAPI и legacy migration, устройства/семья/
+импорт JSON/URI/Base64, DPAPI и legacy migration, устройства/семья/
 рефералы/оплата/поддержка, split routing, трей и настройки запуска.
 
 Текущий статус с ограничениями: [STATUS](docs/STATUS-2026-11-08.md).

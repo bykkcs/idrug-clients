@@ -22,6 +22,6 @@ if [[ ! -f "$prepared/.idrug-boottime" || "$patch_file" -nt "$prepared/.idrug-bo
     touch "$prepared/.idrug-boottime"
 fi
 test "$(GOROOT="$prepared" GOTOOLCHAIN=local "$prepared/bin/go" env GOVERSION)" = "$version"
-rg -q '^#define CLOCK_BOOTTIME 7$' "$prepared/src/runtime/sys_linux_arm64.s"
-rg -q 'MOVW.*\$CLOCK_BOOTTIME, R0' "$prepared/src/runtime/sys_linux_arm64.s"
+grep -Eq '^#define CLOCK_BOOTTIME 7$' "$prepared/src/runtime/sys_linux_arm64.s"
+grep -Eq 'MOVW.*\$CLOCK_BOOTTIME, R0' "$prepared/src/runtime/sys_linux_arm64.s"
 printf '%s\n' "$prepared"

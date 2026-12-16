@@ -39,8 +39,7 @@ internal object ActiveAmneziaProbe {
         return withContext(Dispatchers.IO) {
             val routes = AmneziaWgConfigSupport.parseForEngine(requireNotNull(active.amneziaWgConfig)).peers.flatMap { it.allowedIps }
             val ipv4 = routes.any { it.mask == 0 && it.address is Inet4Address }
-            val ipv6 = routes.any { it.mask == 0 && it.address !is Inet4Address }
-            if (!ipv4 && !ipv6) return@withContext LatencyResult.Failed
+            if (!ipv4) return@withContext LatencyResult.Failed
             val connectivity = Application.get().getSystemService(ConnectivityManager::class.java)
             @Suppress("DEPRECATION")
             val vpn = connectivity.allNetworks.firstOrNull {
@@ -49,7 +48,7 @@ internal object ActiveAmneziaProbe {
             val client = OkHttpClient.Builder()
                 .proxy(java.net.Proxy.NO_PROXY)
                 .socketFactory(vpn.socketFactory)
-                .dns { host -> vpn.getAllByName(host).filter { if (it is Inet4Address) ipv4 else ipv6 } }
+                .dns { host -> vpn.getAllByName(host).filterIsInstance<Inet4Address>() }
                 .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
                 .callTimeout(ProbeBatchLimits.HTTP_TIMEOUT_SECONDS, TimeUnit.SECONDS).build()
             try {

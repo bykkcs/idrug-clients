@@ -122,9 +122,29 @@ internal fun SupportSheet(
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             model.open()
             try {
+                var idlePolls = 0
+                var lastMessageCount = model.state.value.ticket?.messages?.size ?: -1
                 while (true) {
-                    delay(if (model.state.value.ticket == null) 12_000 else 4_000)
+                    val ticket = model.state.value.ticket
+                    val waitMs = if (ticket == null) {
+                        30_000L
+                    } else {
+                        when (idlePolls) {
+                            0 -> 5_000L
+                            1 -> 8_000L
+                            2 -> 15_000L
+                            else -> 30_000L
+                        }
+                    }
+                    delay(waitMs)
                     model.refresh(silent = true)
+                    val newCount = model.state.value.ticket?.messages?.size ?: -1
+                    if (newCount != lastMessageCount) {
+                        lastMessageCount = newCount
+                        idlePolls = 0
+                    } else {
+                        idlePolls = (idlePolls + 1).coerceAtMost(3)
+                    }
                 }
             } finally {
                 model.pause()

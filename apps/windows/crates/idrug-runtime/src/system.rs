@@ -115,7 +115,7 @@ pub fn set_startup(enabled: bool) -> Result<(), ApiError> {
                 RegDeleteValueW(key, name.as_ptr())
             };
             RegCloseKey(key);
-            if result != 0 && !(result == 2 && !enabled) {
+            if result != 0 && (result != 2 || enabled) {
                 return Err(ApiError::IdentityUnavailable);
             }
             Ok(())
@@ -127,14 +127,22 @@ pub fn set_startup(enabled: bool) -> Result<(), ApiError> {
         Err(ApiError::InvalidInput)
     }
 }
+/// Return actual selectable images. Do not silently widen access to every
+/// other program named e.g. "launcher.exe" on this computer.
 pub fn running_apps() -> Result<Vec<String>, ApiError> {
     #[cfg(windows)]
     {
+        use crate::connection::NetworkPolicy;
         use windows_sys::Win32::{
-            Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-            System::Diagnostics::ToolHelp::*,
+            Foundation::{CloseHandle, GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
+            System::{
+                Diagnostics::ToolHelp::*,
+                Threading::{
+                    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+                },
+            },
         };
-        let mut apps = std::collections::BTreeSet::new();
+        let mut apps = std::collections::BTreeMap::new();
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snapshot == INVALID_HANDLE_VALUE {
@@ -143,21 +151,31 @@ pub fn running_apps() -> Result<Vec<String>, ApiError> {
             let mut process: PROCESSENTRY32W = std::mem::zeroed();
             process.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
             let mut valid = Process32FirstW(snapshot, &mut process);
+            let mut buffer = [0u16; 4096];
             while valid != 0 {
-                let n = process
-                    .szExeFile
-                    .iter()
-                    .position(|v| *v == 0)
-                    .unwrap_or(process.szExeFile.len());
-                let name = String::from_utf16_lossy(&process.szExeFile[..n]);
-                if name.to_lowercase().ends_with(".exe") {
-                    apps.insert(name);
+                let handle =
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process.th32ProcessID);
+                if !handle.is_null() {
+                    let mut size = buffer.len() as u32;
+                    let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size);
+                    CloseHandle(handle);
+                    if ok != 0 {
+                        if let Ok(path) = String::from_utf16(&buffer[..size as usize]) {
+                            if NetworkPolicy::valid_application(&path) && path.contains('\\') {
+                                apps.entry(path.to_lowercase()).or_insert(path);
+                            }
+                        }
+                    }
                 }
                 valid = Process32NextW(snapshot, &mut process);
             }
+            let end = GetLastError();
             CloseHandle(snapshot);
+            if end != ERROR_NO_MORE_FILES {
+                return Err(ApiError::IdentityUnavailable);
+            }
         }
-        Ok(apps.into_iter().collect())
+        Ok(apps.into_values().collect())
     }
     #[cfg(not(windows))]
     {

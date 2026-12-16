@@ -7,7 +7,7 @@ import kotlinx.coroutines.selects.select
 
 /** One request on a fast healthy path; hedge a slow/dead endpoint without serial timeouts. */
 internal suspend fun trafficHealthProbe(
-    hedgeDelayMillis: Long = 750,
+    hedgeDelayMillis: Long = 1_500,
     request: suspend (String) -> Boolean
 ): Boolean = coroutineScope {
     val first = async { request("https://www.gstatic.com/generate_204") }

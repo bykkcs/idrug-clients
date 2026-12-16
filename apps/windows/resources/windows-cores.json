@@ -1,19 +1,17 @@
 {
   "xray": {
-    "version": "26.9.30",
-    "sha256": "8391579bfe12c5d19f4366f1f11ec6218c1e008964fb49709202a81ff4b2469c",
-    "build": "idrug-hardened-b26a91d",
-    "sourceCommit": "b26a91de4f3294e26a0ad0a970b81a386a41f789"
-  },
-  "singBox": {
-    "version": "1.14.2",
-    "sha256": "69770a5b0013160b46953cbe0d5974a89fb7676b2d4920657b6281b19c83153a",
-    "build": "idrug-hardened-minimal",
-    "sourceCommit": "af6e64c3b69e6132ebaee0e1a3d24e93903f6709",
-    "tags": "with_gvisor,badlinkname,tfogo_checklinkname0"
+    "version": "26.11.9",
+    "sha256": "4f17826df08d9bfc3081da25494ec0d0fc5327f3e1cdabee13c5d63d4405bfdf",
+    "build": "upstream-source-security-pins",
+    "url": "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip",
+    "archiveSha256": "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d",
+    "source": "https://github.com/XTLS/Xray-core/tree/676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
+    "compiler": "go1.27.5",
+    "moduleChecksum": "h1:p2uoadP+ulClbJ9dn+QioF2SfBqRly6VoKJosHqwcRo=",
+    "upstreamExeSha256": "1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185"
   },
   "wintunSha256": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
-  "geoipSha256": "cdf411fce977a1f48adb6a3b224e3e2bd7eccfcd4d6e2e30c6dc443f1a0e8e52",
-  "geositeSha256": "ea8d817c4782a84db4104ba416329bb14024f69568c666f5cca6c4303ef1942e",
-  "probeSha256": "fe927ca1d0bd51656d0073ed905d28a9e8a0a6580a2482fee0010a2e441f5786"
+  "geoipSha256": "283119b5c7679d3cc9a750e1b6da693ecfd42e5d5036b57f0c2d0505f76e36f4",
+  "geositeSha256": "daaae9760ab5e687845817967257a6e9883d42ac9c09f4b774a32bd5cb39b4d7",
+  "brokerSha256": "c983055f2fe83309a40eb67133cc6ea0656beadc3e25d1b9362751f8df6a889c"
 }

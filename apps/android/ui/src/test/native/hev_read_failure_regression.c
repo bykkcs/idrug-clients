@@ -82,6 +82,9 @@ int main (int argc, char **argv)
         stat_tx_bytes = stat_tx_packets = 0;
         WRITE_ONCE (run, 1);
         lwip_io_task_entry (NULL);
+        size_t tx, bytes;
+        hev_socks5_tunnel_stats (&tx, &bytes, NULL, NULL);
+        assert (tx == packets && bytes == packets * 64);
         assert (attached == 1 && detached == 1 && !allocated);
         if (mode < 3) {
             if (baseline) {

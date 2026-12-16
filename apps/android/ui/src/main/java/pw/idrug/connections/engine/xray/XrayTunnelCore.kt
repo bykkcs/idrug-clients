@@ -73,6 +73,7 @@ internal class XrayTunnelCore(context: android.content.Context) : pw.idrug.conne
         executor.execute {
             var pendingResources: AutoCloseable? = null
             try {
+                require(':' !in configuration.serverAddress) { "Сервер доступен только по IPv6" }
                 pendingResources = resources.pin(configuration.fullProfile?.resourcesId)
                 XrayAndroidPlatform.ensureRegistered()
                 val convertedOutbound = if (configuration.fullProfile == null) convertOutbound(configuration) else null

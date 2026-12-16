@@ -1,30 +1,15 @@
-# iDRUG 2.0.2 networking cores
+# Windows x64 runtime 0.3.17
 
-These are modified builds, not byte-identical copies of upstream executables.
-The full build entrypoint is `scripts/build-hardened-cores.js` in the iDRUG
-source distribution. Module locks are `native/core-locks/{xray,singBox}`.
+iDRUG Connections uses Rust, Iced and a shared runtime for the Windows GUI and CLI. The runtime links Zeltun directly. Wintun 0.14.1 provides the adapter. See the accompanying notices and licenses.
 
-Both use Go 1.27.1, CGO_ENABLED=0, windows/amd64 GOAMD64=v1, -trimpath,
--buildvcs=false, -mod=readonly, -s -w -buildid=.
+## Xray
 
-* Xray 26.9.30: commit b26a91de4f3294e26a0ad0a970b81a386a41f789.
-  klauspost/compress 1.19.1, grpc
-  1.85.0-dev.0.20260825072537-93e31b48545e (the advisory's fixed commit).
-  Build ./main; set core.build=idrug-hardened-b26a91d.
-* sing-box 1.14.2: commit af6e64c3b69e6132ebaee0e1a3d24e93903f6709.
-  x/crypto .57, x/net .59, x/sys .48, x/mod .41,
-  grpc as above, chi/v5 5.3.2, go-jose/v4 4.1.5, dhcp
-  0.0.0-20260901064844-234b97448fae.
-  Build ./cmd/sing-box with tags with_gvisor,badlinkname,tfogo_checklinkname0,
-  -checklinkname=0 and constant.Version=1.14.2.
+The Windows binary is built from [upstream Xray-core v26.11.9](https://github.com/XTLS/Xray-core/tree/676eaf66f8f05d4d558ee7a74b4736623d3feeb9). The build uses the upstream Go source, Go 1.27.5, the dependency versions in `engine-build/xray-26.11.9/go.mod` and `go.sum`, and the build identifier `idrug-676eaf6`. The two dependency files replace the upstream module files during the build. The official Windows release archive supplies `geoip.dat` and `geosite.dat`.
 
-No changes to upstream protocol source files. Module source/checksums can be
-recovered using `go mod download` with the included locks; use `go mod verify`.
-The updater rejects core binaries whose SHA-256 differs from the reviewed
-manifest. The build script refuses changed upstream tags or non-reproducible
-output. No Naive/Cronet, Tailscale, SSH server API, OpenVPN, or other optional
-sing-box features are enabled; iDRUG uses TUN, SOCKS, direct routing and DoH.
+Run `tools/build-xray.sh <staging-directory>` from the Windows source tree. The script verifies the upstream module archive against its pinned Go module digest. The resulting Windows AMD64 executable has SHA-256 `4f17826df08d9bfc3081da25494ec0d0fc5327f3e1cdabee13c5d63d4405bfdf`.
 
-GPL-3.0 and MPL-2.0 texts are distributed alongside these instructions.
-Source archives and the local dependency locks accompany the release candidate;
-they must also accompany any later public distribution/source offer.
+## Profile worker
+
+The iDRUG helper `VpnBroker.exe` uses Go 1.27.5 and golang.org/x/sys v0.50.0. Its source is in `engine-build/profile-worker`. Rebuild it with `tools/build-profile-worker.sh <staging-directory>` after pinning Xray in `resources/windows-cores.json`. The worker runs the pinned user profile in a restricted Windows job. It installs no service. The separate Windows tunnel broker is part of the native iDRUG application.
+
+Both Go builds target AMD64 v1 and use CGO_ENABLED=0. The package builder verifies every core file against the SHA-256 manifest.

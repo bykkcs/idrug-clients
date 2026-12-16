@@ -73,15 +73,60 @@ class FullProfileTest {
         assertEquals("auto-entry", routing["rules"]!!.jsonArray.first().jsonObject["balancerTag"]!!.jsonPrimitive.content)
         assertEquals(FullProfileCompiler.INBOUND, routing["rules"]!!.jsonArray[1].jsonObject["inboundTag"]!!.jsonArray.single().jsonPrimitive.content)
         assertFalse(root.toString().contains("geosite:")); assertFalse(root.toString().contains("geoip:"))
+        assertFalse("stats" in root)
+        root["observatory"]?.jsonObject?.let { obs ->
+            assertEquals(false, obs.getValue("enableConcurrency").jsonPrimitive.boolean)
+            assertEquals("180s", obs.getValue("probeInterval").jsonPrimitive.content)
+        }
         root["inbounds"]!!.jsonArray.forEach { inbound ->
             assertEquals("127.0.0.1",inbound.jsonObject["listen"]!!.jsonPrimitive.content)
             assertEquals("password",inbound.jsonObject["settings"]!!.jsonObject["auth"]!!.jsonPrimitive.content)
         }
     }
+    @Test fun respectsGoIntervalsInBothObservatories() {
+        for ((input, expected) in mapOf("1h30m" to "1h30m", "2m59.999s" to "180s",
+            "+2m60000ms" to "+2m60000ms", ".5h" to ".5h", "4mXYZ" to "180s",
+            "999999999999h" to "180s")) {
+            val raw = JsonObject(profiles.first().jsonObject + mapOf(
+                "observatory" to buildJsonObject { put("probeInterval", input) },
+                "burstObservatory" to buildJsonObject { putJsonObject("pingConfig") { put("interval", input) } }
+            ))
+            val profile = FullProxyProfile.fromJson(raw).fullProfile!!
+            val config = Json.parseToJsonElement(FullProfileCompiler.build(profile, resources, options,
+                20001, 20002, credentials, null)).jsonObject
+            assertEquals(input, expected, config.getValue("observatory").jsonObject.getValue("probeInterval").jsonPrimitive.content)
+            assertEquals(input, expected, config.getValue("burstObservatory").jsonObject
+                .getValue("pingConfig").jsonObject.getValue("interval").jsonPrimitive.content)
+        }
+    }
+
     @Test fun missingRulesAreAnErrorNotDirectFallback() {
         val p = FullProxyProfile.fromJson(profiles.first().jsonObject).fullProfile!!
-        assertThrows(IllegalArgumentException::class.java) { FullProfileCompiler.expand(p,null) }
+        assertThrows(IllegalArgumentException::class.java) { FullProfileCompiler.expand(p, JsonObject(emptyMap())) }
     }
+    @Test fun standaloneCountryDatabaseSurvivesBothImportChecksAndStart() {
+        val raw = profiles.first().toString().replace("geoip:ru-direct", "geoip:ru-country")
+        val document = SubscriptionProfileParser.parseDocument("[$raw]")
+        FullProfileValidation.validate(document.profiles, document.resources,
+            pw.idrug.connections.engine.vpn.ProxyCoreChoice.XRAY)
+        val profile = document.profiles.single().fullProfile!!
+        assertEquals(Json.parseToJsonElement(raw), profile.xray)
+        val compiled = FullProfileCompiler.build(profile, null, options, 20001, 20002, credentials, null)
+        assertFalse(compiled.contains("geoip:ru-country"))
+    }
+
+    @Test fun smartOverlayUsesDownloadedRulesOnlyWhenSelected() {
+        val profile = FullProxyProfile.fromJson(profiles.first().jsonObject).fullProfile!!
+        val descriptor = """{"proxyCurrent":{"domainSuffixes":["overlay.example"]}}"""
+        fun compile(overlay: Boolean) = FullProfileCompiler.build(profile, resources,
+            options.copy(globalProxy = false, applyDownloadedSmartRules = overlay),
+            20001, 20002, credentials, descriptor)
+        assertFalse(compile(false).contains("overlay.example"))
+        val routing = Json.parseToJsonElement(compile(true)).jsonObject.getValue("routing").jsonObject
+        val rule = routing.getValue("rules").jsonArray.first { it.toString().contains("overlay.example") }
+        assertEquals("auto-entry", rule.jsonObject.getValue("balancerTag").jsonPrimitive.content)
+    }
+
     @Test fun mixedDeliveryKeepsCdnAndAmnezia() {
         val mix = Json.parseToJsonElement(javaClass.getResource("/full-profile/mixed.json")!!.readText()).jsonArray
         val raw = JsonObject(Json.parseToJsonElement(envelope()).jsonObject + ("profiles" to mix)).toString()
@@ -91,6 +136,24 @@ class FullProfileTest {
         val cdn = doc.profiles.first { it.serverAddress == "cdn.example" }
         assertTrue(FullProfileCompiler.build(cdn.fullProfile!!,resources,options,20001,20002,credentials,null).contains("cdn.example"))
     }
+    @Test fun verifyActualIncyDeliveryWhenSupplied() {
+        val source = System.getenv("IDRUG_INCY_FIXTURE")?.let(::File) ?: return
+        val raw = source.readText()
+        val entries = Json.parseToJsonElement(raw).jsonArray
+        val document = SubscriptionProfileParser.parseDocument(raw)
+        assertEquals(entries.size, document.profiles.size)
+        FullProfileValidation.validate(document.profiles, document.resources,
+            pw.idrug.connections.engine.vpn.ProxyCoreChoice.XRAY)
+        val output = System.getenv("IDRUG_INCY_COMPILED")?.let(::File)
+        document.profiles.forEachIndexed { index, config ->
+            val full = config.fullProfile!!
+            assertEquals(entries[index], full.xray)
+            val runtime = FullProfileCompiler.build(full, null, options, 41100 + index * 2,
+                41101 + index * 2, credentials, null)
+            output?.let { File(it, "$index.json").writeText(runtime) }
+        }
+    }
+
     @Test fun emitsNativeValidationFixtures() {
         val dir = System.getenv("IDRUG_FULL_FIXTURES")?.let(::File) ?: return
         dir.mkdirs()

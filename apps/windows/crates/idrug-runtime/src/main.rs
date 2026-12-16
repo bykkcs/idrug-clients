@@ -7,6 +7,13 @@ fn main() -> ExitCode {
         println!("idrug-runtime {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    if std::env::args().nth(1).as_deref() == Some("--installer-core-mask") {
+        // A signature bit distinguishes valid masks from process/CLI failures.
+        let mask = idrug_runtime::connection::CoreBundle::discover()
+            .map(|bundle| bundle.installer_reuse_mask())
+            .unwrap_or(0);
+        return ExitCode::from(64 | mask);
+    }
     if let Some(code) = idrug_runtime::connection::broker_entry() {
         return code;
     }
@@ -17,6 +24,10 @@ fn main() -> ExitCode {
         return connection_cli();
     }
     let result = match std::env::args().nth(1).as_deref() {
+        #[cfg(windows)]
+        Some("--split-self-test") => idrug_runtime::control_runtime()
+            .map_err(Into::into)
+            .and_then(|rt| rt.block_on(idrug_runtime::connection::split_check::run())),
         Some("--self-test") => self_test(),
         Some("--migration-check") => migration_check(),
         Some("--account-check") => account_check(),
@@ -25,6 +36,7 @@ fn main() -> ExitCode {
             idrug_runtime::connection::network_snapshot().map_err(|e| e.into())
         }
         Some("--probe-existing-tun") => existing_tun_check(),
+        Some("--check-profile-latencies") => check_profile_latencies(),
         Some("--proxy-check-saved") => proxy_check_saved(),
         Some("--proxy-check-gaming") => proxy_check_gaming(),
         Some("--account-contract") => account_contract(),
@@ -91,6 +103,7 @@ fn self_test() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         std::process::id(),
         u64::from_ne_bytes(random)
     ));
+    std::fs::create_dir(&path)?;
     let file = path.join("state.json");
     let result = (|| -> Result<_, Box<dyn std::error::Error>> {
         let mut store = Store::load(file.clone(), cipher.clone(), ["jwt".into()])?;
@@ -98,17 +111,43 @@ fn self_test() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
             ("jwt".into(), json!("synthetic-token-only")),
             ("theme".into(), json!("dark")),
         ]))?;
-        let raw = std::fs::read_to_string(&file)?;
-        if raw.contains("synthetic-token-only") {
-            return Err("Secret was written as plaintext".into());
+        let before = std::fs::read(&file)?;
+        store.set_many(BTreeMap::from([
+            ("jwt".into(), json!("replacement-token-only")),
+            ("theme".into(), json!("light")),
+        ]))?;
+        let after = std::fs::read(&file)?;
+        if before == after
+            || store.backup_write_failed
+            || std::fs::read(path.join("state.json.bak"))? != after
+        {
+            return Err("Encrypted replacement was not committed to both copies".into());
         }
-        let restored = Store::load(file.clone(), cipher, ["jwt".into()])?;
-        if restored.get("jwt") != Some(json!("synthetic-token-only")) {
+        for bytes in [&before, &after] {
+            for value in ["synthetic-token-only", "replacement-token-only"] {
+                if bytes.windows(value.len()).any(|w| w == value.as_bytes()) {
+                    return Err("Secret was written as plaintext".into());
+                }
+            }
+        }
+        let restored = Store::load(file.clone(), cipher.clone(), ["jwt".into()])?;
+        if restored.recovered_backup
+            || restored.get("jwt") != Some(json!("replacement-token-only"))
+            || restored.get("theme") != Some(json!("light"))
+        {
             return Err("Encrypted store roundtrip failed".into());
+        }
+        // Corrupt only the synthetic file in this uniquely owned directory.
+        std::fs::write(&file, b"{")?;
+        let fallback = Store::load(file.clone(), cipher, ["jwt".into()])?;
+        if !fallback.recovered_backup
+            || fallback.get("jwt") != Some(json!("replacement-token-only"))
+        {
+            return Err("Backup recovery failed".into());
         }
         Ok(
             json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"dpapi_roundtrip":true,"encrypted_store_roundtrip":true,
-            "atomic_replace":true,"tun_started":false,"system_service_changed":false}),
+            "atomic_replace":true,"backup_recovery":true,"tun_started":false,"system_service_changed":false}),
         )
     })();
     if path
@@ -122,24 +161,40 @@ fn self_test() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
 }
 
 fn connection_cli() -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match idrug_runtime::control_runtime() {
         Ok(r) => r,
         Err(_) => return ExitCode::FAILURE,
     };
     let result=runtime.block_on(async {
         use idrug_runtime::connection::{self,CoreBundle,NetworkPolicy,Request,Phase};
         let args=std::env::args().collect::<Vec<_>>();let file=args.get(2).ok_or("Укажите файл профиля после --connect/--validate")?;
-        let bytes=std::fs::read(file).map_err(|_|"Не удалось прочитать профиль")?;
-        let batch=idrug_core::subscription::parse_subscription(&bytes).map_err(|e|e.to_string())?;
-        let profile=batch.profiles.into_iter().next().ok_or("В файле нет поддерживаемого профиля")?;
+        let bytes=zeroize::Zeroizing::new(idrug_runtime::subscription_fetch::read_import_file(std::path::Path::new(file))?);
+        let batch=idrug_core::subscription::parse_subscription(bytes.as_bytes()).map_err(|e|e.to_string())?;
+        drop(bytes);
         let bundle=if let Some(root)=args.windows(2).find(|v|v[0]=="--core-dir"){CoreBundle::new(root[1].clone().into())}else{CoreBundle::discover()}.map_err(|e|e.to_string())?;
         let root=std::env::temp_dir().join("idrug-rust-runtime");
-        let request=Request{profile,policy:NetworkPolicy::default()};
+        let mut policy = NetworkPolicy::default();
+        if let Some(flag) = args.iter().position(|arg| arg == "--include") {
+            let exe = args.get(flag + 1).ok_or("Expected executable name after --include")?;
+            policy.split_mode = connection::plan::SplitMode::Only;
+            policy.apps = vec![exe.clone()];
+            policy.validate().map_err(|e|e.to_string())?;
+        }
+        if args[1]=="--validate" {
+            if batch.rejected != 0 || batch.profiles.is_empty() {
+                return Err(format!("В файле есть неподдерживаемые профили. Принято {}, отклонено {}",batch.profiles.len(),batch.rejected));
+            }
+            let count=batch.profiles.len();
+            for (index,profile) in batch.profiles.into_iter().enumerate() {
+                connection::validate(bundle.clone(),root.clone(),Request{profile,policy:policy.clone()})
+                    .await.map_err(|e|format!("Профиль {} из {}. {e}",index+1,count))?;
+            }
+            println!("{}",json!({"native_config_valid":true,"profiles_validated":count,"tun_started":false}));
+            return Ok::<(),String>(());
+        }
+        let profile=batch.profiles.into_iter().next().ok_or("В файле нет поддерживаемого профиля")?;
+        let request=Request{profile,policy};
         if args[1]=="--proxy-check"{connection::probe_profile(bundle,root,request).await.map_err(|e|e.to_string())?;println!("{}",json!({"proxy_https":true,"proxy_udp":true,"resources_reaped":true,"tun_started":false}));return Ok::<(),String>(());}
-        if args[1]=="--validate"{connection::validate(bundle,root,request).await.map_err(|e|e.to_string())?;println!("{}",json!({"native_config_valid":true,"tun_started":false}));return Ok::<(),String>(());}
         let connection=connection::Connection::new(bundle,root);let mut statuses=connection.subscribe();connection.connect(request).map_err(|e|e.to_string())?;
         let duration=args.windows(2).find(|v|v[0]=="--duration").and_then(|v|v[1].parse::<u64>().ok()).unwrap_or(3600).clamp(1,86400);
         let deadline=tokio::time::sleep(std::time::Duration::from_secs(duration));tokio::pin!(deadline);
@@ -156,9 +211,7 @@ fn connection_cli() -> ExitCode {
 }
 
 fn account_check() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let rt = idrug_runtime::control_runtime()?;
     rt.block_on(async {
         let app=idrug_runtime::application::Application::load().map_err(std::io::Error::other)?;
         let signed_in=app.account.signed_in();
@@ -169,7 +222,7 @@ fn account_check() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
 }
 
 fn account_contract() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
+    idrug_runtime::control_runtime()?.block_on(async {
         let app=idrug_runtime::application::Application::load().map_err(std::io::Error::other)?;
         let identity=app.account.user_id();
         let value=app.account.api().profile().await?;
@@ -182,7 +235,7 @@ fn account_contract() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
 }
 
 fn proxy_check_saved() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
+    idrug_runtime::control_runtime()?.block_on(async {
         let app=idrug_runtime::application::Application::load().map_err(std::io::Error::other)?;
         let entries=app.library.entries()?;
         let automatic=entries.iter().find(|e|e.kind==idrug_runtime::library::SourceKind::Official&&e.name.to_lowercase().contains("лучший")).ok_or("Актуальный автоматический профиль не найден")?;
@@ -193,32 +246,37 @@ fn proxy_check_saved() -> Result<serde_json::Value, Box<dyn std::error::Error>> 
 }
 
 fn diagnostics_export() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            let app =
-                idrug_runtime::application::Application::load().map_err(std::io::Error::other)?;
-            let path = idrug_runtime::diagnostics::export(&app)
-                .await
-                .map_err(std::io::Error::other)?;
-            Ok(json!({"path":path,"secrets_included":false,"tun_started":false}))
-        })
+    idrug_runtime::control_runtime()?.block_on(async {
+        let app = idrug_runtime::application::Application::load().map_err(std::io::Error::other)?;
+        let path = idrug_runtime::diagnostics::export(&app)
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(json!({"path":path,"secrets_included":false,"tun_started":false}))
+    })
 }
 
 fn existing_tun_check() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async{
+    idrug_runtime::control_runtime()?.block_on(async{
         let evidence=idrug_runtime::connection::probe_existing_tun().await?;
         Ok(json!({"evidence":evidence,"adapter_created":false,"routes_changed":false,"processes_started":false}))
     })
 }
 
+fn check_profile_latencies() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    idrug_runtime::control_runtime()?.block_on(async {
+        let app = idrug_runtime::application::Application::load().map_err(std::io::Error::other)?;
+        let results = idrug_runtime::latency::measure_latencies(Arc::new(app)).await
+            .map_err(std::io::Error::other)?;
+        let responses = results.values().filter(|value| value.is_some()).count();
+        Ok(json!({"profiles":results.len(), "responded":responses, "failed":results.len()-responses}))
+    })
+}
+
 fn proxy_check_gaming() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async{
+    idrug_runtime::control_runtime()?.block_on(async{
         let app=idrug_runtime::application::Application::load().map_err(std::io::Error::other)?;
-        if app.account.gaming_profile().is_err(){app.account.refresh().await?;}
-        let profile=app.account.gaming_profile()?;
+        let profile=app.account.fresh_gaming_profile().await?;
         idrug_runtime::connection::probe_profile(idrug_runtime::connection::CoreBundle::discover()?,app.root.join("sessions"),idrug_runtime::connection::Request{profile,policy:idrug_runtime::connection::NetworkPolicy::default()}).await?;
-        Ok(json!({"profile_kind":"official_gaming_awg","proxy_https":true,"proxy_udp":true,"resources_reaped":true,"tun_started":false,"secrets_printed":false}))
+        Ok(json!({"profile_kind":"official_gaming_hysteria2","proxy_https":true,"proxy_udp":true,"resources_reaped":true,"tun_started":false,"secrets_printed":false}))
     })
 }

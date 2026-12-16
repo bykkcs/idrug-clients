@@ -53,4 +53,24 @@ class VpnRestartJournalTest {
         val broken = VpnRestartJournal({ disk }, { error("disk unavailable") })
         assertTrue(runCatching { broken.claimRestart(7, 100) }.isFailure)
     }
+    @Test fun `failed STOP clear blocks reuse within same process`() {
+        process().remember("profile-a", 7, 10, false)
+        val broken = VpnRestartJournal({ disk }, { throw IllegalStateException("disk unavailable") })
+        assertTrue(runCatching { broken.clear() }.exceptionOrNull() is VpnIntentPersistenceException)
+        assertNull(broken.claimRestart(7, 100))
+    }
+
+    @Test fun `failed durable remember is typed and does not change desired disk intent`() {
+        process().remember("profile-a", 7, 10, false)
+        val broken = VpnRestartJournal({ disk }, { throw IllegalStateException("disk unavailable") })
+        assertTrue(runCatching { broken.remember("profile-b", 7, 100, true) }
+            .exceptionOrNull() is VpnIntentPersistenceException)
+        assertEquals("profile-a", disk?.configurationId)
+    }
+    @Test fun `uncommitted shared preference RAM record is never restored`() {
+        process().remember("profile-a", 7, 10, false)
+        val broken = VpnRestartJournal({ disk }, { disk = it; error("commit failed") })
+        assertTrue(runCatching { broken.remember("profile-b", 7, 100, true) }.isFailure)
+        assertNull(broken.claimRestart(7, 101))
+    }
 }

@@ -37,17 +37,21 @@ class WebsiteRoutingModeTest {
     }
 
     @Test
-    fun `server managed location overrides effective mode without changing user choice`() {
+    fun `server managed location preserves user smart routing choice`() {
         val saved = WebsiteRoutingMode.SMART
 
         assertEquals(
-            WebsiteRoutingMode.GLOBAL,
+            WebsiteRoutingMode.SMART,
             effectiveWebsiteRoutingMode(saved, serverManaged = true)
         )
         assertEquals(WebsiteRoutingMode.SMART, saved)
         assertEquals(
             WebsiteRoutingMode.SMART,
             effectiveWebsiteRoutingMode(saved, serverManaged = false)
+        )
+        assertEquals(
+            WebsiteRoutingMode.GLOBAL,
+            effectiveWebsiteRoutingMode(WebsiteRoutingMode.GLOBAL, serverManaged = true)
         )
     }
 
@@ -59,6 +63,11 @@ class WebsiteRoutingModeTest {
         ).single()
         assertTrue(smart.usesServerManagedRouting())
         assertEquals("smart", smart.routingLocationKey)
+
+        val brainBest = normalizeRoutingMetadata(
+            listOf(configuration("🇪🇺 🧠 Лучший для вас"))
+        ).single()
+        assertTrue(brainBest.usesServerManagedRouting())
 
         val renamed = normalizeRoutingMetadata(
             profiles = listOf(configuration("Automatic routing")),

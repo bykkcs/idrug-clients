@@ -37,4 +37,30 @@ class DnsQueryGenerationTest {
         assertFalse(started)
         assertEquals(1, released.get())
     }
+    @Test fun `job is not complete while DNS permit cleanup is still running`() = runBlocking {
+        val generation = DnsQueryGeneration()
+        val started = CompletableDeferred<Unit>()
+        val cleanupEntered = CompletableDeferred<Unit>()
+        val releaseCleanup = java.util.concurrent.CountDownLatch(1)
+        val released = AtomicInteger()
+        val job = generation.launch(onComplete = {
+            cleanupEntered.complete(Unit)
+            check(releaseCleanup.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            released.incrementAndGet()
+        }) {
+            started.complete(Unit)
+            awaitCancellation()
+        }
+        try {
+            withTimeout(2000) { started.await() }
+            generation.retire()
+            withTimeout(2000) { cleanupEntered.await() }
+            assertFalse("Completion must include permit cleanup", job.isCompleted)
+        } finally {
+            releaseCleanup.countDown()
+        }
+        withTimeout(2000) { job.join() }
+        assertEquals(1, released.get())
+    }
+
 }

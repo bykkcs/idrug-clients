@@ -24,7 +24,8 @@ internal data class XrayConfigurationOptions(
     val xudpEnabled: Boolean,
     val muxCompatible: Boolean,
     val dnsProvider: String = "cloudflare",
-    val diagnosticLoggingEnabled: Boolean = false
+    val diagnosticLoggingEnabled: Boolean = false,
+    val applyDownloadedSmartRules: Boolean = false
 )
 
 private data class RoutingRulesKey(
@@ -44,10 +45,17 @@ internal class XrayConfigurationBuilder(
     private val json: Json = Json { ignoreUnknownKeys = true }
 ) {
     private val defaultCredentials by lazy { LocalProxyCredentials.create() }
-    internal fun explicitUserRules(descriptor: String?): List<JsonElement> = buildList {
-        val root = descriptor?.let { json.parseToJsonElement(it).jsonObject } ?: return@buildList
+    internal fun explicitUserRules(descriptor: String?, includeSmart: Boolean = false): List<JsonElement> = buildList {
+        val root = descriptor?.let { json.parseToJsonElement(it).jsonObject }
+        if (includeSmart) require(root?.get("proxyCurrent") is JsonObject) { "Правила Smart ещё не загружены" }
+        if (root == null) return@buildList
         root["adBlock"]?.asObjectOrNull()?.let { addCompactRules(it, BLOCK_TAG, this) }
         addUserRules(root["rules"]?.asArrayOrNull(), this)
+        if (includeSmart) {
+            root["proxyCurrent"]?.asObjectOrNull()?.let { addCompactRules(it, PROXY_TAG, this) }
+            addBypassRules(root["bypassRules"]?.asArrayOrNull(), this)
+            add(fieldRule(DIRECT_TAG, network = "tcp,udp"))
+        }
     }
     /** The native probe forces this exact outbound; no direct/fallback route. */
     fun buildProbe(proxyOutbound: JsonObject, options: XrayConfigurationOptions): String =
@@ -169,12 +177,12 @@ internal class XrayConfigurationBuilder(
             "rewriteAddress" to JsonPrimitive(XrayDnsPolicy.forProvider(options.dnsProvider).tcpHost),
             "rewritePort" to JsonPrimitive(53),
             "rules" to JsonArray(listOf(
-                jsonObject("action" to "hijack", "qType" to "1,28"),
+                jsonObject("action" to "hijack", "qType" to if (options.ipv6Enabled) "1,28" else "1"),
                 // HTTPS/SVCB address hints bypass FakeDNS. NOERROR/NODATA makes
                 // clients use their A/AAAA answers without waiting for a timeout.
                 JsonObject(mapOf(
                     "action" to JsonPrimitive("return"),
-                    "qType" to JsonPrimitive("64,65"),
+                    "qType" to JsonPrimitive(if (options.ipv6Enabled) "64,65" else "28,64,65"),
                     "rCode" to JsonPrimitive(0)
                 )),
                 jsonObject("action" to "direct")
@@ -377,10 +385,6 @@ internal class XrayConfigurationBuilder(
         if (options.blockQuicEnabled) {
             add(fieldRule(BLOCK_TAG, port = "443", network = "udp"))
         }
-        // Android must still capture IPv6 when AAAA support is disabled. Reject
-        // literal IPv6 here instead of allowing it to fall through to the ISP.
-        // FakeDNS has already restored synthetic destinations before routing.
-        if (!options.ipv6Enabled) add(fieldRule(BLOCK_TAG, ips = listOf("::/0")))
 
         // Privacy blocking has the same absolute priority as DomainRouter,
         // including in Everything-through-VPN mode.
@@ -393,17 +397,24 @@ internal class XrayConfigurationBuilder(
         if (root != null) {
             addUserRules(root["rules"]?.asArrayOrNull(), this)
         }
-        // Smart Routing's DIRECT fallback must not send IPv6 to an IPv4-only
-        // physical network when the selected proxy has a working IPv6 exit.
-        // Explicit user rules above retain their intended precedence.
-        if (options.ipv6Enabled) {
+        if (!options.globalProxy && root != null) {
+            root["proxyCurrent"]?.asObjectOrNull()?.let { compact ->
+                addCompactDomainRules(compact, PROXY_TAG, this)
+            }
+            addBypassDomainRules(root["bypassRules"]?.asArrayOrNull(), this)
+        }
+        // Place IPv6 catch-all after domain rules so IPOnDemand never triggers
+        // synchronous DoH lookups for domains already matched by suffix/keyword.
+        if (!options.ipv6Enabled) {
+            add(fieldRule(BLOCK_TAG, ips = listOf("::/0")))
+        } else {
             add(fieldRule(PROXY_TAG, ips = listOf("::/0")))
         }
         if (!options.globalProxy && root != null) {
             root["proxyCurrent"]?.asObjectOrNull()?.let { compact ->
-                addCompactRules(compact, PROXY_TAG, this)
+                addCompactIpRules(compact, PROXY_TAG, this)
             }
-            addBypassRules(root["bypassRules"]?.asArrayOrNull(), this)
+            addBypassIpRules(root["bypassRules"]?.asArrayOrNull(), this)
         }
 
         add(fieldRule(if (options.globalProxy) PROXY_TAG else DIRECT_TAG, network = "tcp,udp"))
@@ -414,12 +425,27 @@ internal class XrayConfigurationBuilder(
         outboundTag: String,
         output: MutableList<JsonElement>
     ) {
+        addCompactDomainRules(compact, outboundTag, output)
+        addCompactIpRules(compact, outboundTag, output)
+    }
+
+    private fun addCompactDomainRules(
+        compact: JsonObject,
+        outboundTag: String,
+        output: MutableList<JsonElement>
+    ) {
         val domains = buildList {
             compact.strings("domainSuffixes").forEach { add("domain:$it") }
             compact.strings("domainKeywords").forEach { add("keyword:$it") }
         }
         if (domains.isNotEmpty()) output += fieldRule(outboundTag, domains = domains)
+    }
 
+    private fun addCompactIpRules(
+        compact: JsonObject,
+        outboundTag: String,
+        output: MutableList<JsonElement>
+    ) {
         val ips = compact.strings("ipv4Cidrs") + compact.strings("ipv6Cidrs")
         if (ips.isNotEmpty()) output += fieldRule(outboundTag, ips = ips)
     }
@@ -448,11 +474,23 @@ internal class XrayConfigurationBuilder(
     }
 
     private fun addBypassRules(rules: JsonArray?, output: MutableList<JsonElement>) {
+        addBypassDomainRules(rules, output)
+        addBypassIpRules(rules, output)
+    }
+
+    private fun addBypassDomainRules(rules: JsonArray?, output: MutableList<JsonElement>) {
         rules ?: return
         val domains = mutableListOf<String>()
         val ips = mutableListOf<String>()
         rules.forEach { element -> element.asObjectOrNull()?.appendCondition(domains, ips) }
         if (domains.isNotEmpty()) output += fieldRule(DIRECT_TAG, domains = domains)
+    }
+
+    private fun addBypassIpRules(rules: JsonArray?, output: MutableList<JsonElement>) {
+        rules ?: return
+        val domains = mutableListOf<String>()
+        val ips = mutableListOf<String>()
+        rules.forEach { element -> element.asObjectOrNull()?.appendCondition(domains, ips) }
         if (ips.isNotEmpty()) output += fieldRule(DIRECT_TAG, ips = ips)
     }
 
@@ -561,7 +599,7 @@ internal class XrayConfigurationBuilder(
     )
 
     private fun stableFakeDnsPools() = JsonArray(
-        listOf(fakeDnsPool("198.18.0.0/15"), fakeDnsPool("fc00::/96"))
+        listOf(fakeDnsPool("198.18.0.0/15"))
     )
 
     private fun jsonObject(vararg values: Pair<String, String>): JsonObject = JsonObject(

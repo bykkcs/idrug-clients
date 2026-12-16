@@ -27,6 +27,8 @@ pub enum UpdateError {
     Integrity,
     #[error("Не удалось сохранить или запустить обновление")]
     Storage,
+    #[error("Не удалось запустить установщик. Проверьте права на запуск и повторите установку.")]
+    Launch,
     #[error(transparent)]
     Http(#[from] HttpError),
 }
@@ -152,6 +154,25 @@ pub struct Download {
     update: Update,
     path: PathBuf,
 }
+
+/// Keep the verified image open without write or delete sharing across the
+/// network shutdown. The installer cannot change while the user is waiting.
+pub struct PreparedInstall {
+    path: PathBuf,
+    _image: tokio::fs::File,
+}
+
+impl PreparedInstall {
+    pub fn launch(self) -> Result<(), UpdateError> {
+        if !cfg!(windows) {
+            return Err(UpdateError::Launch);
+        }
+        std::process::Command::new(&self.path)
+            .spawn()
+            .map_err(|_| UpdateError::Launch)?;
+        Ok(())
+    }
+}
 impl Download {
     pub fn version(&self) -> &str {
         &self.update.version
@@ -169,15 +190,19 @@ pub async fn download(update: Update, root: &Path) -> Result<Download, UpdateErr
         .await
         .map_err(|_| UpdateError::Storage)?;
     let path = root.join(format!("iDRUG-Setup-{}.exe", update.version));
-    if path.exists() {
-        if verify_file(&path, &update).await.is_ok() {
-            return Ok(Download { update, path });
+    if let Ok(metadata) = tokio::fs::symlink_metadata(&path).await {
+        if !metadata.is_file() {
+            return Err(UpdateError::Storage);
         }
-        return Err(UpdateError::Integrity);
+        match verify_file(&path, &update).await {
+            Ok(_) => return Ok(Download { update, path }),
+            // Replace a damaged cache entry only after a fresh copy verifies.
+            Err(UpdateError::Integrity) => {}
+            Err(e) => return Err(e),
+        }
     }
-    let temporary = root.join(format!("iDRUG-Setup-{}.partial", update.version));
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -185,6 +210,19 @@ pub async fn download(update: Update, root: &Path) -> Result<Download, UpdateErr
         .timeout(Duration::from_secs(600))
         .build()
         .map_err(|_| UpdateError::Network)?;
+    // A previous interrupted download may have left its partial file behind.
+    // Only clean up a file created by this invocation.
+    let nonce = getrandom::u64().map_err(|_| UpdateError::Storage)?;
+    let temporary = root.join(format!(
+        "iDRUG-Setup-{}-{nonce:016x}.partial",
+        update.version
+    ));
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .await
+        .map_err(|_| UpdateError::Storage)?;
     let result = async {
         let mut response = client
             .get(&update.url)
@@ -196,12 +234,6 @@ pub async fn download(update: Update, root: &Path) -> Result<Download, UpdateErr
         {
             return Err(UpdateError::Network);
         }
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .await
-            .map_err(|_| UpdateError::Storage)?;
         let mut count = 0u64;
         let mut hash = Sha256::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| UpdateError::Network)? {
@@ -234,18 +266,15 @@ pub async fn download(update: Update, root: &Path) -> Result<Download, UpdateErr
     result?;
     Ok(Download { update, path })
 }
-async fn verify_file(path: &Path, update: &Update) -> Result<(), UpdateError> {
+async fn verify_file(path: &Path, update: &Update) -> Result<tokio::fs::File, UpdateError> {
     use tokio::io::AsyncReadExt;
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|_| UpdateError::Storage)?;
-    if file
-        .metadata()
-        .await
-        .map_err(|_| UpdateError::Storage)?
-        .len()
-        != update.size
-    {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    options.share_mode(1); // FILE_SHARE_READ
+    let mut file = options.open(path).await.map_err(|_| UpdateError::Storage)?;
+    let metadata = file.metadata().await.map_err(|_| UpdateError::Storage)?;
+    if !metadata.is_file() || metadata.len() != update.size {
         return Err(UpdateError::Integrity);
     }
     let mut hash = Sha256::new();
@@ -263,21 +292,7 @@ async fn verify_file(path: &Path, update: &Update) -> Result<(), UpdateError> {
     if format!("{:x}", hash.finalize()) != update.sha256.to_lowercase() {
         return Err(UpdateError::Integrity);
     }
-    Ok(())
-}
-pub async fn install(download: &Download) -> Result<(), UpdateError> {
-    verify_file(&download.path, &download.update).await?;
-    #[cfg(windows)]
-    {
-        std::process::Command::new(&download.path)
-            .spawn()
-            .map_err(|_| UpdateError::Storage)?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        Err(UpdateError::Storage)
-    }
+    Ok(file)
 }
 #[cfg(test)]
 mod tests {
@@ -310,6 +325,73 @@ mod tests {
         assert!(version("01.2.3").is_err());
         assert!(version("0.2.0").unwrap() > version("0.1.9").unwrap());
     }
+
+    fn test_download(path: &Path) -> Updater {
+        let (bytes, key) = fixture();
+        let mut candidate = verify_with(&bytes, &key).unwrap();
+        candidate.version = "999.0.0".into();
+        candidate.size = 4;
+        candidate.sha256 = format!("{:x}", Sha256::digest(b"test"));
+        Updater {
+            candidate: Some(candidate.clone()),
+            downloaded: Some(Download {
+                update: candidate,
+                path: path.into(),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_stale_or_changed_images_before_install() {
+        let path = std::env::temp_dir().join(format!(
+            "idrug-verify-{:016x}.bin",
+            getrandom::u64().unwrap()
+        ));
+        let mut updater = test_download(&path);
+        assert!(matches!(
+            updater.prepare_install().await,
+            Err(UpdateError::Storage)
+        ));
+        std::fs::write(&path, b"wrong size").unwrap();
+        assert!(matches!(
+            updater.prepare_install().await,
+            Err(UpdateError::Integrity)
+        ));
+        std::fs::write(&path, b"fake").unwrap();
+        assert!(matches!(
+            updater.prepare_install().await,
+            Err(UpdateError::Integrity)
+        ));
+        std::fs::write(&path, b"test").unwrap();
+        drop(updater.prepare_install().await.unwrap());
+        updater.candidate.as_mut().unwrap().proof.push(1);
+        assert!(matches!(
+            updater.prepare_install().await,
+            Err(UpdateError::Invalid)
+        ));
+        updater.candidate = None;
+        assert!(matches!(
+            updater.prepare_install().await,
+            Err(UpdateError::Invalid)
+        ));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn prepared_image_is_readable_but_not_replaceable_until_launch_or_cancel() {
+        let path = std::env::temp_dir().join(format!(
+            "idrug-image-{:016x}.bin",
+            getrandom::u64().unwrap()
+        ));
+        std::fs::write(&path, b"test").unwrap();
+        let image = test_download(&path).prepare_install().await.unwrap();
+        assert!(std::fs::remove_file(&path).is_err());
+        assert!(std::fs::write(&path, b"fake").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"test");
+        drop(image);
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 #[derive(Default)]
@@ -322,7 +404,11 @@ impl Updater {
         &mut self,
         transport: &dyn Transport,
     ) -> Result<Option<String>, UpdateError> {
-        self.candidate = check(transport).await?;
+        let next = check(transport).await?;
+        if self.candidate.as_ref().map(|u| &u.proof) != next.as_ref().map(|u| &u.proof) {
+            self.downloaded = None;
+        }
+        self.candidate = next;
         Ok(self.candidate.as_ref().map(|v| v.version.clone()))
     }
     pub async fn download(&mut self, root: &Path) -> Result<String, UpdateError> {
@@ -332,7 +418,23 @@ impl Updater {
         self.downloaded = Some(file);
         Ok(version)
     }
-    pub async fn install(&mut self) -> Result<(), UpdateError> {
-        install(self.downloaded.as_ref().ok_or(UpdateError::Invalid)?).await
+    pub async fn prepare_install(&self) -> Result<PreparedInstall, UpdateError> {
+        let file = self.downloaded.as_ref().ok_or(UpdateError::Invalid)?;
+        let candidate = self.candidate.as_ref().ok_or(UpdateError::Invalid)?;
+        if file.update.proof != candidate.proof
+            || version(file.version())? <= version(env!("CARGO_PKG_VERSION"))?
+        {
+            return Err(UpdateError::Invalid);
+        }
+        let meta = tokio::fs::symlink_metadata(&file.path)
+            .await
+            .map_err(|_| UpdateError::Storage)?;
+        if !meta.is_file() {
+            return Err(UpdateError::Storage);
+        }
+        Ok(PreparedInstall {
+            _image: verify_file(&file.path, candidate).await?,
+            path: file.path.clone(),
+        })
     }
 }

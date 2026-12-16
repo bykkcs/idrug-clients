@@ -21,8 +21,26 @@ impl PartialEq for SplitProfile {
 impl Eq for SplitProfile {}
 pub fn profiles(store: &Store) -> Result<Vec<SplitProfile>, String> {
     if let Some(v) = store.get("nativeSplitProfiles") {
-        return serde_json::from_value(v)
-            .map_err(|_| "Не удалось прочитать списки приложений".into());
+        let mut profiles: Vec<SplitProfile> = serde_json::from_value(v)
+            .map_err(|_| "Не удалось прочитать списки приложений".to_owned())?;
+        for profile in &mut profiles {
+            profile.policy.remove_legacy_wsl();
+        }
+        if !profiles.is_empty() {
+            return Ok(profiles);
+        }
+        // An older interrupted migration may have saved an empty array.
+        // Recover the existing policy without reviving stale legacy lists.
+        let mut policy: NetworkPolicy = store
+            .get("networkPolicy")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        policy.remove_legacy_wsl();
+        return Ok(vec![SplitProfile {
+            id: "all".into(),
+            name: "Мой список".into(),
+            policy,
+        }]);
     }
     let mut result = vec![];
     if let Some(old) = store
@@ -30,7 +48,7 @@ pub fn profiles(store: &Store) -> Result<Vec<SplitProfile>, String> {
         .and_then(|v| v.as_array().cloned())
     {
         for item in old.into_iter().take(20) {
-            let policy = NetworkPolicy {
+            let mut policy = NetworkPolicy {
                 split_mode: match item["mode"].as_str() {
                     Some("only") => crate::connection::plan::SplitMode::Only,
                     Some("exclude") => crate::connection::plan::SplitMode::Exclude,
@@ -50,6 +68,7 @@ pub fn profiles(store: &Store) -> Result<Vec<SplitProfile>, String> {
                 },
                 ..NetworkPolicy::default()
             };
+            policy.remove_legacy_wsl();
             result.push(SplitProfile {
                 id: item["id"].as_str().unwrap_or("legacy").into(),
                 name: item["name"].as_str().unwrap_or("Мой список").into(),
@@ -160,7 +179,13 @@ pub fn save_policy(
     let selected = store
         .get("activeSplitProfileId")
         .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_else(|| all[0].id.clone());
+        .filter(|_| {
+            !store
+                .get("nativeSplitProfiles")
+                .is_some_and(|v| v.as_array().is_some_and(Vec::is_empty))
+        })
+        .or_else(|| all.first().map(|profile| profile.id.clone()))
+        .ok_or("Нет сохранённых списков")?;
     let profile = all
         .iter_mut()
         .find(|p| p.id == selected)

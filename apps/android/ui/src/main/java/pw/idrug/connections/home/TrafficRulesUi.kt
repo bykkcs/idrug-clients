@@ -771,7 +771,6 @@ private fun SystemTrafficRule.titleResource(): Int = when (this) {
     SystemTrafficRule.ICMP_BYPASS -> R.string.routing_system_icmp
     SystemTrafficRule.BLOCK_QUIC -> R.string.routing_system_quic
     SystemTrafficRule.BLOCK_ADS -> R.string.routing_system_ads
-    SystemTrafficRule.IPV6 -> R.string.settings_ipv6
     SystemTrafficRule.MUX -> R.string.routing_transport_mux
     SystemTrafficRule.XUDP -> R.string.routing_transport_xudp
 }
@@ -782,7 +781,6 @@ private fun SystemTrafficRule.supportResource(): Int = when (this) {
     SystemTrafficRule.ICMP_BYPASS -> R.string.routing_system_icmp_support
     SystemTrafficRule.BLOCK_QUIC -> R.string.routing_system_quic_support
     SystemTrafficRule.BLOCK_ADS -> R.string.routing_system_ads_support
-    SystemTrafficRule.IPV6 -> R.string.settings_ipv6_support
     SystemTrafficRule.MUX -> R.string.routing_transport_mux_support
     SystemTrafficRule.XUDP -> R.string.routing_transport_xudp_support
 }
@@ -793,7 +791,6 @@ private val SYSTEM_TRAFFIC_RULES = listOf(
     SystemTrafficRule.ICMP_BYPASS,
     SystemTrafficRule.BLOCK_QUIC,
     SystemTrafficRule.BLOCK_ADS,
-    SystemTrafficRule.IPV6
 )
 
 private val TRANSPORT_TRAFFIC_RULES = listOf(

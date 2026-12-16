@@ -1,7 +1,7 @@
 //! Transactional settings. Cipher errors preserve opaque blobs rather than
 //! silently replacing credentials with empty/default values.
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
@@ -164,7 +164,7 @@ impl Cipher for Dpapi {
 #[derive(Clone, Default)]
 struct Data {
     plain: Map<String, Value>,
-    secrets: BTreeMap<String, Zeroizing<Vec<u8>>>,
+    secrets: BTreeMap<String, Arc<Zeroizing<Vec<u8>>>>,
     locked: Map<String, Value>,
 }
 pub struct Store {
@@ -217,7 +217,7 @@ impl Store {
                     .and_then(|v| store.cipher.open(&v));
                 match decoded {
                     Ok(bytes) if serde_json::from_slice::<Value>(&bytes).is_ok() => {
-                        store.data.secrets.insert(key.clone(), bytes);
+                        store.data.secrets.insert(key.clone(), Arc::new(bytes));
                     }
                     _ => {
                         store.data.locked.insert(key.clone(), value.clone());
@@ -226,7 +226,9 @@ impl Store {
             } else if store.sensitive.contains(key) && !value.is_null() {
                 store.data.secrets.insert(
                     key.clone(),
-                    Zeroizing::new(serde_json::to_vec(value).map_err(|_| StoreError::Format)?),
+                    Arc::new(Zeroizing::new(
+                        serde_json::to_vec(value).map_err(|_| StoreError::Format)?,
+                    )),
                 );
             } else {
                 store.data.plain.insert(key.clone(), value.clone());
@@ -236,6 +238,16 @@ impl Store {
     }
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+    pub(crate) fn read_secret<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, StoreError> {
+        self.data
+            .secrets
+            .get(key)
+            .map(|v| serde_json::from_slice(v).map_err(|_| StoreError::Format))
+            .transpose()
     }
     pub fn get(&self, key: &str) -> Option<Value> {
         if let Some(secret) = self.data.secrets.get(key) {
@@ -296,7 +308,9 @@ impl Store {
             if self.sensitive.contains(&key) && !value.is_null() {
                 next.secrets.insert(
                     key,
-                    Zeroizing::new(serde_json::to_vec(&value).map_err(|_| StoreError::Format)?),
+                    Arc::new(Zeroizing::new(
+                        serde_json::to_vec(&value).map_err(|_| StoreError::Format)?,
+                    )),
                 );
             } else {
                 next.plain.insert(key, value);
@@ -314,17 +328,41 @@ impl Store {
         self.commit(next)
     }
     fn commit(&mut self, next: Data) -> Result<(), StoreError> {
-        let mut values = next.plain.clone();
-        values.extend(next.locked.clone());
+        // Serialize borrowed settings and locked values directly. Cloning
+        // the complete encrypted library here used to double peak memory on
+        // selection changes. Preserve the existing DPAPI wire format.
+        #[derive(serde::Serialize)]
+        #[serde(untagged)]
+        enum Entry<'a> {
+            Existing(&'a Value),
+            Sealed {
+                __secure: u8,
+                codec: &'static str,
+                data: String,
+            },
+        }
+        #[derive(serde::Serialize)]
+        struct Document<'a> {
+            version: u8,
+            values: BTreeMap<&'a str, Entry<'a>>,
+        }
+        let mut values = BTreeMap::new();
+        for (key, value) in next.plain.iter().chain(&next.locked) {
+            values.insert(key.as_str(), Entry::Existing(value));
+        }
         for (key, secret) in &next.secrets {
             let sealed = self.cipher.seal(secret)?;
             values.insert(
-                key.clone(),
-                json!({"__secure":2,"codec":"dpapi-user-v1","data":STANDARD.encode(sealed)}),
+                key.as_str(),
+                Entry::Sealed {
+                    __secure: 2,
+                    codec: "dpapi-user-v1",
+                    data: STANDARD.encode(sealed),
+                },
             );
         }
-        let payload = serde_json::to_vec_pretty(&json!({"version":2,"values":values}))
-            .map_err(|_| StoreError::Format)?;
+        let payload =
+            serde_json::to_vec(&Document { version: 2, values }).map_err(|_| StoreError::Format)?;
         if payload.len() > MAX_STORE {
             return Err(StoreError::Format);
         }
@@ -375,6 +413,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> 
         std::process::id(),
         u64::from_ne_bytes(random)
     ));
+    let mut created = false;
     let result = (|| {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -384,6 +423,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> 
             options.mode(0o600);
         }
         let mut file = options.open(&temporary).map_err(|_| StoreError::Io)?;
+        created = true;
         file.write_all(bytes).map_err(|_| StoreError::Io)?;
         file.sync_all().map_err(|_| StoreError::Io)?;
         drop(file);
@@ -396,7 +436,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> 
         }
         Ok(())
     })();
-    if result.is_err() {
+    if created && result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     result

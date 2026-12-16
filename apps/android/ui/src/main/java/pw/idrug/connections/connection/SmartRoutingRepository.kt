@@ -77,7 +77,7 @@ private fun ProxyConfiguration.sameSubscriptionEndpoint(other: ProxyConfiguratio
 
 private fun legacyServerManagedRoutingLabel(name: String): Boolean {
     val label = name.substringBefore("|").trim()
-    if ("🔀" in label) return true
+    if ("🔀" in label || "🧠" in label) return true
     val words = label.lowercase(Locale.ROOT)
         .split(NON_WORD_CHARACTERS)
         .filter(String::isNotBlank)
@@ -101,8 +101,17 @@ class SmartRoutingRepository(
     private val _userTrafficRules = MutableStateFlow(loadUserTrafficRules())
     val userTrafficRules: StateFlow<List<UserTrafficRule>> = _userTrafficRules.asStateFlow()
 
-    suspend fun syncIfChanged(): Boolean = withContext(Dispatchers.IO) {
-        syncMutex.withLock { syncLocked() }
+    suspend fun syncIfChanged(minIntervalMillis: Long = 0L): Boolean = withContext(Dispatchers.IO) {
+        syncMutex.withLock {
+            val current = hasCurrentCompiledFile()
+            if (minIntervalMillis > 0L) {
+                val lastCheck = preferences.getLong("last_checked_at_ms", 0L)
+                if (canReuseSmartRouting(current, lastCheck, System.currentTimeMillis(), minIntervalMillis)) {
+                    return@withLock false
+                }
+            }
+            syncLocked(current)
+        }
     }
 
     /**
@@ -222,8 +231,7 @@ class SmartRoutingRepository(
             }
         }
 
-    private fun syncLocked(): Boolean {
-        val targetExists = hasCurrentCompiledFile()
+    private fun syncLocked(targetExists: Boolean = hasCurrentCompiledFile()): Boolean {
         val request = Request.Builder()
             .url("${BuildConfig.API_BASE_URL}/api/v1/routing/rules")
             .header("User-Agent", Application.USER_AGENT)
@@ -235,7 +243,10 @@ class SmartRoutingRepository(
             .build()
 
         return httpClient.newCall(request).execute().use { response ->
-            if (response.code == 304 && targetExists) return false
+            if (response.code == 304 && targetExists) {
+                preferences.edit().putLong("last_checked_at_ms", System.currentTimeMillis()).apply()
+                return false
+            }
             check(response.isSuccessful) { "Сервер правил ответил с ошибкой ${response.code}" }
             val bytes = response.body.readBytesLimited(MAX_BUNDLE_BYTES)
             require(bytes.isNotEmpty() && bytes.size <= MAX_BUNDLE_BYTES) {
@@ -259,6 +270,7 @@ class SmartRoutingRepository(
                 .putString(KEY_ETAG, response.header("ETag") ?: "\"$actualDigest\"")
                 .putString(KEY_SHA256, actualDigest)
                 .putString(KEY_COMPILER_IDENTITY, compilerIdentity())
+                .putLong("last_checked_at_ms", System.currentTimeMillis())
                 .remove(LEGACY_KEY_COMPILER_VERSION)
                 .apply()
             notifyRoutingChanged()

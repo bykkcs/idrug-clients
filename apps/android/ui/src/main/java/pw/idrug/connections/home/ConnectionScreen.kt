@@ -306,18 +306,21 @@ internal fun ConnectionScreen(
                     stopping = state.connectionState == pw.idrug.connections.connection.ConnectionState.DISCONNECTING,
                     connected = state.connected,
                     working = state.working,
-                    automaticReconnecting = state.automaticReconnecting,
-                    waitingForReserve = state.waitingForReserve,
                     selectedLocation = state.selectedLocation,
                     onToggle = onToggle
                 )
+            }
+            if (pw.idrug.connections.BuildConfig.DEBUG && (state.connectionHealth.checkedAtMillis != null || state.connectionHealth.history.isNotEmpty())) {
+                item(key = "connection-quality", contentType = "connection-quality") {
+                    ConnectionQuality(state.connectionHealth, state.connected)
+                }
             }
             item(key = "locations-header", contentType = "locations-header") {
                 val headerFlow = remember(latencyState) {
                     latencyState.map { it.sweep to it.activeTests.isNotEmpty() }.distinctUntilChanged()
                 }
                 val header by headerFlow.collectAsStateWithLifecycle(
-                    initialValue = latencyState.value.sweep to latencyState.value.activeTests.isNotEmpty()
+                    initialValue = null to false
                 )
                 SectionHeader(
                     title = stringResource(R.string.home_locations),
@@ -918,6 +921,21 @@ private fun ExternalSubscriptionHeader(
                 }
             }
         }
+        subscription.lastRefreshFailureAt?.let { failedAt ->
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth().padding(top = IDrugSpacing.sm)
+            ) {
+                Text(
+                    stringResource(R.string.subscription_refresh_retained_warning,
+                        DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(failedAt))),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(IDrugSpacing.md)
+                )
+            }
+        }
         SubscriptionDetails(
             subscription = subscription,
             expanded = detailsExpanded,
@@ -1182,8 +1200,6 @@ private fun ConnectionControl(
     stopping: Boolean,
     connected: Boolean,
     working: Boolean,
-    automaticReconnecting: Boolean,
-    waitingForReserve: Boolean,
     selectedLocation: ConnectionLocationUi?,
     onToggle: () -> Unit,
     modifier: Modifier = Modifier
@@ -1194,17 +1210,15 @@ private fun ConnectionControl(
         recoveryStage == ConnectionRecoveryStage.WAITING_NETWORK -> stringResource(R.string.connection_waiting_network)
         recoveryStage == ConnectionRecoveryStage.CHECKING_RESERVE -> stringResource(R.string.connection_checking_reserve)
         recoveryStage == ConnectionRecoveryStage.RECONNECTING -> stringResource(R.string.failover_reconnecting)
-        waitingForReserve -> stringResource(R.string.failover_waiting)
-        automaticReconnecting -> stringResource(R.string.failover_reconnecting)
         working -> stringResource(R.string.home_status_working)
-        connected -> stringResource(R.string.home_status_protected)
+        connected -> stringResource(R.string.health_tunnel_enabled)
         else -> stringResource(R.string.home_status_not_protected)
     }
     val actionText = stringResource(
         when {
             stopping -> R.string.connection_stopping
-            cancellable && !automaticReconnecting -> R.string.cancel
-            connected || automaticReconnecting -> R.string.home_disconnect
+            cancellable -> R.string.cancel
+            connected -> R.string.home_disconnect
             else -> R.string.home_connect
         }
     )
@@ -1232,7 +1246,7 @@ private fun ConnectionControl(
                 )
                 onToggle()
             },
-            enabled = !stopping && (cancellable || automaticReconnecting || (!working && (connected || selectedLocation?.blocked == false))),
+            enabled = !stopping && (cancellable || (!working && (connected || selectedLocation?.blocked == false))),
             modifier = Modifier
                 .size(IconButtonDefaults.largeContainerSize())
                 .semantics {
@@ -1257,7 +1271,7 @@ private fun ConnectionControl(
                 },
                 label = "vpn-control-state"
             ) { working ->
-                if (working && !automaticReconnecting && !cancellable) {
+                if (working && !cancellable) {
                     LoadingIndicator(
                         modifier = Modifier.size(IconButtonDefaults.largeIconSize),
                         color = if (connected) {
@@ -1268,7 +1282,7 @@ private fun ConnectionControl(
                     )
                 } else {
                     Icon(
-                        imageVector = if (automaticReconnecting || cancellable) Icons.Rounded.Stop else Icons.Rounded.PowerSettingsNew,
+                        imageVector = if (cancellable) Icons.Rounded.Stop else Icons.Rounded.PowerSettingsNew,
                         contentDescription = actionText,
                         modifier = Modifier.size(IconButtonDefaults.largeIconSize)
                     )
@@ -1309,8 +1323,6 @@ internal fun CompactConnectionAction(
     stopping: Boolean,
     connected: Boolean,
     working: Boolean,
-    automaticReconnecting: Boolean,
-    waitingForReserve: Boolean,
     selectedLocation: ConnectionLocationUi?,
     onToggle: () -> Unit,
     modifier: Modifier = Modifier
@@ -1321,17 +1333,15 @@ internal fun CompactConnectionAction(
         recoveryStage == ConnectionRecoveryStage.WAITING_NETWORK -> stringResource(R.string.connection_waiting_network)
         recoveryStage == ConnectionRecoveryStage.CHECKING_RESERVE -> stringResource(R.string.connection_checking_reserve)
         recoveryStage == ConnectionRecoveryStage.RECONNECTING -> stringResource(R.string.failover_reconnecting)
-        waitingForReserve -> stringResource(R.string.failover_waiting)
-        automaticReconnecting -> stringResource(R.string.failover_reconnecting)
         working -> stringResource(R.string.home_status_working)
-        connected -> stringResource(R.string.home_status_protected)
+        connected -> stringResource(R.string.health_tunnel_enabled)
         else -> stringResource(R.string.home_status_not_protected)
     }
     val actionText = stringResource(
         when {
             stopping -> R.string.connection_stopping
-            cancellable && !automaticReconnecting -> R.string.cancel
-            connected || automaticReconnecting -> R.string.home_disconnect
+            cancellable -> R.string.cancel
+            connected -> R.string.home_disconnect
             else -> R.string.home_connect
         }
     )
@@ -1349,7 +1359,7 @@ internal fun CompactConnectionAction(
                 )
                 onToggle()
             },
-            enabled = !stopping && (cancellable || automaticReconnecting || (!working && (connected || selectedLocation?.blocked == false))),
+            enabled = !stopping && (cancellable || (!working && (connected || selectedLocation?.blocked == false))),
             modifier = Modifier
                 .align(Alignment.Center)
                 .semantics { stateDescription = statusText }
@@ -1361,11 +1371,11 @@ internal fun CompactConnectionAction(
                 },
                 label = "compact-vpn-control-state"
             ) { applying ->
-                if (applying && !automaticReconnecting && !cancellable) {
+                if (applying && !cancellable) {
                     LoadingIndicator(modifier = Modifier.size(20.dp))
                 } else {
                     Icon(
-                        imageVector = if (connected || automaticReconnecting || cancellable) {
+                        imageVector = if (connected || cancellable) {
                             Icons.Rounded.Stop
                         } else {
                             Icons.Rounded.PowerSettingsNew
@@ -1608,7 +1618,7 @@ private fun LocationCard(
         }.distinctUntilChanged()
     }
     val latency by latencyFlow.collectAsStateWithLifecycle(
-        initialValue = locationLatency(location, latencyState.value)
+        initialValue = locationLatency(location, LatencyTestSnapshot())
     )
     var menuExpanded by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -2051,3 +2061,64 @@ private fun ConnectionError(message: String, onDismiss: () -> Unit) {
         }
     }
 }
+
+@Composable
+private fun ConnectionQuality(
+    health: pw.idrug.connections.connection.ConnectionHealthSnapshot,
+    connected: Boolean
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val warning = connected && health.status == pw.idrug.connections.connection.HealthState.DEGRADED
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(bottom = IDrugSpacing.md),
+        color = if (warning) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+        contentColor = if (warning) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
+        shape = MaterialTheme.shapes.large
+    ) {
+        Column(Modifier.padding(IDrugSpacing.md), verticalArrangement = Arrangement.spacedBy(IDrugSpacing.xs)) {
+            Text(stringResource(R.string.health_quality_title), style = MaterialTheme.typography.titleSmall)
+            Text(
+                healthStatusText(health.status, health.issue),
+                style = MaterialTheme.typography.bodyMedium
+            )
+            if (connected && health.status == pw.idrug.connections.connection.HealthState.HEALTHY) {
+                Text(
+                    stringResource(if (health.evidence == pw.idrug.connections.connection.HealthEvidence.VPN_PATH)
+                        R.string.health_scope_vpn_path else R.string.health_scope_core_only),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(IDrugSpacing.xs)) {
+                if (connected) TextButton(onClick = { pw.idrug.connections.Application.requestConnectionHealthCheck() }) {
+                    Text(stringResource(R.string.health_check_now))
+                }
+                if (health.history.isNotEmpty()) TextButton(onClick = { expanded = !expanded }) {
+                    Text(stringResource(if (expanded) R.string.health_history_hide else R.string.health_history_show))
+                }
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(IDrugSpacing.xs)) {
+                    health.history.asReversed().forEach { event ->
+                        Text(
+                            DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(event.atMillis)) + " · " +
+                                healthStatusText(event.status, event.issue),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun healthStatusText(
+    status: pw.idrug.connections.connection.HealthState,
+    issue: pw.idrug.connections.connection.HealthIssue
+): String = stringResource(when {
+    issue == pw.idrug.connections.connection.HealthIssue.NO_NETWORK -> R.string.connection_waiting_network
+    status == pw.idrug.connections.connection.HealthState.DEGRADED -> R.string.health_quality_degraded
+    status == pw.idrug.connections.connection.HealthState.CHECKING -> R.string.health_quality_checking
+    status == pw.idrug.connections.connection.HealthState.HEALTHY -> R.string.health_quality_responding
+    else -> R.string.health_quality_unknown
+})

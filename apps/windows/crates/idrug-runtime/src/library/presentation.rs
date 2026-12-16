@@ -1,5 +1,16 @@
 use super::Document;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+pub(super) fn proxy(doc: &Value) -> Option<&Value> {
+    doc["outbounds"].as_array()?.iter().find(|o| {
+        !matches!(
+            o["protocol"].as_str().or(o["type"].as_str()),
+            Some("freedom" | "blackhole" | "dns" | "direct" | "block")
+        )
+    })
+}
+
 /// Same grouping boundary as the legacy UI: source, protocol, label, endpoint.
 /// Complete documents remain separate, including variants within a location.
 pub(super) fn metadata(
@@ -14,15 +25,7 @@ pub(super) fn metadata(
             "AmneziaWG".to_owned(),
         ),
         Document::Json(v) => {
-            let outbound = v["outbounds"].as_array().and_then(|list| {
-                list.iter().find(|o| {
-                    !matches!(
-                        o["protocol"].as_str().or(o["type"].as_str()),
-                        Some("freedom" | "blackhole" | "dns" | "direct" | "block")
-                    )
-                })
-            });
-            if let Some(o) = outbound {
+            if let Some(o) = proxy(v) {
                 let protocol = o["protocol"]
                     .as_str()
                     .or(o["type"].as_str())

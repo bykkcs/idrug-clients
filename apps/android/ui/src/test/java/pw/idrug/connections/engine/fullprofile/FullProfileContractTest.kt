@@ -61,7 +61,7 @@ class FullProfileContractTest {
         val sniff = inbound.getValue("sniffing").jsonObject
         assertEquals(listOf("fakedns"), sniff.getValue("destOverride").jsonArray.map { it.jsonPrimitive.content })
         assertTrue(sniff.getValue("enabled").jsonPrimitive.boolean)
-        assertEquals(setOf("198.18.0.0/15", "fc00::/96"), xray.getValue("fakeDns").jsonArray
+        assertEquals(setOf("198.18.0.0/15"), xray.getValue("fakeDns").jsonArray
             .map { it.jsonObject.getValue("ipPool").jsonPrimitive.content }.toSet())
     }
 

@@ -2,7 +2,7 @@
 use std::{net::IpAddr, time::Duration};
 
 pub async fn fetch() -> Result<String, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

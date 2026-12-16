@@ -166,7 +166,7 @@ object DnsCache {
 
     fun resolveAll(host: String): List<String> {
         val bare = stripBrackets(host)
-        if (isIpAddress(bare)) return listOf(bare)
+        if (isIpAddress(bare)) return if (':' in bare) emptyList() else listOf(bare)
 
         val hostKey = bare.lowercase()
         val resolutionContext = captureResolutionContext()
@@ -212,7 +212,7 @@ object DnsCache {
         requireUnderlyingNetwork: Boolean = false
     ): List<String> {
         val bare = stripBrackets(host)
-        if (isIpAddress(bare)) return listOf(bare)
+        if (isIpAddress(bare)) return if (':' in bare) emptyList() else listOf(bare)
 
         val hostKey = bare.lowercase()
         val resolutionContext = captureResolutionContext()
@@ -246,7 +246,7 @@ object DnsCache {
 
     fun cachedIPs(host: String): List<String>? {
         val bare = stripBrackets(host)
-        if (isIpAddress(bare)) return listOf(bare)
+        if (isIpAddress(bare)) return if (':' in bare) emptyList() else listOf(bare)
         val context = captureResolutionContext()
         return cache[CacheKey(context.generation, bare.lowercase())]?.ips
     }
@@ -354,7 +354,7 @@ object DnsCache {
             } else {
                 InetAddress.getAllByName(bare)
             }
-            addresses.mapNotNull { it.hostAddress }.distinct()
+            addresses.filterIsInstance<java.net.Inet4Address>().mapNotNull { it.hostAddress }.distinct()
         } catch (e: Exception) {
             logger.warning("[DNS] Resolution failed for $bare")
             emptyList()
@@ -384,7 +384,7 @@ object DnsCache {
         } else {
             queryLegacy(bare, timeoutMillis.coerceAtLeast(1L), resolutionContext.network)
         }
-        val ips = addresses.mapNotNull { it.hostAddress }.distinct()
+        val ips = addresses.filterIsInstance<java.net.Inet4Address>().mapNotNull { it.hostAddress }.distinct()
         val cached = ips.isNotEmpty() && cacheIfResolutionContextCurrent(
             key,
             CacheEntry(ips, SystemClock.elapsedRealtime() + DEFAULT_TTL_MS),
@@ -460,6 +460,7 @@ object DnsCache {
                 resolver.query(
                     network,
                     bare,
+                    DnsResolver.TYPE_A,
                     DnsResolver.FLAG_EMPTY,
                     directCallbackExecutor,
                     cancellation,

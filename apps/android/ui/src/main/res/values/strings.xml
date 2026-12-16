@@ -410,8 +410,8 @@
     <string name="settings_proxy_mode">Website routing</string>
     <string name="settings_proxy_rule">Smart routing</string>
     <string name="settings_proxy_rule_support">Blocked resources use the VPN; all other traffic connects directly.</string>
-    <string name="settings_proxy_smart_managed_title">Managed by Smart location</string>
-    <string name="settings_proxy_smart_managed">This location manages website routes on the server. Your choice for other locations remains saved below.</string>
+    <string name="settings_proxy_smart_managed_title">Website routing</string>
+    <string name="settings_proxy_smart_managed">This connection uses the routing rules supplied with the profile.</string>
     <string name="settings_back_to_profile">Back to profile</string>
     <string name="settings_push">Account notifications</string>
     <string name="settings_push_support">Important account, payment and subscription updates. On by default; you can turn them off.</string>
@@ -435,4 +435,11 @@
     <string name="vpn_notification_connecting">Connecting…</string>
     <string name="push_notification_default_title">Account update</string>
     <string name="full_profile_managed">This profile includes subscription routing and automatic selection. Refresh the subscription to update it.</string>
+    <string name="routing_profile_rules">Profile rules</string>
+    <string name="routing_show_system">Show system apps</string>
+    <string name="configuration_probe_network_unavailable">Android could not provide a Wi-Fi or mobile network for the latency test.</string>
+    <string name="routing_excluded_subscription">Excluded · From subscription</string>
+    <string name="routing_excluded_manual">Excluded · Manually selected</string>
+    <string name="routing_mode_subscription">From subscription</string>
+    <string name="routing_mode_subscription_support">Checked apps bypass the VPN. Subscription exclusions are on by default. Your changes are saved automatically.</string>
 </resources>

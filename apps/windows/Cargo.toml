@@ -1,12 +1,13 @@
 [workspace]
 members = ["crates/idrug-core", "crates/idrug-runtime", "crates/idrug-desktop"]
+exclude = ["engine-build/zeltun", "compat/lru-cryoglyph"]
 default-members = ["crates/idrug-core", "crates/idrug-runtime"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.6"
+version = "0.3.19"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.91"
 publish = false
 
 [workspace.dependencies]
@@ -24,3 +25,8 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[patch.crates-io]
+# cryoglyph 0.1.0 still requests lru ^0.16. The local adapter reexports
+# LruCache from the patched upstream release without vendoring its code.
+lru = { path = "compat/lru-cryoglyph" }

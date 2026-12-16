@@ -82,28 +82,36 @@ impl Account {
             .lock()
             .map_err(|_| ApiError::IdentityUnavailable)?;
         let profile = store.get("profile").unwrap_or(Value::Null);
+        Self::parse_gaming(&profile)
+    }
+    fn parse_gaming(profile: &Value) -> Result<idrug_core::subscription::Profile, ApiError> {
         let raw = profile
             .get("gaming_profile")
-            .or_else(|| profile.get("awg_config"))
-            .or_else(|| profile.pointer("/subscription/awg_config"));
-        let text = if let Some(raw) = raw {
-            raw.as_str().unwrap_or("").to_owned()
-        } else {
-            store
-                .get("awgConfig")
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default()
+            .ok_or(ApiError::InvalidResponse)?;
+        let bytes = match raw.as_str() {
+            Some(text) => text.as_bytes().to_vec(),
+            None => serde_json::to_vec(raw).map_err(|_| ApiError::InvalidResponse)?,
         };
-        if text.trim().is_empty() {
+        let batch =
+            idrug_core::config::import_json(&bytes).map_err(|_| ApiError::InvalidResponse)?;
+        let [gaming] = batch.profiles.as_slice() else {
+            return Err(ApiError::InvalidResponse);
+        };
+        let outbound = gaming
+            .backend_document()
+            .pointer("/outbounds/0")
+            .ok_or(ApiError::InvalidResponse)?;
+        if !batch.issues.is_empty()
+            || outbound["protocol"] != "hysteria"
+            || outbound["settings"]["version"] != 2
+            || outbound["streamSettings"]["network"] != "hysteria"
+            || outbound["streamSettings"]["security"] != "tls"
+            || outbound.pointer("/streamSettings/tlsSettings/allowInsecure")
+                == Some(&Value::Bool(true))
+        {
             return Err(ApiError::InvalidResponse);
         }
-        let mut batch = idrug_core::subscription::parse_subscription(text.as_bytes())
-            .map_err(|_| ApiError::InvalidResponse)?;
-        let profile = batch.profiles.pop().ok_or(ApiError::InvalidResponse)?;
-        if !matches!(profile, idrug_core::subscription::Profile::Awg(_)) {
-            return Err(ApiError::InvalidResponse);
-        }
-        Ok(profile)
+        Ok(idrug_core::subscription::Profile::Json(gaming.clone()))
     }
     pub fn user_id(&self) -> Option<String> {
         self.api.session.snapshot().map(|i| i.user_id)
@@ -173,12 +181,32 @@ impl Account {
         }
         result
     }
-    pub async fn refresh(&self) -> Result<Value, ApiError> {
+    async fn desktop_account(&self) -> Result<Value, ApiError> {
         let identity = self.api.session.snapshot().ok_or(ApiError::LoginRequired)?;
-        let profile = self.request("/api/v1/me", Method::Get, None).await?;
+        let headers = self.device_headers()?;
+        let profile = self
+            .request(
+                "/api/v1/desktop/me",
+                Method::Post,
+                Some(json!({"device_id": headers.get("X-iDRUG-Device-ID")})),
+            )
+            .await?;
         let actual = crate::public_profile::identity(&profile);
         if actual.as_deref() != Some(&identity.user_id) {
             return Err(ApiError::InvalidResponse);
+        }
+        Ok(profile)
+    }
+    pub async fn fresh_gaming_profile(
+        &self,
+    ) -> Result<idrug_core::subscription::Profile, ApiError> {
+        Self::parse_gaming(&self.desktop_account().await?)
+    }
+    pub async fn refresh(&self) -> Result<Value, ApiError> {
+        let identity = self.api.session.snapshot().ok_or(ApiError::LoginRequired)?;
+        let profile = self.desktop_account().await?;
+        if crate::public_profile::identity(&profile).as_deref() != Some(&identity.user_id) {
+            return Err(ApiError::Stale);
         }
         let raw_subscription = profile
             .pointer("/subscription/subscription_url")
@@ -212,6 +240,17 @@ impl Account {
             .map_err(|_| ApiError::IdentityUnavailable)?;
         }
         if !subscription.is_empty() {
+            // Capture the source before the network round trip. A second
+            // refresh or logout must invalidate this publication, not a click.
+            let ticket = self
+                .library
+                .sources()
+                .map_err(|_| ApiError::IdentityUnavailable)?
+                .into_iter()
+                .find(|s| s.kind == SourceKind::Official)
+                .map(|s| self.library.begin_refresh(&s.id))
+                .transpose()
+                .map_err(|_| ApiError::Stale)?;
             let headers = self.device_headers()?;
             let bytes = match crate::subscription_fetch::fetch(&subscription, headers).await {
                 Ok(b) => b,
@@ -224,33 +263,13 @@ impl Account {
             if !self.api.session.current(&identity) {
                 return Err(ApiError::Stale);
             }
-            let sources = self
-                .library
-                .sources()
-                .map_err(|_| ApiError::IdentityUnavailable)?;
-            if let Some(s) = sources.iter().find(|s| s.kind == SourceKind::Official) {
-                let ticket = self
-                    .library
-                    .begin_refresh(&s.id)
-                    .map_err(|_| ApiError::IdentityUnavailable)?;
-                if ticket.url() == subscription {
-                    self.library
-                        .commit_refresh(ticket, &bytes)
-                        .map_err(|_| ApiError::InvalidResponse)?;
-                } else {
-                    self.library
-                        .add_source(
-                            "iDRUG",
-                            SourceKind::Official,
-                            Some(subscription),
-                            Some(identity.user_id.clone()),
-                            &bytes,
-                        )
-                        .map_err(|_| ApiError::InvalidResponse)?;
-                    self.library
-                        .remove_source(&s.id)
-                        .map_err(|_| ApiError::IdentityUnavailable)?;
-                }
+            if let Some(ticket) = ticket {
+                self.library
+                    .commit_official_refresh(ticket, &identity.user_id, subscription, &bytes)
+                    .map_err(|e| match e {
+                        crate::library::LibraryError::Stale => ApiError::Stale,
+                        _ => ApiError::InvalidResponse,
+                    })?;
             } else {
                 self.library
                     .add_source(
@@ -301,7 +320,10 @@ impl Account {
                 "User-Agent".into(),
                 "iDrugConnections/0.1 (Windows PC)".into(),
             ),
-            ("X-iDrug-Capabilities".into(), "full-profiles-v1".into()),
+            (
+                "X-iDrug-Capabilities".into(),
+                "full-profiles-v1,pc-game-hy2-v1".into(),
+            ),
             ("X-Ver-OS".into(), "10/11".into()),
             ("X-Device-Model".into(), "Windows PC".into()),
         ]))

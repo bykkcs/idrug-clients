@@ -63,6 +63,9 @@ cp "$patch_dir/burst_runtime_test.go" "$build_dir/xray-core/app/observatory/burs
 cp "$patch_dir/observer_runtime_test.go" "$build_dir/xray-core/app/observatory/idrug_runtime_test.go"
 cp "$patch_dir/observer_wrapper.go" idrug_observer.go
 cp "$patch_dir/idle_wrapper.go" idrug_idle.go
+cp "$patch_dir/runtime_tuning.go" idrug_runtime_tuning.go
+cp "$patch_dir/runtime_tuning_android.go" idrug_runtime_tuning_android.go
+cp "$patch_dir/runtime_tuning_test.go" idrug_runtime_tuning_test.go
 cp "$patch_dir/udp_dispatcher_runtime_test.go" "$build_dir/xray-core/transport/internet/udp/idrug_runtime_test.go"
 cp "$patch_dir/inbound_runtime.go" "$build_dir/xray-core/app/proxyman/inbound/idrug_runtime.go"
 cp "$patch_dir/inbound_runtime_test.go" "$build_dir/xray-core/app/proxyman/inbound/idrug_runtime_test.go"

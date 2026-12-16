@@ -7,6 +7,13 @@ pub fn icon(name: &str, color: Color, size: f32) -> svg::Svg<'static> {
 }
 
 pub fn with_stroke(name: &str, color: Color, size: f32, stroke: f32) -> svg::Svg<'static> {
+    svg::Svg::new(handle(name, stroke))
+        .style(move |_, _| svg::Style { color: Some(color) })
+        .width(size)
+        .height(size)
+}
+
+pub fn handle(name: &str, stroke: f32) -> svg::Handle {
     let path = match name {
         "heart" => "<path d=\"M19.414 14.414C21 12.828 22 11.5 22 9.5a5.5 5.5 0 0 0-9.591-3.676.6.6 0 0 1-.818.001A5.5 5.5 0 0 0 2 9.5c0 2.3 1.5 4 3 5.5l5.535 5.362a2 2 0 0 0 2.879.052 2.12 2.12 0 0 0-.004-3 2.124 2.124 0 1 0 3-3 2.124 2.124 0 0 0 3.004 0 2 2 0 0 0 0-2.828l-1.881-1.882a2.41 2.41 0 0 0-3.409 0l-1.71 1.71a2 2 0 0 1-2.828 0 2 2 0 0 1 0-2.828l2.823-2.762\"/>",
         "dots" => "<circle cx=\"12\" cy=\"12\" r=\"1\"/><circle cx=\"19\" cy=\"12\" r=\"1\"/><circle cx=\"5\" cy=\"12\" r=\"1\"/>",
@@ -57,9 +64,13 @@ pub fn with_stroke(name: &str, color: Color, size: f32, stroke: f32) -> svg::Svg
         "message" => "<path d=\"m3 21 1.9-5.7a8.5 8.5 0 1 1 3.8 3.8z\"/>",
         _ => "<circle cx='12' cy='12' r='9'/>",
     };
-    let svg=format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#{:02x}{:02x}{:02x}' stroke-width='{stroke}' stroke-linecap='round' stroke-linejoin='round'>{path}</svg>",
-        (color.r*255.0).round() as u8,(color.g*255.0).round() as u8,(color.b*255.0).round() as u8);
-    svg::Svg::new(svg::Handle::from_memory(svg.into_bytes()))
-        .width(size)
-        .height(size)
+    thread_local! {
+        static HANDLES: std::cell::RefCell<std::collections::HashMap<(&'static str, u32), svg::Handle>> = Default::default();
+    }
+    HANDLES.with(|cache| {
+        cache.borrow_mut().entry((path, stroke.to_bits())).or_insert_with(|| {
+            let source = format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='{stroke}' stroke-linecap='round' stroke-linejoin='round'>{path}</svg>");
+            svg::Handle::from_memory(source.into_bytes())
+        }).clone()
+    })
 }

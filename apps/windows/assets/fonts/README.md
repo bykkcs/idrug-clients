@@ -1,8 +1,8 @@
 # Google Sans
 
 Unmodified Google Sans variable font, downloaded from Google's official family
-download manifest on 2026-09-05. Bundled locally so the renderer never requests
-fonts over the network. Windows/system sans-serif remains the fallback.
+download manifest on 2026-09-05. The variable font is a build input only. The desktop embeds the three static
+faces below and uses local system fonts for fallback. No network request is needed.
 
 - Family: https://fonts.google.com/specimen/Google+Sans
 - Manifest: https://fonts.google.com/download/list?family=Google%20Sans
@@ -20,7 +20,8 @@ converted, renamed internally, or otherwise modified.
 `MaterialSans-{Regular,Medium,Semibold}.ttf` are OFL derivatives, renamed internally
 to iDRUG Material Sans. They retain the original outlines and metrics at fixed
 weight 400/500/600, GRAD 0, optical size 17 for body text and 18 for headings,
-as the legacy CSS optical sizing does. They contain Latin, Cyrillic and UI
-punctuation. Other scripts retain the original variable font/system fallback.
-Regenerate with `python tools/make-material-fonts.py` (build-only fonttools).
+as the legacy CSS optical sizing does. Regular retains all 3,281 code points of the
+source. Medium and Semibold cover Latin, Cyrillic and UI punctuation. All three
+use tabular figures to avoid digit width changes while updating live values.
+Regenerate with `python tools/make-material-fonts.py` (fonttools 4.69.1, build only).
 OFL.txt applies to these derivatives too. The original variable font is untouched.

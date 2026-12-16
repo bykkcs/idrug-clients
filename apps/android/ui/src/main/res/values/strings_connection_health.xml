@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="health_quality_title">Connection quality</string>
+    <string name="health_quality_degraded">Connection check failed. VPN remains enabled.</string>
+    <string name="health_quality_checking">Checking connection quality</string>
+    <string name="health_quality_responding">Connection check passed</string>
+    <string name="health_quality_unknown">No current connection check</string>
+    <string name="health_scope_vpn_path">HTTPS passed through the VPN network. UDP is not verified.</string>
+    <string name="health_scope_core_only">Proxy responds. The full VPN packet path is not verified.</string>
+    <string name="health_check_now">Check now</string>
+    <string name="health_history_show">Recent events</string>
+    <string name="health_history_hide">Hide events</string>
+    <string name="subscription_refresh_retained_warning">Update failed at %1$s. Saved connection settings are retained.</string>
+    <string name="health_tunnel_enabled">VPN is enabled</string>
+</resources>

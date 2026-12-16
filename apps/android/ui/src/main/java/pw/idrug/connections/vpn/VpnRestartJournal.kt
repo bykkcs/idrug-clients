@@ -11,19 +11,38 @@ internal data class VpnRestartRecord(
     val restartCount: Int = 0
 )
 
+internal class VpnIntentPersistenceException(cause: Throwable? = null) :
+    IllegalStateException("Unable to persist VPN restart intent", cause)
+
 /** Durable user intent; lifecycle owner serializes calls with START/SWITCH/STOP. */
 internal class VpnRestartJournal(
     private val read: () -> VpnRestartRecord?,
     private val write: (VpnRestartRecord?) -> Unit
 ) {
-    fun remember(id: String, boot: Int, now: Long, preserveBudget: Boolean) {
-        val old = read()?.takeIf { preserveBudget && it.bootCount == boot }
-        write(old?.copy(configurationId = id) ?: VpnRestartRecord(id, boot, now))
+    private var clearedInProcess = false
+
+    private fun persist(record: VpnRestartRecord?) {
+        try { write(record) } catch (failure: Exception) {
+            // SharedPreferences may update RAM even when commit returns false.
+            // Never reuse that uncommitted desired record for restoration.
+            clearedInProcess = true
+            throw VpnIntentPersistenceException(failure)
+        }
     }
 
-    fun clear() = write(null)
+    fun remember(id: String, boot: Int, now: Long, preserveBudget: Boolean) {
+        val old = read()?.takeIf { preserveBudget && it.bootCount == boot }
+        persist(old?.copy(configurationId = id) ?: VpnRestartRecord(id, boot, now))
+        clearedInProcess = false
+    }
+
+    fun clear() {
+        clearedInProcess = true // STOP wins locally even when storage is unavailable.
+        persist(null)
+    }
 
     fun claimRestart(boot: Int, now: Long): VpnRestartRecord? {
+        if (clearedInProcess) return null
         val saved = read() ?: return null
         if (boot < 0 || saved.bootCount != boot || now < saved.windowStarted) {
             clear()
@@ -37,7 +56,7 @@ internal class VpnRestartJournal(
         return saved.copy(
             windowStarted = if (count == 0) now else saved.windowStarted,
             restartCount = count + 1
-        ).also(write) // Must reach disk before native startup, including a native crash.
+        ).also(::persist) // Must reach disk before native startup, including a native crash.
     }
 
     companion object {

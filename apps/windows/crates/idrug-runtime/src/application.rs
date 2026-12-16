@@ -40,6 +40,12 @@ pub struct Application {
 }
 impl Application {
     pub fn load() -> Result<Self, String> {
+        Self::load_with_adapter_preparation(false)
+    }
+    pub fn load_desktop() -> Result<Self, String> {
+        Self::load_with_adapter_preparation(true)
+    }
+    fn load_with_adapter_preparation(desktop: bool) -> Result<Self, String> {
         let appdata = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .ok_or("Для защищённого хранения требуется Windows APPDATA")?;
@@ -78,6 +84,11 @@ impl Application {
         } else {
             Store::load(path, cipher, keys).map_err(|e| e.to_string())?
         };
+        if store.get("awgConfig").is_some() || store.is_locked("awgConfig") {
+            store
+                .transaction(BTreeMap::new(), &["awgConfig"])
+                .map_err(|e| e.to_string())?;
+        }
         if store.get("deviceId").is_none() {
             let mut b = [0; 24];
             getrandom::fill(&mut b).map_err(|_| "Недоступна криптографическая случайность")?;
@@ -104,9 +115,19 @@ impl Application {
         let store = Arc::new(Mutex::new(store));
         let library = Library::new(store.clone()).map_err(|e| e.to_string())?;
         migrate_library(&store, &library)?;
-        let connection = Connection::new(
+        let prepare_adapter = desktop
+            && store
+                .lock()
+                .ok()
+                .is_some_and(|s| match s.get("networkPolicy") {
+                    Some(v) => serde_json::from_value::<crate::connection::NetworkPolicy>(v)
+                        .is_ok_and(|p| p.split_mode == crate::connection::plan::SplitMode::All),
+                    None => true,
+                });
+        let connection = Connection::with_adapter_preparation(
             CoreBundle::discover().map_err(|e| e.to_string())?,
             root.join("sessions"),
+            prepare_adapter,
         );
         let transport = Arc::new(HttpsTransport::new().map_err(|e| e.to_string())?);
         let account = Arc::new(
@@ -307,12 +328,19 @@ impl Application {
 impl Application {
     pub async fn connection_policy(
         &self,
-        mut policy: crate::connection::NetworkPolicy,
+        policy: crate::connection::NetworkPolicy,
+        profile: &idrug_core::subscription::Profile,
     ) -> Result<crate::connection::NetworkPolicy, String> {
         use crate::{
             connection::plan::{SmartRules, WebsiteMode},
             http::{Method, Request, Transport},
         };
+        let idrug_core::subscription::Profile::Json(profile) = profile;
+        let mut policy = policy.for_profile(profile);
+        #[cfg(windows)]
+        crate::connection::preflight_applications(&mut policy)
+            .await
+            .map_err(|e| e.to_string())?;
         if policy.website_mode != WebsiteMode::Smart {
             return Ok(policy);
         }
@@ -322,9 +350,7 @@ impl Application {
             .map_err(|_| "Хранилище занято")?
             .get("routingRules");
         let mut rules = cached
-            .as_ref()
-            .and_then(|v| v.get("proxyCurrent"))
-            .cloned()
+            .and_then(|mut v| v.get_mut("proxyCurrent").map(serde_json::Value::take))
             .and_then(|v| serde_json::from_value::<SmartRules>(v).ok())
             .filter(|r| r.validate().is_ok());
         if rules.is_none() {
@@ -358,7 +384,7 @@ impl Application {
                 .map_err(|e| e.to_string())?;
             rules = Some(parsed);
         }
-        policy.smart_rules = rules;
+        policy.smart_rules = rules.map(Arc::new);
         Ok(policy)
     }
 }

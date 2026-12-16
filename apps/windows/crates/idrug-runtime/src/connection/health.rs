@@ -54,14 +54,14 @@ pub(super) struct Decision {
 
 #[derive(Default)]
 pub(super) struct Policy {
-    failed_data_paths: u8,
+    failed_local_checks: u8,
     diagnostic_episode: bool,
 }
 
 impl Policy {
     pub fn observe(&mut self, report: &MonitoringReport) -> Decision {
         if report.complete() {
-            self.failed_data_paths = 0;
+            self.failed_local_checks = 0;
             self.diagnostic_episode = false;
             return Decision {
                 state: HealthState::Healthy,
@@ -71,10 +71,14 @@ impl Policy {
         }
         let first_failure = !self.diagnostic_episode;
         self.diagnostic_episode = true;
-        if report.fresh_tun_working() {
-            self.failed_data_paths = 0;
+        if !report.local_check_failed() {
+            self.failed_local_checks = 0;
             return Decision {
-                state: HealthState::Degraded,
+                state: if report.fresh_tun_working() {
+                    HealthState::Degraded
+                } else {
+                    HealthState::Checking
+                },
                 reconnect: false,
                 retry_after: if first_failure {
                     CONFIRM_INTERVAL
@@ -83,16 +87,16 @@ impl Policy {
                 },
             };
         }
-        self.failed_data_paths = self.failed_data_paths.saturating_add(1);
+        self.failed_local_checks = self.failed_local_checks.saturating_add(1);
         Decision {
             state: HealthState::Checking,
-            reconnect: self.failed_data_paths >= 2,
+            reconnect: self.failed_local_checks >= 2,
             retry_after: CONFIRM_INTERVAL,
         }
     }
 
     pub fn reset_after_resume(&mut self) {
-        self.failed_data_paths = 0;
+        self.failed_local_checks = 0;
         self.diagnostic_episode = false;
     }
 }
@@ -101,4 +105,70 @@ impl Policy {
 /// mistaken for suspend/resume by contributing its execution time here.
 pub(super) fn delayed_wake(wait_elapsed: Duration, planned_wait: Duration) -> bool {
     wait_elapsed.saturating_sub(planned_wait) > RESUME_LAG
+}
+
+/// Recreate the local profile worker once per sustained, complete outage.
+/// A slow check, isolated DNS loss, or a functioning TUN is not sufficient.
+/// The TUN, WFP bindings, and other apps remain in place during this repair.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(super) struct WorkerRecovery {
+    failures: u8,
+    tried: bool,
+}
+
+#[cfg(any(windows, test))]
+impl WorkerRecovery {
+    pub fn observe(&mut self, report: &MonitoringReport) -> bool {
+        if report.complete() {
+            *self = Self::default();
+            return false;
+        }
+        let ev = &report.evidence;
+        let unavailable = ev.adapter
+            && ev.route
+            && !ev.proxy_https
+            && !ev.https_v4
+            && !ev.dns_udp_v4
+            && report.failures.iter().any(|f| f.stage == "proxy_dns_udp")
+            && report.failures.iter().any(|f| f.stage == "proxy_https")
+            && !report.local_check_failed();
+        if !unavailable {
+            self.failures = 0;
+            return false;
+        }
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= 3 && !self.tried {
+            self.tried = true;
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PathChange {
+    Unchanged,
+    Pending,
+    Confirmed,
+}
+
+/// Missing routes during DHCP renewal do not prove a new route exists.
+/// The caller still monitors process, local routes and traffic in that case.
+#[cfg(any(windows, test))]
+pub(super) fn path_change<T: Eq>(
+    original: &T,
+    pending: &mut Option<T>,
+    observation: Option<T>,
+) -> PathChange {
+    let Some(value) = observation.filter(|value| value != original) else {
+        *pending = None;
+        return PathChange::Unchanged;
+    };
+    if pending.as_ref() == Some(&value) {
+        return PathChange::Confirmed;
+    }
+    *pending = Some(value);
+    PathChange::Pending
 }

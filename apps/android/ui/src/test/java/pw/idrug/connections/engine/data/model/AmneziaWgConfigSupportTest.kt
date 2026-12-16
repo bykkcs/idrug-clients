@@ -11,7 +11,7 @@ class AmneziaWgConfigSupportTest {
             .filterNot { it.trim().startsWith("PersistentKeepalive", ignoreCase = true) }.joinToString("\n")
         val normalized = AmneziaWgConfigSupport.withBackgroundKeepalive(raw)
         val parsed = AmneziaWgConfigSupport.parseForEngine(normalized)
-        assertTrue(parsed.peers.single().toAwgUserspaceString().contains("persistent_keepalive_interval=25"))
+        assertTrue(parsed.peers.single().toAwgUserspaceString().contains("persistent_keepalive_interval=60"))
         assertEquals(normalized, AmneziaWgConfigSupport.withBackgroundKeepalive(normalized))
         assertTrue(!raw.contains("PersistentKeepalive"))
     }
@@ -23,7 +23,7 @@ class AmneziaWgConfigSupportTest {
         val normalized = AmneziaWgConfigSupport.withBackgroundKeepalive(raw)
         assertTrue(normalized.contains("PersistentKeepalive = 0"))
         assertTrue(normalized.contains("PersistentKeepalive = 47"))
-        assertEquals(1, Regex("PersistentKeepalive = 25").findAll(normalized).count())
+        assertEquals(1, Regex("PersistentKeepalive = 60").findAll(normalized).count())
     }
 
     @Test fun lanOnlyConfigurationIsNotAnInternetFailoverReserve() {

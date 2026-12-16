@@ -11,8 +11,9 @@ internal object FullProfileProbePlan {
         if (balancers.isNullOrEmpty()) return listOf(outs.first().also {
             require(it["protocol"]?.jsonPrimitive?.content == "vless")
         })
-        require(balancers.size == 1)
-        val prefixes = balancers.single().jsonObject.getValue("selector").jsonArray.map { it.jsonPrimitive.content }
+        val prefixes = balancers.flatMap { group ->
+            group.jsonObject.getValue("selector").jsonArray.map { it.jsonPrimitive.content }
+        }
         return outs.filter { o -> o["protocol"]?.jsonPrimitive?.content == "vless" &&
             prefixes.any(o.getValue("tag").jsonPrimitive.content::startsWith) }.also { require(it.isNotEmpty()) }
     }

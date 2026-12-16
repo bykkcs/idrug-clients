@@ -104,7 +104,8 @@ data class RuntimeApplyUiState(
 data class InstalledAppModel(
     val packageName: String,
     val label: String,
-    val icon: Bitmap?
+    val icon: Bitmap?,
+    val systemApp: Boolean = false
 )
 
 data class AppRoutingEditorState(
@@ -117,32 +118,62 @@ data class AppRoutingEditorState(
     val selectedPackages: Set<String> = emptySet(),
     val searchQuery: String = "",
     val showSelectedOnly: Boolean = false,
+    val showSystem: Boolean = false,
+    val subscriptionPackages: Set<String>? = null,
+    val keepInVpn: Set<String> = emptySet(),
+    val extraExclusions: Set<String> = emptySet(),
     val error: String? = null
 ) {
     val visibleApps: List<InstalledAppModel>
         get() = apps.filter { app ->
-            (!showSelectedOnly || app.packageName in selectedPackages) &&
+            (showSystem || !app.systemApp) && (!showSelectedOnly || app.packageName in selectedPackages) &&
                 (searchQuery.isBlank() || app.label.contains(searchQuery, ignoreCase = true) ||
                     app.packageName.contains(searchQuery, ignoreCase = true))
     }
 
     val recommendedBypassPackages: Set<String>
         get() = AppBypassRecommendations.packagesForPreset(
-            apps.map(InstalledAppModel::packageName),
+            apps.filterNot { it.systemApp }.map(InstalledAppModel::packageName),
             AppBypassPreset.ALL_RECOMMENDED
         )
 
     fun recommendedPackages(preset: AppBypassPreset): Set<String> =
         AppBypassRecommendations.packagesForPreset(
-            apps.map(InstalledAppModel::packageName),
+            apps.filterNot { it.systemApp }.map(InstalledAppModel::packageName),
             preset
         )
 }
+
+internal enum class ExclusionSource { SUBSCRIPTION, MANUAL }
+
+internal fun AppRoutingEditorState.exclusionSource(pkg: String): ExclusionSource? = when {
+    pkg !in selectedPackages -> null
+    mode == AppRoutingMode.SUBSCRIPTION && pkg in subscriptionPackages.orEmpty() -> ExclusionSource.SUBSCRIPTION
+    mode == AppRoutingMode.SUBSCRIPTION || mode == AppRoutingMode.EXCEPT_SELECTED -> ExclusionSource.MANUAL
+    else -> null
+}
+
+internal fun AppRoutingEditorState.withSelection(selected: Set<String>): AppRoutingEditorState {
+    if (mode != AppRoutingMode.SUBSCRIPTION) return copy(selectedPackages = selected, error = null)
+    val defaults = subscriptionPackages.orEmpty()
+    val added = selected - selectedPackages
+    val removed = selectedPackages - selected
+    return copy(
+        selectedPackages = selected,
+        extraExclusions = (extraExclusions - removed) + (added - defaults),
+        keepInVpn = (keepInVpn - added) + removed.intersect(defaults),
+        error = null
+    )
+}
+
+internal fun AppRoutingEditorState.togglePackage(packageName: String): AppRoutingEditorState =
+    withSelection(if (packageName in selectedPackages) selectedPackages - packageName else selectedPackages + packageName)
 
 internal fun AppRoutingEditorState.withBypassPreset(
     preset: AppBypassPreset
 ): AppRoutingEditorState {
     if (loading) return this
+    if (mode == AppRoutingMode.SUBSCRIPTION) return withSelection(selectedPackages + recommendedPackages(preset))
     val existingExclusions = selectedPackages.takeIf {
         mode == AppRoutingMode.EXCEPT_SELECTED
     }.orEmpty()
@@ -170,11 +201,12 @@ internal fun initialRoutingEditorState(
     loading = cachedApps == null,
     apps = cachedApps.orEmpty(),
     mode = routing.mode,
+    keepInVpn = routing.keepInVpn.toSet(),
+    extraExclusions = routing.extraExclusions.toSet(),
     selectedPackages = routing.selectedApplications.toSet()
 )
 
 data class ConnectionSettingsUi(
-    val ipv6Enabled: Boolean = false,
     val blockQuicEnabled: Boolean = false,
     val websiteRoutingMode: WebsiteRoutingMode = WebsiteRoutingMode.SMART,
     val dnsProvider: DnsProvider = DnsProvider.CLOUDFLARE,
@@ -186,8 +218,6 @@ data class ConnectionSettingsUi(
     val diagnosticLoggingEnabled: Boolean = false,
     val subscriptionRefreshHours: Int = 1,
     val deferSubscriptionsOnLowBattery: Boolean = true,
-    val autoFailoverEnabled: Boolean = false,
-    val failoverReserves: List<String> = emptyList()
 )
 
 data class LatencySweepUiState(
@@ -247,13 +277,12 @@ data class ConfigurationEditorState(
 
 data class HomeUiState(
     val loading: Boolean = true,
+    val connectionHealth: pw.idrug.connections.connection.ConnectionHealthSnapshot = pw.idrug.connections.connection.ConnectionHealthSnapshot(),
     val working: Boolean = false,
     val connectionPreparing: Boolean = false,
     val recoveryStage: pw.idrug.connections.connection.ConnectionRecoveryStage = pw.idrug.connections.connection.ConnectionRecoveryStage.NONE,
     val locationsWorking: Boolean = false,
     val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
-    val automaticReconnecting: Boolean = false,
-    val waitingForReserve: Boolean = false,
     val idrugSubscription: ExternalSubscriptionUi? = null,
     val idrugProtocolSections: List<ProtocolSectionUi> = emptyList(),
     val externalSubscriptions: List<ExternalSubscriptionUi> = emptyList(),
@@ -391,6 +420,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     val events: SharedFlow<HomeEvent> = _events.asSharedFlow()
 
     init {
+        if (pw.idrug.connections.BuildConfig.DEBUG) {
+            viewModelScope.launch {
+                pw.idrug.connections.connection.ConnectionHealth.state.collect { health ->
+                    _state.update { it.copy(connectionHealth = health) }
+                }
+            }
+        }
         viewModelScope.launch {
             connectionRepository.userTrafficRules.collect { rules ->
                 _state.update { it.copy(trafficRules = rules) }
@@ -422,6 +458,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                             ),
                             AppMessageTone.INFO
                         )
+                    )
+                    LatencyTestEvent.NetworkUnavailable -> _events.emit(
+                        HomeEvent.Message(appString(R.string.configuration_probe_network_unavailable), AppMessageTone.WARNING)
                     )
                     LatencyTestEvent.BackgroundStartFailed -> _events.emit(
                         HomeEvent.Message(
@@ -469,15 +508,14 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     val visibleSubscriptionUrl = if (account.loggedIn) account.snapshot?.subscriptionUrl
                         ?: cachedSession?.subscriptionUrl else uiPrefs.getString(KEY_LAST_ACCOUNT_SUBSCRIPTION_URL, null)
                     val groups = connectionRepository.profileNames().mapNotNull { name ->
-                        val profiles = connectionRepository.profiles(name)
-                        if (profiles.isEmpty()) return@mapNotNull null
-                        val metadata = store.profileMetadata(name)
+                        val group = store.readGroup(name) ?: return@mapNotNull null
+                        if (group.profiles.isEmpty()) return@mapNotNull null
                         StoredProfileGroup(
                             name = name,
-                            profiles = profiles,
-                            selectedProfile = connectionRepository.selectedProfile(name),
-                            deletable = metadata?.effectiveSource == ProfileSource.MANUAL,
-                            metadata = metadata
+                            profiles = group.profiles,
+                            selectedProfile = group.selected,
+                            deletable = group.metadata.effectiveSource == ProfileSource.MANUAL,
+                            metadata = group.metadata
                         )
                     }.visibleForAccount(visibleAccountId, visibleSubscriptionUrl)
                     val runningName = connectionRepository.controller.runningProfileName
@@ -534,7 +572,16 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                         }
                 }
                 _state.update { current ->
+                    val editor = current.routingEditor
+                    val owner = if (editor?.locationId == GLOBAL_APP_ROUTING_KEY) selectedLocation
+                        else locations.firstOrNull { it.id == editor?.locationId }
+                    val packages = subscriptionBlocks[owner?.profileName]?.excludedApps?.toSet()
+                    val refreshedEditor = if (editor == null || editor.subscriptionPackages == packages) editor
+                        else if (editor.mode == AppRoutingMode.SUBSCRIPTION) editor.copy(
+                            subscriptionPackages = packages, selectedPackages = (packages.orEmpty() + editor.extraExclusions) - editor.keepInVpn
+                        ) else editor.copy(subscriptionPackages = packages)
                     current.copy(
+                        routingEditor = refreshedEditor,
                         loading = false,
                         working = connectionJob?.isActive == true ||
                             disconnectCleanupJob?.isActive == true ||
@@ -581,11 +628,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         val connectionState = connectionRepository.controller.state()
         val runningProfile = connectionRepository.controller.runningProfileName
         val activeConfiguration = connectionRepository.controller.activeConfigurationId?.toString()
-        val automaticReconnecting = connectionRepository.controller.isAutomaticallyReconnecting
-        val waitingForReserve = connectionRepository.controller.isFailoverHolding
         val recoveryStage = connectionRepository.controller.recoverySnapshot.stage
-        val displayConfiguration = connectionRepository.controller.automaticTargetConfigurationId?.toString()
-            ?: activeConfiguration.takeIf { connectionState == ConnectionState.CONNECTED }
+        val displayConfiguration = activeConfiguration.takeIf { connectionState == ConnectionState.CONNECTED }
         val activeLocation = _state.value.locations.firstOrNull { location ->
             location.profileName == runningProfile && location.variants.any { it.id == displayConfiguration }
         }
@@ -595,21 +639,19 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 location.withRuntimePresentation(
                     displayConfigurationId = displayConfiguration.takeIf { activeLocation != null },
                     activeConfigurationId = activeConfiguration.takeIf { location.profileName == runningProfile },
-                    verified = connectionState == ConnectionState.CONNECTED && !automaticReconnecting
+                    verified = connectionState == ConnectionState.CONNECTED
                 )
             }.copy(
                 recoveryStage = recoveryStage,
                 connectionPreparing = current.connectionPreparing && connectionState != ConnectionState.CONNECTING &&
                     connectionState != ConnectionState.DISCONNECTING && connectionState != ConnectionState.ERROR,
-                automaticReconnecting = automaticReconnecting,
-                waitingForReserve = waitingForReserve,
                 working = connectionJob?.isActive == true ||
                     disconnectCleanupJob?.isActive == true ||
                     connectionState.isTransitioning,
                 connectionState = connectionState,
                 selectedLocationId = activeLocation?.id ?: current.selectedLocationId,
                 error = connectionRepository.controller.lastError
-                    ?.takeIf { connectionState == ConnectionState.ERROR || connectionRepository.controller.isFailoverHolding }
+                    ?.takeIf { connectionState == ConnectionState.ERROR }
             )
         }
     }
@@ -735,7 +777,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleSelected() {
         val current = _state.value
-        if (current.connectionCancellable || current.automaticReconnecting) {
+        if (current.connectionCancellable) {
             if (disconnectCleanupJob?.isActive == true) return
             // Invalidate the controller revision before cancelling preparation.
             // Even a late blocking download cannot dispatch the old START.
@@ -795,7 +837,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 runCatchingPreservingCancellation {
                     withContext(Dispatchers.IO) {
-                        if (effectiveMode == WebsiteRoutingMode.SMART) {
+                        if (variant.configuration.fullProfile?.hasRoutingRules != true && effectiveMode == WebsiteRoutingMode.SMART) {
                             connectionRepository.prepareSmartRouting()
                         }
                         kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -918,7 +960,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 subscriptionIds.forEach { subscriptionId ->
                     runCatchingPreservingCancellation {
-                        connectionRepository.refreshSubscription(subscriptionId)
+                        connectionRepository.refreshSubscriptionIfDue(subscriptionId)
                     }
                 }
             } finally {
@@ -1092,22 +1134,17 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             requireNotNull(location).title
         }
-        if (_state.value.routingEditor?.locationId == editorId &&
-            _state.value.routingEditor?.loading == false &&
-            _state.value.routingEditor?.error == null
-        ) return
         routingLoadJob?.cancel()
         // Routing lives in SharedPreferences and is already memory-backed. Read it before
         // publishing the new editor so a route change never renders the previous route's
         // mode/selection for a frame. The comparatively expensive package scan stays async.
-        val routing = if (global) {
-            connectionRepository.profileStore.loadRoutingSettings(GLOBAL_APP_ROUTING_KEY)
-        } else {
-            requireNotNull(location)
-            connectionRepository.profileStore.loadRoutingSettings(
-                location.routingKey,
-                location.profileName
-            )
+        val owner = if (global) _state.value.selectedLocation else location
+        val routing = connectionRepository.profileStore.loadRoutingSettings(
+            owner?.routingKey ?: GLOBAL_APP_ROUTING_KEY,
+            owner?.profileName
+        )
+        val subscriptionPackages = owner?.let {
+            connectionRepository.profileStore.loadSubscriptionMetadata(it.profileName)?.excludedApps?.toSet()
         }
         _state.update { current ->
             current.copy(
@@ -1116,7 +1153,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     locationTitle = editorTitle,
                     routing = routing,
                     cachedApps = installedUserAppsCache
-                )
+                ).copy(subscriptionPackages = subscriptionPackages)
             )
         }
         if (installedUserAppsCache != null) return
@@ -1159,12 +1196,22 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateRoutingMode(mode: AppRoutingMode) {
-        _state.update {
-            val editor = it.routingEditor?.takeUnless { editor -> editor.loading }
-                ?: return@update it
-            it.copy(routingEditor = editor.copy(mode = mode, error = null))
+    private fun editAppRouting(change: (AppRoutingEditorState) -> AppRoutingEditorState) {
+        val before = _state.value.routingEditor ?: return
+        if (before.loading || before.saving) return
+        val after = change(before)
+        if (after == before) return
+        _state.update { it.copy(routingEditor = after) }
+        if (after.mode == AppRoutingMode.SUBSCRIPTION) saveRouting()
+    }
+
+    fun updateRoutingMode(mode: AppRoutingMode) = editAppRouting { editor ->
+        val packages = when {
+            mode == AppRoutingMode.SUBSCRIPTION -> (editor.subscriptionPackages.orEmpty() + editor.extraExclusions) - editor.keepInVpn
+            editor.mode == AppRoutingMode.SUBSCRIPTION && mode == AppRoutingMode.ONLY_SELECTED -> emptySet()
+            else -> editor.selectedPackages
         }
+        editor.copy(mode = mode, selectedPackages = packages, error = null)
     }
 
     fun updateRoutingSearch(query: String) {
@@ -1175,6 +1222,10 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun showSystemApps(show: Boolean) {
+        _state.update { it.copy(routingEditor = it.routingEditor?.copy(showSystem = show)) }
+    }
+
     fun setRoutingSelectedFilter(enabled: Boolean) {
         _state.update {
             val editor = it.routingEditor?.takeUnless { editor -> editor.loading }
@@ -1183,45 +1234,21 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun toggleRoutingApp(packageName: String) {
-        _state.update { current ->
-            val editor = current.routingEditor ?: return@update current
-            if (editor.loading) return@update current
-            val selected = if (packageName in editor.selectedPackages) {
-                editor.selectedPackages - packageName
-            } else {
-                editor.selectedPackages + packageName
-            }
-            current.copy(routingEditor = editor.copy(selectedPackages = selected, error = null))
-        }
+    fun toggleRoutingApp(packageName: String) = editAppRouting { it.togglePackage(packageName) }
+
+    fun clearRoutingSelection() = editAppRouting { editor ->
+        val retained = if (editor.mode == AppRoutingMode.SUBSCRIPTION) {
+            editor.selectedPackages - editor.apps.map { it.packageName }.toSet()
+        } else emptySet()
+        editor.withSelection(retained)
     }
 
-    fun clearRoutingSelection() {
-        _state.update {
-            val editor = it.routingEditor?.takeUnless { editor -> editor.loading }
-                ?: return@update it
-            it.copy(routingEditor = editor.copy(selectedPackages = emptySet()))
-        }
+    fun selectAllVisibleRoutingApps() = editAppRouting { editor ->
+        editor.withSelection(editor.selectedPackages + editor.visibleApps.map { it.packageName })
     }
 
-    fun selectAllVisibleRoutingApps() {
-        _state.update { current ->
-            val editor = current.routingEditor ?: return@update current
-            if (editor.loading) return@update current
-            current.copy(
-                routingEditor = editor.copy(
-                    selectedPackages = editor.selectedPackages + editor.visibleApps.map { it.packageName }
-                )
-            )
-        }
-    }
-
-    fun applyRoutingBypassPreset(preset: AppBypassPreset) {
-        _state.update { current ->
-            val editor = current.routingEditor ?: return@update current
-            current.copy(routingEditor = editor.withBypassPreset(preset))
-        }
-    }
+    fun applyRoutingBypassPreset(preset: AppBypassPreset) =
+        editAppRouting { it.withBypassPreset(preset) }
 
     fun upsertTrafficRule(rule: UserTrafficRule) {
         if (_state.value.trafficRulesWorking) return
@@ -1334,7 +1361,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun completeRuntimePersistence() {
         _state.update { current ->
-            if (current.runtimeApply.phase == RuntimeApplyPhase.APPLIED) {
+            if (current.runtimeApply.phase in setOf(RuntimeApplyPhase.APPLIED, RuntimeApplyPhase.FAILED)) {
                 current.copy(trafficRulesWorking = false)
             } else if (current.connected) {
                 current.copy(
@@ -1400,6 +1427,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun scheduleRuntimeApplyReset(phase: RuntimeApplyPhase) {
         val visibleMillis = when (phase) {
+            RuntimeApplyPhase.APPLYING -> 45_000L
             RuntimeApplyPhase.APPLIED -> RUNTIME_APPLIED_VISIBLE_MILLIS
             RuntimeApplyPhase.NEXT_CONNECTION -> RUNTIME_NEXT_CONNECTION_VISIBLE_MILLIS
             else -> return
@@ -1409,7 +1437,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             delay(visibleMillis)
             _state.update { current ->
                 if (current.runtimeApply.phase == phase) {
-                    current.copy(runtimeApply = RuntimeApplyUiState())
+                    if (phase == RuntimeApplyPhase.APPLYING) current.copy(trafficRulesWorking = false,
+                        runtimeApply = current.runtimeApply.copy(phase = RuntimeApplyPhase.FAILED))
+                    else current.copy(runtimeApply = RuntimeApplyUiState())
                 } else {
                     current
                 }
@@ -1442,7 +1472,10 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 withContext(Dispatchers.IO) {
                     val settings = AppRoutingSettings(
                         mode = editor.mode,
-                        selectedApplications = editor.selectedPackages.sorted()
+                        keepInVpn = editor.keepInVpn.sorted(),
+                        extraExclusions = editor.extraExclusions.sorted(),
+                        selectedApplications = if (editor.mode == AppRoutingMode.SUBSCRIPTION) emptyList()
+                            else editor.selectedPackages.sorted()
                     )
                     if (global) {
                         connectionRepository.profileStore.saveRoutingSettingsForAll(
@@ -1467,17 +1500,19 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                         if (applyEffectiveProxyMode(
                                 activeLocation.selectedVariant.configuration
                             ) ==
-                            WebsiteRoutingMode.SMART
+                            WebsiteRoutingMode.SMART && activeLocation.selectedVariant.configuration.fullProfile?.hasRoutingRules != true
                         ) {
                             connectionRepository.prepareSmartRouting()
                         }
                         kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                        connectionRepository.controller.connect(
+                        val applied = connectionRepository.controller.connect(
                             profileName = activeLocation.profileName,
                             configuration = activeLocation.selectedVariant.configuration,
-                            routing = settings,
+                            routing = connectionRepository.profileStore.loadRoutingSettings(
+                                activeLocation.routingKey, activeLocation.profileName),
                             expectedGeneration = expectedConnectionGeneration
                         )
+                        check(applied == ConnectionState.CONNECTED) { appString(R.string.runtime_apply_failed) }
                     }
                     appliedToActiveTunnel
                 }
@@ -1993,14 +2028,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        if (key == "ipv6DnsEnabled") {
-            if (_state.value.trafficRulesWorking) return
-            beginRuntimeApply(R.string.settings_ipv6, RUNTIME_SCOPE_SETTINGS)
-            if (!withContext(Dispatchers.IO) { enginePrefs.edit().putBoolean(key, enabled).commit() }) {
-                failRuntimeApply(appString(R.string.error_action_failed))
-                return
-            }
-        } else if (key == IDrugDiagnostics.PREFERENCE_KEY) {
+        if (key == IDrugDiagnostics.PREFERENCE_KEY) {
             if (!withContext(Dispatchers.IO) { enginePrefs.edit().putBoolean(key, enabled).commit() }) {
                 _state.update { it.copy(error = appString(R.string.error_action_failed)) }
                 return
@@ -2012,9 +2040,6 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             IDrugDiagnostics.setEnabled(enabled)
         }
         _state.update { it.copy(settings = readSettings()) }
-        if (key == "ipv6DnsEnabled") {
-            completeRuntimePersistence()
-        }
         if (key == SubscriptionAutoUpdateScheduler.PREFERENCE_KEY) {
             SubscriptionAutoUpdateScheduler.configure(getApplication(), enabled)
             if (enabled) {
@@ -2035,13 +2060,6 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         val policy = pw.idrug.connections.connection.SubscriptionRefreshPolicy
         enginePrefs.edit().putInt(policy.INTERVAL_KEY, policy.interval(hours)).apply()
         configureSubscriptionUpdates()
-        _state.update { it.copy(settings = readSettings()) }
-    }
-
-    fun updateFailoverReserves(ids: List<String>) {
-        val available = _state.value.locations.flatMap { it.variants }.map { it.id }.toSet()
-        val settings = pw.idrug.connections.connection.AutoFailoverSettings
-        enginePrefs.edit().putString(settings.RESERVES, settings.encode(ids.filter { it in available })).apply()
         _state.update { it.copy(settings = readSettings()) }
     }
 
@@ -2067,38 +2085,22 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun updateWebsiteRoutingModePersisted(mode: WebsiteRoutingMode) {
-        val oldEffectiveMode = enginePrefs.getString(
-            WebsiteRoutingPreferenceKeys.EFFECTIVE_MODE,
-            null
-        )
-        beginRuntimeApply(R.string.settings_proxy_mode, RUNTIME_SCOPE_SETTINGS)
-        if (!withContext(Dispatchers.IO) { enginePrefs.edit()
-            .putString(WebsiteRoutingPreferenceKeys.USER_MODE, mode.preferenceValue).commit() }
+        val configuration = _state.value.selectedLocation?.selectedVariant?.configuration
+        if (configuration?.fullProfile?.hasRoutingRules == true || mode == readUserWebsiteRoutingMode()) return
+        if (mode == WebsiteRoutingMode.SMART) connectionRepository.prepareSmartRouting()
+        beginRuntimeApply(R.string.settings_proxy_mode, "WEBSITE")
+        if (!withContext(Dispatchers.IO) {
+            enginePrefs.edit().putString(WebsiteRoutingPreferenceKeys.USER_MODE, mode.preferenceValue).commit()
+        }
         ) {
             failRuntimeApply(appString(R.string.error_action_failed))
             return
         }
-        val effectiveMode = applyEffectiveProxyMode(
+        applyEffectiveProxyMode(
             _state.value.selectedLocation?.selectedVariant?.configuration
         )
         _state.update { it.copy(settings = readSettings()) }
-        if (oldEffectiveMode == effectiveMode.preferenceValue) {
-            _state.update {
-                it.copy(
-                    trafficRulesWorking = false,
-                    runtimeApply = it.runtimeApply.copy(
-                        phase = if (it.connected) {
-                            RuntimeApplyPhase.APPLIED
-                        } else {
-                            RuntimeApplyPhase.NEXT_CONNECTION
-                        }
-                    )
-                )
-            }
-            scheduleRuntimeApplyReset(_state.value.runtimeApply.phase)
-        } else {
-            completeRuntimePersistence()
-        }
+        completeRuntimePersistence()
     }
 
     /** Server-managed Smart overrides website rules, while the saved user choice stays intact. */
@@ -2253,7 +2255,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(locationsWorking = true) }
             try {
                 runCatchingPreservingCancellation {
-                    connectionRepository.syncAccountSubscription(url)
+                    connectionRepository.syncAccountSubscription(url, automatic = true)
                 }.onSuccess {
                     if (!accountRepository.isCurrentSession(session)) return@onSuccess
                     accountSyncCheckpoint.succeeded(url)
@@ -2332,7 +2334,6 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun readSettings(): ConnectionSettingsUi = ConnectionSettingsUi(
-        ipv6Enabled = enginePrefs.getBoolean("ipv6DnsEnabled", true),
         blockQuicEnabled = enginePrefs.getBoolean("blockQuicEnabled", false),
         websiteRoutingMode = readUserWebsiteRoutingMode(),
         dnsProvider = DnsProvider.fromPreference(enginePrefs.getString("dnsProvider", "cloudflare")),
@@ -2346,11 +2347,10 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         pushNotifications = pw.idrug.connections.play.PlayPushNotifications.enabled(getApplication()),
         diagnosticLoggingEnabled = enginePrefs.getBoolean(IDrugDiagnostics.PREFERENCE_KEY, false),
         subscriptionRefreshHours = pw.idrug.connections.connection.SubscriptionRefreshPolicy.interval(
-            enginePrefs.getInt(pw.idrug.connections.connection.SubscriptionRefreshPolicy.INTERVAL_KEY, 1)),
+            enginePrefs.getInt(pw.idrug.connections.connection.SubscriptionRefreshPolicy.INTERVAL_KEY,
+                pw.idrug.connections.connection.SubscriptionRefreshPolicy.DEFAULT_INTERVAL_HOURS)),
         deferSubscriptionsOnLowBattery = enginePrefs.getBoolean(
             pw.idrug.connections.connection.SubscriptionRefreshPolicy.LOW_BATTERY_KEY, true),
-        autoFailoverEnabled = enginePrefs.getBoolean(pw.idrug.connections.connection.AutoFailoverSettings.ENABLED, false),
-        failoverReserves = pw.idrug.connections.connection.AutoFailoverSettings.reserves(enginePrefs)
     )
 
     private fun readLocationLayoutMode(): LocationLayoutMode = runCatching {
@@ -2378,14 +2378,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         return resolved.asSequence()
             .filter { it.activityInfo.packageName != context.packageName }
             .filter { it.activityInfo.applicationInfo.enabled }
-            .filter { item ->
-                val flags = item.activityInfo.applicationInfo.flags
-                flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
-            }
             .distinctBy { it.activityInfo.packageName }
             .map { item ->
                 InstalledAppModel(
                     packageName = item.activityInfo.packageName,
+                    systemApp = item.activityInfo.applicationInfo.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0,
                     label = item.loadLabel(packageManager).toString()
                         .ifBlank { item.activityInfo.packageName },
                     icon = runCatching {
@@ -2492,7 +2489,6 @@ private fun SystemTrafficRule.operationLabelResource(): Int = when (this) {
     SystemTrafficRule.ICMP_BYPASS -> R.string.routing_system_icmp
     SystemTrafficRule.BLOCK_QUIC -> R.string.routing_system_quic
     SystemTrafficRule.BLOCK_ADS -> R.string.routing_system_ads
-    SystemTrafficRule.IPV6 -> R.string.settings_ipv6
     SystemTrafficRule.MUX -> R.string.routing_transport_mux
     SystemTrafficRule.XUDP -> R.string.routing_transport_xudp
 }

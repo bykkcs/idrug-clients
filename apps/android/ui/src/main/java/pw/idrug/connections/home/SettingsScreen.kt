@@ -60,7 +60,6 @@ import pw.idrug.connections.connection.SubscriptionHwidMode
 fun SettingsScreen(
     settings: ConnectionSettingsUi,
     locations: List<ConnectionLocationUi>,
-    onFailoverReserves: (List<String>) -> Unit,
     notificationsGranted: Boolean,
     onRequestNotifications: (String?) -> Unit,
     onBooleanSetting: (String, Boolean) -> Unit,
@@ -83,9 +82,6 @@ fun SettingsScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(IDrugSpacing.lg)
         ) {
-            item {
-                FailoverSettingsSection(settings, locations, onBooleanSetting, onFailoverReserves)
-            }
             item {
                 SettingsSection(title = stringResource(R.string.settings_core_title)) {
                     SettingsSegment(0, 2) {

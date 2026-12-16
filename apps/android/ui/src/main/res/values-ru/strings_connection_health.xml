@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="health_quality_title">Качество соединения</string>
+    <string name="health_quality_degraded">Проверка связи не прошла. VPN остаётся включён.</string>
+    <string name="health_quality_checking">Проверяем качество связи</string>
+    <string name="health_quality_responding">Проверка связи прошла</string>
+    <string name="health_quality_unknown">Свежей проверки связи пока нет</string>
+    <string name="health_scope_vpn_path">HTTPS прошёл через VPN-сеть. UDP не проверен.</string>
+    <string name="health_scope_core_only">Прокси отвечает. Полный путь пакетов VPN не проверен.</string>
+    <string name="health_check_now">Проверить</string>
+    <string name="health_history_show">Последние события</string>
+    <string name="health_history_hide">Скрыть события</string>
+    <string name="subscription_refresh_retained_warning">Не удалось обновить в %1$s. Сохранённые настройки подключения оставлены.</string>
+    <string name="health_tunnel_enabled">VPN включён</string>
+</resources>

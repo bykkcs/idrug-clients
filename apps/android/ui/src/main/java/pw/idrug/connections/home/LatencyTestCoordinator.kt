@@ -3,6 +3,8 @@ package pw.idrug.connections.home
 import android.content.Context
 import android.content.SharedPreferences
 import java.io.Closeable
+import java.io.IOException
+import pw.idrug.connections.engine.data.network.ProbeNetworkUnavailable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +34,7 @@ data class LatencyTestSnapshot(
 sealed interface LatencyTestEvent {
     data class Completed(val working: Int, val unavailable: Int) : LatencyTestEvent
     data class Cancelled(val completed: Int, val total: Int) : LatencyTestEvent
+    data object NetworkUnavailable : LatencyTestEvent
     data object BackgroundStartFailed : LatencyTestEvent
 }
 
@@ -59,7 +62,7 @@ class LatencyTestCoordinator(context: Context) : Closeable {
     private val resultsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == KEY_LATENCY_RESULTS) {
             val persisted = decodePersistedLatencyResults(preferences.getStringSet(KEY_LATENCY_RESULTS, emptySet()).orEmpty())
-            _state.update { it.copy(results = persisted) }
+            _state.update { current -> if (current.results == persisted) current else current.copy(results = persisted) }
         }
     }
 
@@ -81,10 +84,15 @@ class LatencyTestCoordinator(context: Context) : Closeable {
         testJob = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 LatencyTester.testAll(listOf(configuration)).collect { (_, result) -> publishResult(id, result) }
+            } catch (_: ProbeNetworkUnavailable) {
+                _events.emit(LatencyTestEvent.NetworkUnavailable)
+            } catch (_: IOException) {
+                _events.emit(LatencyTestEvent.BackgroundStartFailed)
             } finally {
                 if (singleJobs[id] === testJob) {
                     singleJobs.remove(id)
                     clearActiveTests(setOf(id))
+                    persistResults()
                 }
             }
         }
@@ -124,10 +132,15 @@ class LatencyTestCoordinator(context: Context) : Closeable {
                     publishResult(id.toString(), result)
                 }
                 completedNormally = true
+            } catch (_: ProbeNetworkUnavailable) {
+                _events.emit(LatencyTestEvent.NetworkUnavailable)
+            } catch (_: IOException) {
+                _events.emit(LatencyTestEvent.BackgroundStartFailed)
             } finally {
                 if (sweepJob === runningJob) {
                     sweepJob = null
                     clearActiveTests(ids)
+                    persistResults()
                     _state.update { current ->
                         current.copy(
                             sweep = current.sweep?.copy(
@@ -153,6 +166,7 @@ class LatencyTestCoordinator(context: Context) : Closeable {
         singleJobs.values.toList().forEach(Job::cancel)
         singleJobs.clear()
         clearActiveTests()
+        persistResults()
         _state.update { current ->
             current.copy(
                 sweep = current.sweep?.copy(running = false, cancelled = runningSweep != null)
@@ -219,7 +233,6 @@ class LatencyTestCoordinator(context: Context) : Closeable {
                 sweep = sweep
             )
         }
-        persistResults()
     }
 
     private fun publishSweepResult(configurationIds: Set<String>) {

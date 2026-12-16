@@ -6,7 +6,6 @@ enum class SystemTrafficRule(
     val preferenceKey: String,
     val defaultEnabled: Boolean
 ) {
-    // Optional traffic processing is opt-in; IPv6 remains enabled by default.
     TRAFFIC_SNIFFING("trafficSniffEnabled", true),
     DNS_HIJACK("dnsHijackEnabled", true),
     // ICMP passthrough is diagnostic functionality, not a requirement for
@@ -17,9 +16,6 @@ enum class SystemTrafficRule(
     // faster default when the selected proxy supports UDP.
     BLOCK_QUIC("blockQuicEnabled", false),
     BLOCK_ADS("blockAdsEnabled", false),
-    // Route IPv6 through the tunnel by default. Disabling it is an explicit
-    // user choice; leaving it off silently leaks IPv6 on Smart Routing.
-    IPV6("ipv6DnsEnabled", true),
     // Xray itself defaults Mux to off. Aggregation can reduce handshake count,
     // but a stale carrier connection after device sleep stalls every logical
     // stream sharing it, so reliability and low idle work win by default.
@@ -33,7 +29,6 @@ data class SystemTrafficRuleSettings(
     val icmpBypass: Boolean = SystemTrafficRule.ICMP_BYPASS.defaultEnabled,
     val blockQuic: Boolean = SystemTrafficRule.BLOCK_QUIC.defaultEnabled,
     val blockAds: Boolean = SystemTrafficRule.BLOCK_ADS.defaultEnabled,
-    val ipv6Enabled: Boolean = SystemTrafficRule.IPV6.defaultEnabled,
     val muxEnabled: Boolean = SystemTrafficRule.MUX.defaultEnabled,
     val xudpEnabled: Boolean = SystemTrafficRule.XUDP.defaultEnabled
 ) {
@@ -43,7 +38,6 @@ data class SystemTrafficRuleSettings(
         SystemTrafficRule.ICMP_BYPASS -> icmpBypass
         SystemTrafficRule.BLOCK_QUIC -> blockQuic
         SystemTrafficRule.BLOCK_ADS -> blockAds
-        SystemTrafficRule.IPV6 -> ipv6Enabled
         SystemTrafficRule.MUX -> muxEnabled
         SystemTrafficRule.XUDP -> xudpEnabled
     }
@@ -74,10 +68,6 @@ data class SystemTrafficRuleSettings(
                 blockAds = preferences.getBoolean(
                     SystemTrafficRule.BLOCK_ADS.preferenceKey,
                     SystemTrafficRule.BLOCK_ADS.defaultEnabled
-                ),
-                ipv6Enabled = preferences.getBoolean(
-                    SystemTrafficRule.IPV6.preferenceKey,
-                    SystemTrafficRule.IPV6.defaultEnabled
                 ),
                 muxEnabled = muxEnabled,
                 xudpEnabled = muxEnabled && preferences.getBoolean(

@@ -23,7 +23,6 @@ import pw.idrug.connections.connection.QuickTilePolicy
 import pw.idrug.connections.connection.ConnectionState
 import pw.idrug.connections.connection.ProfileSource
 import pw.idrug.connections.connection.accountSubscriptionVisible
-import pw.idrug.connections.connection.usesServerManagedRouting
 import pw.idrug.connections.home.HomeActivity
 import pw.idrug.connections.home.verifiedCachedAccountSession
 
@@ -125,9 +124,7 @@ class QuickTileService : TileService() {
                 key = selectedLocation?.takeIf { it.startsWith("$profileName::") } ?: profileName,
                 legacyProfileName = profileName
             )
-            if (!configuration.usesServerManagedRouting()) {
-                repository.prepareSmartRouting()
-            }
+            repository.prepareSmartRouting()
             currentCoroutineContext().ensureActive()
             controller.connect(profileName, configuration, routing, expectedGeneration = controllerRevision)
         }

@@ -38,7 +38,8 @@ object SubscriptionFetcher {
         val etag: String?,
         val lastModified: String?,
         val updateIntervalHours: Long?,
-        val resources: kotlinx.serialization.json.JsonObject? = null
+        val resources: kotlinx.serialization.json.JsonObject? = null,
+        val excludedApps: List<String>? = null
     )
 
     data class CacheValidators(
@@ -107,7 +108,9 @@ object SubscriptionFetcher {
         while (true) {
             var redirect: URL? = null
             val request = Request.Builder().url(url).apply {
-                requestHeaders(requestIdentity, validators, requestScope).forEach { (name, value) -> header(name, value) }
+                requestHeaders(requestIdentity, validators, requestScope,
+                    incyFormat = url.host.equals("idrug.pw", ignoreCase = true) &&
+                        url.path.startsWith("/api/v1/")).forEach { (name, value) -> header(name, value) }
             }.build()
             val result = client.newCall(request).withCancellableResponse { response ->
                 val connection = SubscriptionResponse(response)
@@ -217,12 +220,20 @@ object SubscriptionFetcher {
 
             val bodyString = SubscriptionProfileParser.decodeEnvelope(String(data, Charsets.UTF_8))
 
+            val excludedApps = subscriptionAppExclusions(
+                connection.url, requestScope,
+                connection.getHeaderField("per-app-proxy-enable"),
+                connection.getHeaderField("per-app-proxy-mode"),
+                connection.getHeaderField("per-app-proxy-list")
+            )
+
             if (bodyString.contains("proxies:")) {
                 val result = ClashProxyParser.parse(bodyString)
                 if (result.configurations.isEmpty()) throw SubscriptionFailure.noConfigurations()
                 return@withCancellableResponse FetchResult.Modified(
                     Result(
                         configurations = result.configurations,
+                        excludedApps = excludedApps,
                         name = profileTitle,
                         upload = userInfo.upload,
                         download = userInfo.download,
@@ -243,7 +254,19 @@ object SubscriptionFetcher {
 
             // The response envelope was already decoded above for Clash detection. Do not compact
             // and attempt to decode the complete subscription a second time.
-            val document = SubscriptionProfileParser.parseDocument(bodyString)
+            val document = SubscriptionRoutingAssets.parse(bodyString, connection.getHeaderField("autorouting")) { asset, limit ->
+                val assetUrl = URL(asset)
+                require(assetUrl.protocol == "https" && assetUrl.userInfo == null && assetUrl.host.isNotBlank()) {
+                    "Списки подписки должны загружаться по HTTPS"
+                }
+                val assetRequest = Request.Builder().url(assetUrl).build()
+                client.newCall(assetRequest).withCancellableResponse { assetResponse ->
+                    require(assetResponse.isSuccessful && assetResponse.body.contentLength() <= limit) {
+                        "Не удалось загрузить списки подписки"
+                    }
+                    assetResponse.body.byteStream().use { readBounded(it, limit) }
+                }
+            }
             val configurations = document.profiles
 
             if (configurations.isEmpty()) throw SubscriptionFailure.noConfigurations()
@@ -252,6 +275,7 @@ object SubscriptionFetcher {
                 Result(
                     configurations = configurations,
                     resources = document.resources,
+                    excludedApps = excludedApps,
                     name = profileTitle,
                     upload = userInfo.upload,
                     download = userInfo.download,
@@ -263,8 +287,8 @@ object SubscriptionFetcher {
                     announce = announce,
                     announceUrl = announceUrl,
                     botUrl = botUrl,
-                    etag = etag,
-                    lastModified = lastModified,
+                    etag = etag.takeIf { connection.getHeaderField("autorouting") == null },
+                    lastModified = lastModified.takeIf { connection.getHeaderField("autorouting") == null },
                     updateIntervalHours = updateIntervalHours
                 )
             )
@@ -290,18 +314,21 @@ object SubscriptionFetcher {
     internal fun requestHeaders(
         requestIdentity: SubscriptionRequestIdentity,
         validators: CacheValidators,
-        requestScope: RequestScope
+        requestScope: RequestScope,
+        incyFormat: Boolean = false
     ): Map<String, String> = buildMap {
         put(
             "User-Agent",
-            if (requestScope.sendIdentity) {
+            if (requestScope.sendIdentity && incyFormat) {
+                "Incy (compatible; ${requestIdentity.userAgent})"
+            } else if (requestScope.sendIdentity) {
                 requestIdentity.userAgent
             } else {
                 requestIdentity.crossOriginUserAgent
             }
         )
         if (requestScope.sendIdentity) {
-            put("X-iDrug-Capabilities", "full-profiles-v1")
+            if (!incyFormat) put("X-iDrug-Capabilities", "full-profiles-v1")
             requestIdentity.hwid?.let { put("X-Hwid", it) }
             requestIdentity.deviceOs?.let { put("X-Device-OS", it) }
             requestIdentity.osVersion?.let { put("X-Ver-OS", it) }
@@ -311,6 +338,22 @@ object SubscriptionFetcher {
             validators.etag?.let { put("If-None-Match", it) }
             validators.lastModified?.let { put("If-Modified-Since", it) }
         }
+    }
+
+    private val packageId = Regex("[A-Za-z][A-Za-z0-9_]*(?:[.][A-Za-z][A-Za-z0-9_]*)+")
+
+    internal fun subscriptionAppExclusions(
+        url: URL, scope: RequestScope, enable: String?, mode: String?, packages: String?
+    ): List<String>? {
+        if (!scope.sendIdentity || !url.protocol.equals("https", true) ||
+            !url.host.equals("idrug.pw", true) || effectivePort(url) != 443 ||
+            url.userInfo != null || !url.path.startsWith("/api/v1/")) return null
+        if (enable != "1" || !mode.equals("bypass", true) || packages == null) return null
+        if (packages.isBlank()) return emptyList()
+        if (packages.length > 8192) return null
+        val ids = packages.split(',').map(String::trim)
+        if (ids.size > 256 || ids.any { it.length > 255 || !packageId.matches(it) }) return null
+        return ids.distinct().sorted()
     }
 
     internal fun sameOrigin(first: URL, second: URL): Boolean =

@@ -419,8 +419,8 @@
     <string name="settings_proxy_mode">Маршрутизация сайтов</string>
     <string name="settings_proxy_rule">Умная маршрутизация</string>
     <string name="settings_proxy_rule_support">Заблокированные ресурсы идут через VPN, остальной трафик — напрямую.</string>
-    <string name="settings_proxy_smart_managed_title">Управляется Smart-локацией</string>
-    <string name="settings_proxy_smart_managed">Эта локация управляет маршрутами сайтов на сервере. Выбор для остальных локаций сохранён ниже.</string>
+    <string name="settings_proxy_smart_managed_title">Маршруты сайтов</string>
+    <string name="settings_proxy_smart_managed">Для этого подключения применяются правила маршрутизации из профиля.</string>
     <string name="settings_back_to_profile">Вернуться в профиль</string>
     <string name="settings_push">Уведомления аккаунта</string>
     <string name="settings_push_support">Важные сообщения об аккаунте, оплате и подписке. Включены по умолчанию; можно отключить.</string>
@@ -444,4 +444,11 @@
     <string name="vpn_notification_connecting">Подключение…</string>
     <string name="push_notification_default_title">Обновление аккаунта</string>
     <string name="full_profile_managed">Этот профиль содержит правила подписки и автовыбор. Для изменения обновите подписку.</string>
+    <string name="routing_profile_rules">Из подписки</string>
+    <string name="routing_show_system">Показать системные приложения</string>
+    <string name="configuration_probe_network_unavailable">Android не предоставил сеть Wi-Fi или мобильную сеть для проверки задержки.</string>
+    <string name="routing_excluded_subscription">Исключено · Из подписки</string>
+    <string name="routing_excluded_manual">Исключено · Вручную</string>
+    <string name="routing_mode_subscription">По подписке</string>
+    <string name="routing_mode_subscription_support">Отмеченные приложения работают вне VPN. Исключения из подписки включены по умолчанию. Изменения сохраняются автоматически.</string>
 </resources>

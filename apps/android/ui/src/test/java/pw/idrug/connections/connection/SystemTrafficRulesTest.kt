@@ -16,6 +16,6 @@ class SystemTrafficRulesTest {
         assertFalse(defaults.muxEnabled)
         assertFalse(defaults.xudpEnabled)
         assertTrue(defaults.dnsHijack)
-        assertTrue(defaults.ipv6Enabled)
+        assertFalse(SystemTrafficRule.entries.any { it.preferenceKey == "ipv6DnsEnabled" })
     }
 }

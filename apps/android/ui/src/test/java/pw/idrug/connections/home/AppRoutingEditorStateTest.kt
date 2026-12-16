@@ -9,6 +9,27 @@ import pw.idrug.connections.connection.AppRoutingSettings
 
 class AppRoutingEditorStateTest {
     @Test
+    fun `upgrading old reversed checkboxes restores defaults automatically and new opt-ins survive reload`() {
+        val defaults = (1..6).map { "com.default.app$it" }
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val oldJson = """{"mode":"subscription","keepInVpn":[${defaults.joinToString(",") { "\"" + it + "\"" }}],"extraExclusions":["com.custom"]}"""
+        val old = json.decodeFromString(AppRoutingSettings.serializer(), oldJson)
+        val effective = pw.idrug.connections.connection.resolveAppRouting(old, defaults)
+        assertEquals(defaults + "com.custom", effective.selectedApplications)
+        val editor = initialRoutingEditorState("global", "Apps", effective, emptyList())
+            .copy(subscriptionPackages = defaults.toSet())
+        assertEquals(ExclusionSource.SUBSCRIPTION, editor.exclusionSource(defaults.first()))
+        assertEquals(ExclusionSource.MANUAL, editor.exclusionSource("com.custom"))
+        val edited = editor.togglePackage(defaults.first())
+        val saved = effective.copy(keepInVpn = edited.keepInVpn.toList(), selectedApplications = emptyList())
+        val updated = json.decodeFromString(AppRoutingSettings.serializer(), json.encodeToString(AppRoutingSettings.serializer(), saved))
+        val after = pw.idrug.connections.connection.resolveAppRouting(updated, defaults + "com.new")
+        assertFalse(defaults.first() in after.selectedApplications)
+        assertTrue("com.custom" in after.selectedApplications)
+        assertTrue("com.new" in after.selectedApplications)
+    }
+
+    @Test
     fun `route change starts with destination settings instead of previous frame`() {
         val cachedApps = listOf(
             InstalledAppModel("com.example.alpha", "Alpha", null),

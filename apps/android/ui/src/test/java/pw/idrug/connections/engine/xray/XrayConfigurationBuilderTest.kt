@@ -130,9 +130,9 @@ class XrayConfigurationBuilderTest {
             .getValue("streamSettings").jsonObject
             .getValue("sockopt").jsonObject
 
-        assertEquals(30, sockopt["tcpKeepAliveIdle"]!!.jsonPrimitive.content.toInt())
-        assertEquals(10, sockopt["tcpKeepAliveInterval"]!!.jsonPrimitive.content.toInt())
-        assertEquals(12_000, sockopt["tcpUserTimeout"]!!.jsonPrimitive.content.toInt())
+        assertEquals(120, sockopt["tcpKeepAliveIdle"]!!.jsonPrimitive.content.toInt())
+        assertEquals(30, sockopt["tcpKeepAliveInterval"]!!.jsonPrimitive.content.toInt())
+        assertEquals(20_000, sockopt["tcpUserTimeout"]!!.jsonPrimitive.content.toInt())
     }
 
     @Test
@@ -148,7 +148,7 @@ class XrayConfigurationBuilderTest {
             .getValue("sockopt").jsonObject
 
         assertEquals(25_000, sockopt["tcpUserTimeout"]!!.jsonPrimitive.content.toInt())
-        assertEquals(30, sockopt["tcpKeepAliveIdle"]!!.jsonPrimitive.content.toInt())
+        assertEquals(120, sockopt["tcpKeepAliveIdle"]!!.jsonPrimitive.content.toInt())
     }
 
     @Test

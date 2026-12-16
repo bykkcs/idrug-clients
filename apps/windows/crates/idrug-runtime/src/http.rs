@@ -50,13 +50,46 @@ pub trait Transport: Send + Sync {
     fn execute(&self, request: Request) -> Reply<'_>;
 }
 
+#[cfg(windows)]
+struct Ipv4Resolver;
+
+#[cfg(windows)]
+impl reqwest::dns::Resolve for Ipv4Resolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addresses = tokio::task::spawn_blocking(move || {
+                crate::connection::windows_network::endpoint_v4(host)
+            })
+            .await?;
+            if addresses.is_empty() {
+                return Err(std::io::Error::other("No IPv4 address").into());
+            }
+            Ok(Box::new(
+                addresses
+                    .into_iter()
+                    .map(|ip| std::net::SocketAddr::new(ip, 0)),
+            ) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    #[cfg(windows)]
+    let builder = builder
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+        .dns_resolver(std::sync::Arc::new(Ipv4Resolver));
+    builder
+}
+
 pub struct HttpsTransport {
     client: reqwest::Client,
 }
 impl HttpsTransport {
     pub fn new() -> Result<Self, HttpError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = reqwest::Client::builder()
+        let client = client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
             .no_proxy()

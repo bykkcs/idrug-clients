@@ -18,6 +18,13 @@ import pw.idrug.connections.storage.IDrugPreferences
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -54,7 +61,7 @@ internal fun AppRoutingSettings.toApplicationRoutingSelection(): ApplicationRout
             allowed = selectedApplications,
             disallowed = emptyList()
         )
-        AppRoutingMode.EXCEPT_SELECTED -> ApplicationRoutingSelection(
+        AppRoutingMode.SUBSCRIPTION, AppRoutingMode.EXCEPT_SELECTED -> ApplicationRoutingSelection(
             allowed = emptyList(),
             disallowed = selectedApplications
         )
@@ -146,9 +153,6 @@ class ConnectionController(
     val lastError: String?
         get() = synchronized(lock) { (vpnService ?: IDrugVpnService.liveInstance)?.lastError ?: cachedLastError }
 
-    val isFailoverHolding: Boolean
-        get() = synchronized(lock) { (vpnService ?: IDrugVpnService.liveInstance)?.failoverHolding == true }
-
     /** Cached service facts only: UI observation performs no connectivity calls. */
     val recoverySnapshot: ConnectionRecoverySnapshot
         get() = synchronized(lock) {
@@ -156,21 +160,10 @@ class ConnectionController(
                 ?: ConnectionRecoverySnapshot()
         }
 
-    val automaticTargetConfigurationId: UUID?
-        get() = synchronized(lock) { (vpnService ?: IDrugVpnService.liveInstance)?.automaticTargetConfigurationId }
-
-    val isAutomaticallyReconnecting: Boolean
-        get() = synchronized(lock) {
-            val service = vpnService ?: IDrugVpnService.liveInstance
-            service?.automaticFailoverChecking == true || service?.failoverHolding == true
-        }
-
     fun state(): ConnectionState = synchronized(lock) {
         val service = vpnService ?: IDrugVpnService.liveInstance
         val observed = observedConnectionState(service?.lifecycleState,
             pendingConnectCommand != null, detachedState)
-        if (service?.failoverHolding == true ||
-            (service?.automaticFailoverChecking == true && observed == ConnectionState.CONNECTED)) return ConnectionState.CONNECTING
         if (observed == ConnectionState.DISCONNECTED && service?.lastError != null) ConnectionState.ERROR else observed
     }
 
@@ -199,46 +192,7 @@ class ConnectionController(
         }
     }
 
-    /** Only enqueue under the controller lock. Network I/O never holds this lock. */
-    internal fun switchAutomatically(
-        expectedRevision: Long,
-        service: IDrugVpnService,
-        expectedRequest: Long,
-        profileName: String,
-        configuration: ProxyConfiguration
-    ): Long? = synchronized(lock) {
-        if (commandGeneration != expectedRevision || pendingConnectCommand != null ||
-            IDrugVpnService.liveInstance !== service || service.failoverToken() != expectedRequest) return null
-        if (!pw.idrug.connections.play.PlayTunnelPolicy.accepts(configuration)) return null
-        if (profileStore.isConnectionBlocked(profileName)) return null
-        if (!pw.idrug.connections.play.PlayConsentStore.accepted(context)) return null
-        if (!applyEffectiveRoutingMode(configuration, expectedRevision)) return null
-        val prepared = prepareConfiguration(configuration)
-        service.switchAutomatically(expectedRequest, prepared)?.also {
-            profileStore.runningProfileName = profileName
-            profileStore.lastProfileName = profileName
-            notifyControllerStateChanged()
-        }
-    }
-
-    internal fun confirmAutomaticConnection(
-        expectedRevision: Long,
-        service: IDrugVpnService,
-        request: Long,
-        profileName: String? = null,
-        configuration: ProxyConfiguration? = null
-    ): Boolean = synchronized(lock) {
-        if (commandGeneration != expectedRevision || pendingConnectCommand != null ||
-            IDrugVpnService.liveInstance !== service || service.failoverToken() != request) return false
-        if (profileName != null && configuration != null) {
-            profileStore.selectProfile(profileName, configuration)
-            profileStore.lastProfileName = profileName
-        }
-        service.confirmAutomaticConnection(request)
-        true
-    }
-
-    fun connect(
+    suspend fun connect(
         profileName: String,
         configuration: ProxyConfiguration,
         routing: AppRoutingSettings,
@@ -254,7 +208,7 @@ class ConnectionController(
             context.getString(pw.idrug.connections.R.string.play_encrypted_tunnel_required)
         }
         pw.idrug.connections.engine.data.network.ConfigurationProbeClient.cancelBeforeConnection()
-        kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.Main.immediate) {
+        withContext(Dispatchers.Main.immediate) {
             pw.idrug.connections.Application.getLatencyTestCoordinator().cancelAll()
         }
         val controllerCommand = synchronized(lock) {
@@ -263,6 +217,16 @@ class ConnectionController(
         }
         try {
             return connectCommand(controllerCommand, profileName, configuration, routing)
+        } catch (cancelled: CancellationException) {
+            // A cancelled caller no longer owns a START waiter. Stop only its
+            // generation, and finish bounded cleanup even though it is cancelled.
+            // A newer START/STOP supersedes this request and keeps its own binding.
+            withContext(NonCancellable) {
+                requestDisconnectIfCurrent(controllerCommand)?.let { request ->
+                    if (waitUntilStopped(request)) releaseStoppedBinding(request)
+                }
+            }
+            throw cancelled
         } catch (failure: Exception) {
             synchronized(lock) {
                 val activeService = vpnService ?: IDrugVpnService.liveInstance
@@ -297,7 +261,7 @@ class ConnectionController(
         }
     }
 
-    private fun connectCommand(
+    private suspend fun connectCommand(
         controllerCommand: Long,
         profileName: String,
         configuration: ProxyConfiguration,
@@ -401,11 +365,19 @@ class ConnectionController(
             val stopRequest = requestDisconnectIfCurrent(controllerCommand)
             if (stopRequest != null) {
                 val stopped = waitUntilStopped(stopRequest)
-                if (stopped) releaseStoppedBinding(stopRequest)
+                if (stopped) {
+                    releaseStoppedBinding(stopRequest)
+                    synchronized(lock) {
+                        if (commandGeneration == stopRequest.generation) {
+                            cachedLastError = error
+                            detachedState = ConnectionState.ERROR
+                        }
+                    }
+                }
             }
             throw IllegalStateException(error)
         }
-        // An accepted offline start remains CONNECTING. Release this blocking
+        // An accepted offline start remains CONNECTING. Release this suspended
         // waiter instead of sending STOP after 40s; the Service owns the pending
         // command until its physical-network callback or an explicit STOP.
         val observedState = state()
@@ -415,7 +387,7 @@ class ConnectionController(
         return observedState
     }
 
-    fun disconnect(): ConnectionState {
+    suspend fun disconnect(): ConnectionState {
         return awaitDisconnect(requestDisconnect())
     }
 
@@ -440,7 +412,7 @@ class ConnectionController(
     }
 
     /** Waits for native/TUN ownership to end before clearing profile state and unbinding. */
-    fun awaitDisconnect(request: DisconnectRequest): ConnectionState {
+    suspend fun awaitDisconnect(request: DisconnectRequest): ConnectionState {
         val stopped = waitUntilStopped(request)
         if (!stopped) {
             if (!isCurrentCommand(request.generation)) return state()
@@ -723,7 +695,7 @@ class ConnectionController(
     private fun isCurrentCommand(command: Long): Boolean =
         synchronized(lock) { commandGeneration == command }
 
-    private fun waitForStartAcknowledgement(
+    private suspend fun waitForStartAcknowledgement(
         expectedConfigurationId: UUID,
         expectedNonce: Long,
         controllerCommand: Long
@@ -731,6 +703,7 @@ class ConnectionController(
         val deadline = SystemClock.elapsedRealtime() + TimeUnit.SECONDS.toMillis(40)
         var requestWasAccepted = false
         while (true) {
+            currentCoroutineContext().ensureActive()
             val service = synchronized(lock) { vpnService ?: IDrugVpnService.liveInstance }
             val observedNonce = IDrugVpnService.observedRequestedConnectionNonce()
             if (observedNonce == expectedNonce) requestWasAccepted = true
@@ -753,27 +726,28 @@ class ConnectionController(
                 deadlineReached = SystemClock.elapsedRealtime() >= deadline
             )
             if (decision != ConnectionStartWaitDecision.WAIT) return decision
-            Thread.sleep(100)
+            delay(100)
         }
     }
 
-    private fun waitUntilStopped(request: DisconnectRequest): Boolean {
+    private suspend fun waitUntilStopped(request: DisconnectRequest): Boolean {
         val deadline = SystemClock.elapsedRealtime() + TimeUnit.SECONDS.toMillis(12)
         while (SystemClock.elapsedRealtime() < deadline) {
+            currentCoroutineContext().ensureActive()
             if (!isCurrentCommand(request.generation)) return false
             val (service, currentBindingState) = synchronized(lock) {
                 (vpnService ?: IDrugVpnService.liveInstance) to bindingState
             }
             if (service == null) {
                 if (currentBindingState == BindingState.UNBOUND) return true
-                Thread.sleep(100)
+                delay(100)
                 continue
             }
             val observedState = service.lifecycleState
             if (observedState == IDrugVpnService.LifecycleState.IDLE &&
                 !service.hasActiveResources
             ) return true
-            Thread.sleep(100)
+            delay(100)
         }
         return false
     }

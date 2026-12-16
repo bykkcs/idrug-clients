@@ -4,7 +4,7 @@
 //! never fabricates healthy evidence, nor prevents a fresh TUN HTTPS check when
 //! a TTL-valid DNS answer (or the same diagnostic resolver over TCP) is usable.
 use super::{
-    plan::{Plan, TUN_V4},
+    plan::{Plan, TUN_DNS_PRIMARY, TUN_DNS_SECONDARY, TUN_V4},
     ConnectionError, Result,
 };
 use serde::Serialize;
@@ -21,7 +21,7 @@ use tokio::{
 const TIMEOUT: Duration = Duration::from_secs(3);
 const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 const DNS_TCP_TIMEOUT: Duration = Duration::from_secs(2);
-const DNS_RETRY_AFTER: Duration = Duration::from_secs(1);
+const DNS_RETRY_AFTER: Duration = Duration::from_millis(300);
 const MONITOR_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_CACHE_TTL: Duration = Duration::from_secs(300);
 const TARGETS: [&str; 2] = ["www.gstatic.com", "cp.cloudflare.com"];
@@ -61,6 +61,11 @@ impl MonitoringReport {
     /// A successful loopback SOCKS check alone is deliberately insufficient.
     pub fn fresh_tun_working(&self) -> bool {
         self.evidence.adapter && self.evidence.route && self.evidence.https_v4
+    }
+    pub fn local_check_failed(&self) -> bool {
+        self.failures
+            .iter()
+            .any(|f| matches!(f.stage, "adapter_route" | "broker_ping"))
     }
     pub fn error(&self) -> Option<ConnectionError> {
         self.failures.first().map(|failure| failure.error)
@@ -107,7 +112,7 @@ impl Monitor {
         let (https, udp, mut report) = tokio::join!(
             measured("proxy_https", proxy(plan)),
             measured("proxy_dns_udp", socks_udp(plan)),
-            self.tun_report(),
+            self.tun_report(plan.policy.split_mode == super::plan::SplitMode::Only),
         );
         report.evidence.proxy_https = https.is_ok();
         if let Err(error) = https {
@@ -118,11 +123,11 @@ impl Monitor {
         }
         report
     }
-    async fn tun_report(&mut self) -> MonitoringReport {
+    async fn tun_report(&mut self, only: bool) -> MonitoringReport {
         let mut report = MonitoringReport::default();
         // The future borrows the report. Cancellation drops only unfinished work;
         // stage evidence already collected remains available to the actor.
-        if tokio::time::timeout(MONITOR_TIMEOUT, self.check_tun(&mut report))
+        if tokio::time::timeout(MONITOR_TIMEOUT, self.check_tun(&mut report, only))
             .await
             .is_err()
         {
@@ -130,8 +135,8 @@ impl Monitor {
         }
         report
     }
-    async fn check_tun(&mut self, report: &mut MonitoringReport) {
-        match measured("adapter_route", platform_route()).await {
+    async fn check_tun(&mut self, report: &mut MonitoringReport, only: bool) {
+        match measured("adapter_route", platform_route(only)).await {
             Ok((adapter, route)) => {
                 report.evidence.adapter = adapter;
                 report.evidence.route = route;
@@ -150,9 +155,48 @@ impl Monitor {
             report.fail("adapter_route", ConnectionError::Probe);
             return;
         };
+        let mut primary_report = MonitoringReport::default();
+        let primary = async {
+            self.check_primary_target(source, &mut primary_report).await;
+            primary_report.evidence.dns_udp_v4 && primary_report.evidence.https_v4
+        };
+        // Some networks impair one connectivity-check site. Require a complete
+        // DNS + HTTPS exchange on the same TUN source for the alternative too.
+        let alternate = async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let host = TARGETS[1];
+            let Ok(answer) = measured(
+                "tun_alternate_dns",
+                dns_bound(source, TUN_DNS_SECONDARY, host, 1),
+            )
+            .await
+            else {
+                return false;
+            };
+            measured(
+                "tun_alternate_https",
+                bound_https(source, host, &answer.ips),
+            )
+            .await
+            .is_ok()
+        };
+        if either_target(primary, alternate).await {
+            report.evidence.dns_udp_v4 = true;
+            report.evidence.https_v4 = true;
+        } else {
+            report.evidence.dns_udp_v4 = primary_report.evidence.dns_udp_v4;
+            report.evidence.https_v4 = primary_report.evidence.https_v4;
+            report.failures.extend(primary_report.failures);
+        }
+    }
+
+    async fn check_primary_target(&mut self, source: IpAddr, report: &mut MonitoringReport) {
         if let Some(ips) = self.cached_addresses() {
             let (dns, https) = tokio::join!(
-                measured("tun_dns_udp_v4", dns_bound(source, DNS_HOST, 1)),
+                measured(
+                    "tun_dns_udp_v4",
+                    dns_bound(source, TUN_DNS_PRIMARY, DNS_HOST, 1)
+                ),
                 measured("tun_https_v4", bound_https(source, DNS_HOST, &ips)),
             );
             match dns {
@@ -168,7 +212,12 @@ impl Monitor {
             }
             return;
         }
-        let answer = match measured("tun_dns_udp_v4", dns_bound(source, DNS_HOST, 1)).await {
+        let answer = match measured(
+            "tun_dns_udp_v4",
+            dns_bound(source, TUN_DNS_PRIMARY, DNS_HOST, 1),
+        )
+        .await
+        {
             Ok(answer) => {
                 report.evidence.dns_udp_v4 = true;
                 answer
@@ -195,29 +244,77 @@ impl Monitor {
     }
 }
 
+async fn either_target(
+    primary: impl std::future::Future<Output = bool>,
+    alternate: impl std::future::Future<Output = bool>,
+) -> bool {
+    tokio::pin!(primary, alternate);
+    tokio::select! {
+        ok = &mut primary => ok || alternate.await,
+        ok = &mut alternate => ok || primary.await,
+    }
+}
+
 pub(crate) async fn proxy(plan: &Plan) -> Result<()> {
     let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{}", plan.probe_port))
         .map_err(|_| ConnectionError::Probe)?
         .basic_auth(&plan.auth.username, &plan.auth.password);
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .no_proxy()
         .proxy(proxy)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(TIMEOUT)
         .build()
         .map_err(|_| ConnectionError::Probe)?;
-    for host in TARGETS {
-        if let Ok(response) = client
-            .get(format!("https://{host}/generate_204"))
-            .send()
-            .await
-        {
-            if response.status() == 204 && response.content_length().unwrap_or(0) == 0 {
-                return Ok(());
-            }
-        }
+    let first = proxy_https_target(&client, TARGETS[0]);
+    let second = proxy_https_target(&client, TARGETS[1]);
+    let ok = either_target(first, second).await;
+    ok.then_some(()).ok_or(ConnectionError::ProxyUnavailable)
+}
+
+async fn proxy_https_target(client: &reqwest::Client, host: &str) -> bool {
+    client
+        .get(format!("https://{host}/generate_204"))
+        .send()
+        .await
+        .is_ok_and(|response| {
+            response.status() == 204 && response.content_length().unwrap_or(0) == 0
+        })
+}
+
+pub(super) async fn authenticate(
+    tcp: &mut TcpStream,
+    username: &str,
+    password: &str,
+) -> Result<()> {
+    if username.len() > 255 || password.len() > 255 {
+        return Err(ConnectionError::Probe);
     }
-    Err(ConnectionError::ProxyUnavailable)
+    tcp.set_nodelay(true).map_err(|_| ConnectionError::Probe)?;
+    tcp.write_all(&[5, 1, 2])
+        .await
+        .map_err(|_| ConnectionError::Probe)?;
+    let mut header = [0; 2];
+    tcp.read_exact(&mut header)
+        .await
+        .map_err(|_| ConnectionError::Probe)?;
+    if header != [5, 2] {
+        return Err(ConnectionError::Probe);
+    }
+    let mut auth = zeroize::Zeroizing::new(vec![1, username.len() as u8]);
+    auth.extend(username.as_bytes());
+    auth.push(password.len() as u8);
+    auth.extend(password.as_bytes());
+    tcp.write_all(&auth)
+        .await
+        .map_err(|_| ConnectionError::Probe)?;
+    tcp.read_exact(&mut header)
+        .await
+        .map_err(|_| ConnectionError::Probe)?;
+    if header != [1, 0] {
+        return Err(ConnectionError::Probe);
+    }
+    Ok(())
 }
 
 pub(crate) async fn socks_udp(plan: &Plan) -> Result<()> {
@@ -232,29 +329,7 @@ async fn socks_udp_at(port: u16, username: &str, password: &str) -> Result<()> {
         let mut tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
             .map_err(|_| ConnectionError::Probe)?;
-        tcp.write_all(&[5, 1, 2])
-            .await
-            .map_err(|_| ConnectionError::Probe)?;
-        let mut header = [0; 2];
-        tcp.read_exact(&mut header)
-            .await
-            .map_err(|_| ConnectionError::Probe)?;
-        if header != [5, 2] {
-            return Err(ConnectionError::Probe);
-        }
-        let mut auth = vec![1, username.len() as u8];
-        auth.extend(username.as_bytes());
-        auth.push(password.len() as u8);
-        auth.extend(password.as_bytes());
-        tcp.write_all(&auth)
-            .await
-            .map_err(|_| ConnectionError::Probe)?;
-        tcp.read_exact(&mut header)
-            .await
-            .map_err(|_| ConnectionError::Probe)?;
-        if header != [1, 0] {
-            return Err(ConnectionError::Probe);
-        }
+        authenticate(&mut tcp, username, password).await?;
         tcp.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
             .await
             .map_err(|_| ConnectionError::Probe)?;
@@ -312,7 +387,7 @@ async fn socks_udp_at(port: u16, username: &str, password: &str) -> Result<()> {
 
 pub(crate) async fn tun() -> Result<Evidence> {
     let mut monitor = Monitor::default();
-    let mut report = monitor.tun_report().await;
+    let mut report = monitor.tun_report(false).await;
     // Compatibility for this standalone strict TUN helper: its own HTTPS probe
     // traverses the configured TUN path. Main monitoring records SOCKS separately.
     report.evidence.proxy_https = report.evidence.https_v4;
@@ -330,7 +405,7 @@ async fn bound_https(source: IpAddr, host: &str, ips: &[IpAddr]) -> Result<()> {
         .iter()
         .map(|ip| SocketAddr::new(*ip, 443))
         .collect::<Vec<_>>();
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .no_proxy()
         .local_address(source)
         .resolve_to_addrs(host, &addresses)
@@ -348,14 +423,14 @@ async fn bound_https(source: IpAddr, host: &str, ips: &[IpAddr]) -> Result<()> {
     }
     Ok(())
 }
-async fn dns_bound(source: IpAddr, host: &str, kind: u16) -> Result<DnsAnswer> {
+async fn dns_bound(source: IpAddr, resolver: Ipv4Addr, host: &str, kind: u16) -> Result<DnsAnswer> {
     let deadline = Instant::now() + DNS_TIMEOUT;
     tokio::time::timeout_at(deadline, async {
         let socket = UdpSocket::bind(SocketAddr::new(source, 0))
             .await
             .map_err(|_| ConnectionError::TunUnavailable)?;
         socket
-            .connect((Ipv4Addr::new(1, 1, 1, 1), 53))
+            .connect((resolver, 53))
             .await
             .map_err(|_| ConnectionError::Probe)?;
         let (id, packet) = dns_query(host, kind)?;
@@ -649,9 +724,9 @@ fn dns_answers(bytes: &[u8], id: u16, host: &str, kind: u16) -> Result<DnsAnswer
     Err(ConnectionError::Probe)
 }
 #[cfg(windows)]
-async fn platform_route() -> Result<(bool, bool)> {
+async fn platform_route(_only: bool) -> Result<(bool, bool)> {
     let started = std::time::Instant::now();
-    let result = super::windows_network::verify();
+    let result = super::windows_network::verify_mode(_only);
     crate::diagnostics::event(
         if result.is_ok() { "info" } else { "warn" },
         "probe",
@@ -661,7 +736,7 @@ async fn platform_route() -> Result<(bool, bool)> {
     result
 }
 #[cfg(not(windows))]
-async fn platform_route() -> Result<(bool, bool)> {
+async fn platform_route(_only: bool) -> Result<(bool, bool)> {
     Err(ConnectionError::WindowsRequired)
 }
 
@@ -691,6 +766,17 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
+    #[tokio::test]
+    async fn healthy_alternate_does_not_wait_for_a_stalled_site() {
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            either_target(std::future::pending(), async { true }),
+        )
+        .await;
+        assert!(result.unwrap());
+        assert!(!either_target(async { false }, async { false }).await);
+        assert!(either_target(async { false }, async { true }).await);
+    }
     fn a_record(owner: &[u8], ttl: u32, ip: [u8; 4]) -> Vec<u8> {
         let mut result = owner.to_vec();
         result.extend([0, 1, 0, 1]);

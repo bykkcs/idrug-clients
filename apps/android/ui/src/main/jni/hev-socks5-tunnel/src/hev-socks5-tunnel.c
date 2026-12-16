@@ -58,10 +58,20 @@ static int tun_fd_local;
 static int session_count;
 static int event_fds[2] = { -1, -1 };
 
-static size_t stat_tx_packets;
-static size_t stat_rx_packets;
-static size_t stat_tx_bytes;
-static size_t stat_rx_bytes;
+/* JNI may sample counters concurrently with the only writer (the HEV event
+ * loop). Each value is independent. Relaxed loads/stores avoid a data race
+ * without a locked read-modify-write on every packet. */
+static atomic_size_t stat_tx_packets;
+static atomic_size_t stat_rx_packets;
+static atomic_size_t stat_tx_bytes;
+static atomic_size_t stat_rx_bytes;
+
+static inline void
+stat_add (atomic_size_t *counter, size_t delta)
+{
+    size_t value = atomic_load_explicit (counter, memory_order_relaxed);
+    atomic_store_explicit (counter, value + delta, memory_order_relaxed);
+}
 
 static struct netif *netif;
 static struct tcp_pcb *tcp;
@@ -183,12 +193,18 @@ lwip_nd6_pending (void)
 }
 #endif
 
+/* The timer task supplies its tick time. Packet and session callbacks
+ * sample the clock once only if at least one deadline needs arming. */
+#define LWIP_TIMER_UNSAMPLED UINT64_MAX
+
 /* All callers run on HEV's event loop with the lwIP mutex held. Session
  * counts omit half-open and TIME_WAIT PCBs, so query the stack itself. */
 static void
 lwip_timer_update (uint64_t now)
 {
-    if (!tcp_active_pcbs || !READ_ONCE (run))
+    const int running = READ_ONCE (run);
+
+    if (!tcp_active_pcbs || !running)
         tcp_fast_active = 0;
     int pending[] = {
         tcp_fast_active,
@@ -209,10 +225,14 @@ lwip_timer_update (uint64_t now)
     for (i = 0; i < sizeof (deadlines) / sizeof (deadlines[0]); i++) {
         LwipDeadline *d = &deadlines[i];
 
-        if ((!READ_ONCE (run) || !pending[i]) && d->due) {
+        if (!running || !pending[i]) {
+            if (!d->due)
+                continue;
             d->due = 0;
             changed = 1;
-        } else if (READ_ONCE (run) && pending[i] && !d->due) {
+        } else if (!d->due) {
+            if (now == LWIP_TIMER_UNSAMPLED)
+                now = lwip_timer_now ();
             /* tcp_tmr starts its slow phase on the first fast tick. Preserve
              * that initial 250ms phase, then use the normal 500ms cadence. */
             d->due = now + (d->callback == lwip_tcp_slow_timer
@@ -233,7 +253,7 @@ hev_socks5_tunnel_check_tcp_timer (struct tcp_pcb *pcb)
     if (pcb && !tcp_fast_active &&
         ((pcb->flags & (TF_ACK_DELAY | TF_CLOSEPEND)) || pcb->refused_data)) {
         tcp_fast_active = 1;
-        lwip_timer_update (lwip_timer_now ());
+        lwip_timer_update (LWIP_TIMER_UNSAMPLED);
     }
 }
 
@@ -258,8 +278,8 @@ netif_output_handler (struct netif *netif, struct pbuf *p)
         return ERR_IF;
     }
 
-    stat_rx_packets++;
-    stat_rx_bytes += s;
+    stat_add (&stat_rx_packets, 1);
+    stat_add (&stat_rx_bytes, s);
 
     return ERR_OK;
 }
@@ -325,7 +345,7 @@ hev_socks5_session_task_entry (void *data)
     hev_socks5_tunnel_delete_session (hev_socks5_session_get_node (s));
     hev_object_unref (HEV_OBJECT (s));
     hev_task_mutex_lock (&mutex);
-    lwip_timer_update (lwip_timer_now ());
+    lwip_timer_update (LWIP_TIMER_UNSAMPLED);
     hev_task_mutex_unlock (&mutex);
 }
 
@@ -502,8 +522,8 @@ lwip_io_task_entry (void *data)
         }
         retry_ms = 10;
 
-        stat_tx_packets++;
-        stat_tx_bytes += buf->tot_len;
+        stat_add (&stat_tx_packets, 1);
+        stat_add (&stat_tx_bytes, buf->tot_len);
 
         hev_task_mutex_lock (&mutex);
         if (netif->input (buf, netif) != ERR_OK)
@@ -511,7 +531,7 @@ lwip_io_task_entry (void *data)
         /* Conservatively give new TCP input one fast tick. The callback
          * disarms itself once ACK/FIN/refused-data work has drained. */
         tcp_fast_active = tcp_active_pcbs != NULL;
-        lwip_timer_update (lwip_timer_now ());
+        lwip_timer_update (LWIP_TIMER_UNSAMPLED);
         hev_task_mutex_unlock (&mutex);
     }
 
@@ -902,10 +922,10 @@ retry:
     gateway_fini ();
     tunnel_fini ();
 
-    stat_tx_packets = 0;
-    stat_rx_packets = 0;
-    stat_tx_bytes = 0;
-    stat_rx_bytes = 0;
+    atomic_store_explicit (&stat_tx_packets, 0, memory_order_relaxed);
+    atomic_store_explicit (&stat_rx_packets, 0, memory_order_relaxed);
+    atomic_store_explicit (&stat_tx_bytes, 0, memory_order_relaxed);
+    atomic_store_explicit (&stat_rx_bytes, 0, memory_order_relaxed);
 }
 
 int
@@ -971,14 +991,14 @@ hev_socks5_tunnel_stats (size_t *tx_packets, size_t *tx_bytes,
     LOG_D ("socks5 tunnel stats");
 
     if (tx_packets)
-        *tx_packets = stat_tx_packets;
+        *tx_packets = atomic_load_explicit (&stat_tx_packets, memory_order_relaxed);
 
     if (tx_bytes)
-        *tx_bytes = stat_tx_bytes;
+        *tx_bytes = atomic_load_explicit (&stat_tx_bytes, memory_order_relaxed);
 
     if (rx_packets)
-        *rx_packets = stat_rx_packets;
+        *rx_packets = atomic_load_explicit (&stat_rx_packets, memory_order_relaxed);
 
     if (rx_bytes)
-        *rx_bytes = stat_rx_bytes;
+        *rx_bytes = atomic_load_explicit (&stat_rx_bytes, memory_order_relaxed);
 }

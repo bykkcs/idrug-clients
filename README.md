@@ -1,6 +1,6 @@
 # iDRUG Connections
 
-Нативные VPN-клиенты iDRUG для Android, Windows и macOS в одном приватном репозитории.
+Нативные VPN-клиенты iDRUG для Android, Windows, macOS и iOS в одном приватном репозитории.
 Общий продукт, отдельные платформенные приложения и единые правила разработки.
 
 | Приложение | Технологии | Исходники | Сборка | Выпуск |
@@ -8,6 +8,7 @@
 | Android | Kotlin · Jetpack Compose | [apps/android](apps/android) | [Инструкция](apps/android/docs/BUILD.md) | [Проверки](apps/android/docs/RELEASE.md) |
 | Windows | Rust · Iced | [apps/windows](apps/windows) | [Инструкция](apps/windows/docs/BUILD.md) | [Проверки](apps/windows/docs/RELEASE.md) |
 | macOS | Swift · SwiftUI | [apps/macos](apps/macos) | [Инструкция](apps/macos/docs/BUILD.md) | [Проверки](apps/macos/docs/RELEASE.md) |
+| iOS | Swift · SwiftUI · Network Extension | [apps/ios](apps/ios) | [Инструкция](apps/ios/docs/BUILD.md) | [Проверки](apps/ios/docs/RELEASE.md) |
 
 ## Начало работы
 
@@ -24,6 +25,7 @@
 apps/
   android/                 Android-приложение
   windows/                 Windows-приложение
+  ios/                     iPhone и Packet Tunnel
   macos/                   macOS-приложение
   manifest.json            Каталог приложений
 docs/                     Общие правила и карта переноса

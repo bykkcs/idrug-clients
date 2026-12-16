@@ -1,0 +1,33 @@
+name: iOS login compatibility
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/ios-client]
+    paths: ['.github/workflows/ios-login.yml']
+permissions: {}
+jobs:
+  login:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check published sign-in page for native return modes without an account
+        shell: python
+        run: |
+          import re, urllib.request as web, urllib.parse as urls
+          origin='https://idrug.pw'
+          def read(path):
+              url=urls.urljoin(origin,path)
+              assert urls.urlparse(url).netloc=='idrug.pw'
+              return web.urlopen(url,timeout=18).read(8000000).decode('utf-8')
+          html=read('/login')
+          parts=[html]
+          for path in re.findall(r'<script[^>]+src=["\x27]([^"\x27]+)',html):
+              if path.startswith('/') and not path.startswith('//') and '.js' in path:
+                  parts.append(read(path))
+          body='\n'.join(parts)
+          print("Loaded login page and",len(parts)-1,"scripts")
+          for mode in ('127.0.0.1','idrug://','/auth/firebase','/auth/google','signInWithRedirect','signInWithPopup','popup-blocked','redirect_uri','/login?','/auth/desktop'):
+              print('client contract',mode,body.count(mode))
+              for hit in list(re.finditer(re.escape(mode),body))[:3]:
+                  context=body[max(0,hit.start()-155):hit.end()+155]
+                  print('context',re.sub(r'[A-Za-z0-9_=-]{25,}', '[omitted]',context))

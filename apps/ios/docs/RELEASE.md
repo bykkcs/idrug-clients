@@ -1,9 +1,9 @@
 # Приёмка на физическом iPhone (1.0.0)
 
-1. Локально на Mac проверьте публичный сертификат и оба профиля подписи:
-   `python3 verify-signing.py App.mobileprovision Tunnel.mobileprovision Public.cer UDID`
+1. Локально на Mac проверьте публичный сертификат и три профиля подписи
+   `python3 verify-signing.py App.mobileprovision Tunnel.mobileprovision Public.cer UDID --live LiveVPN.mobileprovision`
    Скрипт проверяет сроки, App ID, Team ID, сертификат, устройство и разрешения Network Extension. Не загружайте ключи в GitHub или чат.
-2. Внедрите `GoogleService-Info.plist` через `python3 Scripts/configure.py` и подпишите пакет (например, в Feather или локально на Mac) с сохранением `pw.idrug.connections`, `pw.idrug.connections.PacketTunnel` и entitlement `packet-tunnel-provider` для обоих компонентов. Проверка на Mac: `codesign --verify --deep --strict Payload/iDrug.app`.
+2. Внедрите `GoogleService-Info.plist` через `python3 Scripts/configure.py` и подпишите пакет (например, в Feather или локально на Mac) с сохранением `pw.idrug.connections`, `pw.idrug.connections.PacketTunnel` и entitlement `packet-tunnel-provider` для приложения и PacketTunnel. Для виджета подпишите отдельный идентификатор `pw.idrug.connections.LiveVPN` без VPN entitlement. Проверка на Mac: `codesign --verify --deep --strict Payload/iDrug.app`.
 3. Установите приложение, войдите через Google или браузер (`ASWebAuthenticationSession`) и убедитесь, что загрузились как Smart-локации (`🧠`), так и прямые узлы (`🍏`, AmneziaWG).
 4. Подключите Smart-профиль (`🇪🇺 Лучший для вас`). Проверьте:
    - российские сайты и банки открываются напрямую с российским IP;
@@ -13,3 +13,8 @@
    - выключение и повторное включение VPN через системные **Настройки iOS → VPN** поднимает туннель без открытия приложения.
 5. Переключите Wi-Fi и LTE в обе стороны, включите авиарежим на минуту, заблокируйте экран на 30 минут. Убедитесь в автоматическом восстановлении трафика, отсутствии отчётов Jetsam (память расширения `PacketTunnel` должна держаться значительно ниже 50 MiB) и отсутствии фонового нагрева.
 6. Проверьте экран «Профиль» (устройства, семейный доступ, промокод), чат «Поддержка» и светлую/тёмную системную тему iOS 26 Liquid Glass.
+
+
+7. Проверьте запуск, смену сервера и отключение с открытым приложением. На экране блокировки и в Dynamic Island должен отображаться один таймер без адреса сервера. Если приложение приостановлено, через три минуты без подтверждения виджет помечает данные как устаревшие. После возврата проверьте синхронизацию с системным VPN.
+8. В настройках измерьте память VPN после подключения и под нагрузкой. Значение максимума относится только к сделанным замерам. Для точного пика используйте Instruments на процессе PacketTunnel.
+9. Проверьте QR из фото, домены с поддоменами, режим через VPN и частичные AllowedIPs на IPv4 и IPv6. Настройки сайтов применяются при следующем запуске из приложения.

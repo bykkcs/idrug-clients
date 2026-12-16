@@ -71,6 +71,7 @@ struct Root: View {
 
     @AppStorage("appearance") var appearance = 0
     @AppStorage("dns") var dns = "1.1.1.1"
+    @AppStorage("liveVPN") var liveVPN = true
     @AppStorage("killSwitch") var killSwitch = false
     @AppStorage("analytics") var analytics = false
     @AppStorage("hwid") var hwid = 1
@@ -119,16 +120,22 @@ struct Root: View {
                 client.run { try await client.refresh(token) }
             }
         }
+        .onChange(of: liveVPN) { client.updateLiveStatus(force: true) }
         .task(id: phase) {
             guard phase == .active else { return }
+            client.sync()
             while !Task.isCancelled {
-                if tab == .connection { client.poll() }
                 client.autoRefresh()
-                do {
-                    try await Task.sleep(for: .seconds(client.inactive ? 10 : 2))
-                } catch {
-                    break
-                }
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                client.updateLiveStatus()
+            }
+        }
+        .task(id: phase == .active && tab == .connection && client.status == .connected && !showSupport) {
+            guard phase == .active, tab == .connection, client.status == .connected, !showSupport else { return }
+            while !Task.isCancelled {
+                client.poll()
+                let delay = ProcessInfo.processInfo.isLowPowerModeEnabled ? 5 : 2
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             }
         }
         .sheet(isPresented: $showSupport) { SupportChat() }
@@ -259,6 +266,7 @@ struct Root: View {
         NavigationStack {
             Form {
                 Section {
+                    QRImport(raw: $raw)
                     TextEditor(text: $raw)
                         .font(.callout.monospaced())
                         .frame(minHeight: 148)
@@ -360,6 +368,14 @@ struct Root: View {
             }
 
             Section {
+                NavigationLink {
+                    SiteSettings()
+                } label: {
+                    SettingsLabel(title: "Маршруты сайтов", symbol: "globe", color: .indigo)
+                }
+                Toggle(isOn: $liveVPN) {
+                    SettingsLabel(title: "Live Activity для VPN", symbol: "livephoto", color: .blue)
+                }
                 Menu {
                     Button("Cloudflare · 1.1.1.1") { dns = "1.1.1.1" }
                     Button("Google · 8.8.8.8") { dns = "8.8.8.8" }
@@ -388,7 +404,7 @@ struct Root: View {
             } header: {
                 Text("Сеть и маршрутизация")
             } footer: {
-                Text("Smart-профили автоматически направляют российские сайты напрямую, а зарубежные и заблокированные сервисы — через VPN. Локальная сеть (AirPlay, роутер, принтеры) всегда доступна. Изменения сети применяются при следующем подключении.")
+                Text("Статус VPN доступен на экране блокировки и в Dynamic Island. Правила сайтов действуют для Xray. Изменения сети применяются при следующем подключении.")
             }
 
             Section {
@@ -444,6 +460,13 @@ struct Root: View {
                     SettingsLabel(title: "Чат с поддержкой", symbol: "bubble.left.and.bubble.right.fill", color: .blue)
                 }
 
+                if client.status == .connected {
+                    Button("Измерить память VPN", systemImage: "memorychip") { client.poll(diagnostics: true) }
+                    if let sample = client.memorySample {
+                        Text(sample).font(.body.monospacedDigit())
+                        Text("Максимум среди замеров за сеанс, включая запуск.").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 ShareLink(
                     item: "iDrug Connections iOS 1.0.0 · Xray 26.10.21 · AmneziaWG 3.1.20260814 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)"
                 ) {

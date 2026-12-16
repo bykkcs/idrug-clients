@@ -7,7 +7,7 @@ settings:
     SWIFT_VERSION: "6.0"
     TARGETED_DEVICE_FAMILY: "1"
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "7"
+    CURRENT_PROJECT_VERSION: "8"
     BASE_ID: pw.idrug.connections
     GENERATE_INFOPLIST_FILE: YES
 packages:
@@ -28,6 +28,7 @@ targets:
       path: build/App.plist
       properties:
         CFBundleDisplayName: iDrug Connections
+        NSSupportsLiveActivities: true
         IDrugRelease: "1.0.0"
         CFBundleURLTypes:
           - CFBundleURLName: $(BASE_ID).login
@@ -42,6 +43,7 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
     sources:
       - App
+      - Shared
       - ../macos/Sources/iDrug/Core/Models.swift
       - ../macos/Sources/iDrug/Core/ConfigParser.swift
       - ../macos/Sources/iDrug/Core/SubscriptionParser.swift
@@ -65,11 +67,28 @@ targets:
       - package: Yams
       - target: PacketTunnel
         embed: true
+      - target: LiveVPN
+        embed: true
+  LiveVPN:
+    type: app-extension
+    platform: iOS
+    sources: [LiveVPN, Shared]
+    info:
+      path: build/LiveVPN.plist
+      properties:
+        CFBundleDisplayName: iDrug VPN
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(BASE_ID).LiveVPN
+      APPLICATION_EXTENSION_API_ONLY: YES
+      SKIP_INSTALL: YES
   PacketTunnel:
     type: app-extension
     platform: iOS
     sources:
       - PacketTunnel
+      - Shared/AllowedNetwork.swift
       - App/PrivacyInfo.xcprivacy
     info:
       path: build/Extension.plist
@@ -90,6 +109,7 @@ targets:
       - package: Yams
     sources:
       - Tests
+      - Shared/AllowedNetwork.swift
       - ../android/ui/src/test/resources/full-profile/mixed.json
       - App/Profile.swift
       - App/Direct.swift

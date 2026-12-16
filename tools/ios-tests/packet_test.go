@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/mobilejson"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	"github.com/xtls/xray-core/proxy/tun"
 )
@@ -158,12 +159,10 @@ func TestMobileSmartMemoryBudget(t *testing.T) {
 	debug.SetMemoryLimit(24 << 20)
 
 	for cycle := 1; cycle <= 3; cycle++ {
-		x, err := core.StartInstance("json", payload)
+		x, err := mobilejson.Start(payload)
 		if err != nil {
 			t.Fatalf("cycle %d start failed: %v", cycle, err)
 		}
-		runtime.GC()
-		runtime.GC()
 		debug.FreeOSMemory()
 		var m runtime.MemStats
 		runtime.ReadMemStats(&m)

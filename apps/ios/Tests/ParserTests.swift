@@ -28,7 +28,7 @@ final class CoreTests: XCTestCase {
         let config = Data(#"{"inbounds":[{"protocol":"tun","settings":{"name":"packetFlow","mtu":1400}}],"outbounds":[{"protocol":"blackhole"}],"log":{"loglevel":"none"}}"#.utf8)
         let packet: [UInt8] = [69, 0, 0, 28, 0, 0, 0, 0, 64, 1, 242, 204, 198, 18, 0, 1, 192, 0, 2, 1, 8, 0, 247, 253, 0, 1, 0, 1]
         for cycle in 0..<2 {
-            let code = config.withUnsafeBytes { DrugStart($0.baseAddress, Int32($0.count)) }
+            let code = config.withUnsafeBytes { DrugStart($0.baseAddress, Int32($0.count), 0) }
             XCTAssertEqual(code, 0)
             guard code == 0 else { return }
             defer { DrugStop() }
@@ -180,5 +180,34 @@ final class SecurityValidationTests: XCTestCase {
 
         let extGeo = #"{"outbounds":[{"protocol":"vless","tag":"a"}],"routing":{"rules":[{"domain":["ext:custom.dat:cn"],"outboundTag":"a"}]}}"#
         XCTAssertThrowsError(try Server.parse(Data(extGeo.utf8)))
+    }
+}
+
+final class MobilePolicyTests: XCTestCase {
+    func testAllowedNetworks() {
+        XCTAssertEqual(AllowedNetwork("0.0.0.0/0")?.mask, "0.0.0.0")
+        XCTAssertEqual(AllowedNetwork("192.168.11.44/23")?.address, "192.168.10.0")
+        XCTAssertEqual(AllowedNetwork("128.0.0.0/1")?.mask, "128.0.0.0")
+        XCTAssertEqual(AllowedNetwork("192.0.2.1/32")?.mask, "255.255.255.255")
+        XCTAssertEqual(AllowedNetwork("2001:db8::17/64")?.address, "2001:db8::")
+        XCTAssertEqual(AllowedNetwork("::/0")?.prefix, 0)
+        for invalid in ["::/129", "10.0.0.1/33", "foo/24", "10.0.0.1/-1", "10.0.0.1"] {
+            XCTAssertNil(AllowedNetwork(invalid))
+        }
+    }
+
+    func testSiteRules() throws {
+        XCTAssertThrowsError(try SitePolicy.domains("https://example.com"))
+        XCTAssertThrowsError(try SitePolicy.domains("192.0.2.1"))
+        var outs: [ObjectMap] = [["protocol": "vless", "tag": "vpn"], ["protocol": "freedom", "tag": "local"]]
+        var rules: [ObjectMap] = [["outboundTag": "local", "domain": ["domain:example.org"]],
+                                  ["balancerTag": "auto", "network": "tcp,udp"]]
+        try SitePolicy(direct: "example.com", proxy: "CHAT.example.com,chat.example.com").apply(to: &rules, outbounds: &outs)
+        XCTAssertEqual(rules.first?["domain"] as? [String], ["domain:chat.example.com"])
+        XCTAssertEqual(rules.first?["balancerTag"] as? String, "auto")
+        XCTAssertEqual(rules[1]["outboundTag"] as? String, outs.last?["tag"] as? String)
+        try SitePolicy(global: true).apply(to: &rules, outbounds: &outs)
+        XCTAssertFalse(rules.contains { $0["outboundTag"] != nil })
+        XCTAssertEqual(rules.last?["balancerTag"] as? String, "auto")
     }
 }

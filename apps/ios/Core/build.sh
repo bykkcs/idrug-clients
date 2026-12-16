@@ -61,7 +61,8 @@ for path, old, new in [
 PY
 
 cp "$root/Core/packet.go" proxy/tun/packet_ios.go
-mkdir -p mobile
+mkdir -p mobile mobilejson
+cp "$root/Core/mobilejson.go" mobilejson/
 cp "$root/Core/bridge.go" mobile/main.go
 cp "$root/Core/awg.go" mobile/awg.go
 go get github.com/amnezia-vpn/amneziawg-go/v3/device@v3.1.20260814

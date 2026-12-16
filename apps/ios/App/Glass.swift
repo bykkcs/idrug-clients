@@ -123,3 +123,37 @@ struct SettingsLabel: View {
         }
     }
 }
+
+struct SessionMetrics: View {
+    let start: Date
+    let counters: [String]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @ViewBuilder private var values: some View {
+        Label {
+            Text(start, style: .timer).fixedSize()
+        } icon: { Image(systemName: "clock") }
+        .accessibilityLabel("Время подключения")
+        .accessibilityValue(Text(start, style: .timer))
+        if counters.count == 2 {
+            Label(counters[0], systemImage: "arrow.up")
+                .accessibilityLabel("Отправлено \(counters[0])")
+            Label(counters[1], systemImage: "arrow.down")
+                .accessibilityLabel("Получено \(counters[1])")
+        }
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 14) { values }
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .liquidGlassCapsule(tint: .green)
+            VStack(alignment: .leading, spacing: 10) { values }
+                .padding(16).liquidGlassBar()
+        }
+        .font(.subheadline.monospacedDigit().weight(.medium))
+        .contentTransition(reduceMotion ? .identity : .numericText())
+        .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: counters)
+    }
+}

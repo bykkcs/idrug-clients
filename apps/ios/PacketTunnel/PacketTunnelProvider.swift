@@ -8,6 +8,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         var running = false
         var sent: UInt64 = 0
         var received: UInt64 = 0
+        var highWater: UInt64 = 0
         var pathSignature: String?
     }
 
@@ -50,6 +51,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 s.generation += 1
                 s.sent = 0
                 s.received = 0
+                s.highWater = DrugFootprint()
                 s.pathSignature = nil
                 return s.generation
             }
@@ -58,13 +60,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 return
             }
 
-            guard launch.data.withUnsafeBytes({ DrugStart($0.baseAddress, Int32($0.count)) }) == 0 else {
+            guard launch.data.count <= Int(Int32.max), launch.data.withUnsafeBytes({ DrugStart($0.baseAddress, Int32($0.count), launch.isWire ? 1 : 0) }) == 0 else {
                 done(NEVPNError(.configurationInvalid))
                 return
             }
 
             let stillCurrent = self.state.withLock { s -> Bool in
                 guard s.generation == id else { return false }
+                s.highWater = max(s.highWater, DrugFootprint())
                 s.running = true
                 return true
             }
@@ -84,21 +87,38 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             let addresses = (profile?["addresses"] as? [String] ?? []).map { String($0.prefix(while: { $0 != "/" })) }
             let resolvers = (profile?["dns"] as? [String] ?? []).filter { IPv4Address($0) != nil || IPv6Address($0) != nil }
 
-            if let uapi = profile?["uapi"] as? String {
-                if let address = addresses.first(where: { IPv4Address($0) != nil }) {
-                    let wg4 = NEIPv4Settings(addresses: [address], subnetMasks: ["255.255.255.255"])
-                    wg4.includedRoutes = [.default()]
-                    settings.ipv4Settings = wg4
-                } else {
-                    settings.ipv4Settings = v4
+            if launch.isWire {
+                var routes4 = [NEIPv4Route]()
+                var routes6 = [NEIPv6Route]()
+                var seen = Set<AllowedNetwork>()
+                let uapi = profile?["uapi"] as? String ?? ""
+                for line in uapi.split(separator: "\n") where line.hasPrefix("allowed_ip=") {
+                    guard let cidr = AllowedNetwork(String(line.dropFirst("allowed_ip=".count))) else {
+                        self.shutdown()
+                        done(NEVPNError(.configurationInvalid))
+                        return
+                    }
+                    guard seen.insert(cidr).inserted else { continue }
+                    if let mask = cidr.mask {
+                        routes4.append(NEIPv4Route(destinationAddress: cidr.address, subnetMask: mask))
+                    } else {
+                        routes6.append(NEIPv6Route(destinationAddress: cidr.address, networkPrefixLength: NSNumber(value: cidr.prefix)))
+                    }
                 }
-                let hasIPv6Allowed = uapi.split(separator: "\n").contains { $0.hasPrefix("allowed_ip=") && $0.contains(":") }
-                if hasIPv6Allowed, let address = addresses.first(where: { IPv6Address($0) != nil }) {
+                if !routes4.isEmpty, let address = addresses.first(where: { IPv4Address($0) != nil }) {
+                    let wg4 = NEIPv4Settings(addresses: [address], subnetMasks: ["255.255.255.255"])
+                    wg4.includedRoutes = routes4
+                    settings.ipv4Settings = wg4
+                }
+                if !routes6.isEmpty, let address = addresses.first(where: { IPv6Address($0) != nil }) {
                     let wg6 = NEIPv6Settings(addresses: [address], networkPrefixLengths: [128])
-                    wg6.includedRoutes = [.default()]
+                    wg6.includedRoutes = routes6
                     settings.ipv6Settings = wg6
-                } else {
-                    settings.ipv6Settings = nil
+                }
+                guard settings.ipv4Settings != nil || settings.ipv6Settings != nil else {
+                    self.shutdown()
+                    done(NEVPNError(.configurationInvalid))
+                    return
                 }
                 settings.mtu = NSNumber(value: profile?["mtu"] as? Int ?? 1280)
             } else {
@@ -136,12 +156,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
-            let sig = "\(path.status)-\(path.availableInterfaces.map(\.name).joined(separator: ","))"
+            let active = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }.map(\.name).sorted()
+            let sig = "\(path.status)-\(active.joined(separator: ","))"
             let shouldNotify = self.state.withLock { s -> Bool in
                 guard s.generation == id && s.running else { return false }
                 let previous = s.pathSignature
                 s.pathSignature = sig
-                return previous != nil && previous != sig
+                return previous != sig
             }
             if shouldNotify {
                 DrugNetworkChanged(path.status == .satisfied ? 1 : 0)
@@ -241,7 +262,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: (@Sendable (Data?) -> Void)?) {
-        let pair = state.withLock { [$0.sent, $0.received] }
+        let footprint = DrugFootprint()
+        let pair = state.withLock { s in
+            s.highWater = max(s.highWater, footprint)
+            return [s.sent, s.received, footprint, s.highWater]
+        }
         completionHandler?(try? JSONEncoder().encode(pair))
     }
 

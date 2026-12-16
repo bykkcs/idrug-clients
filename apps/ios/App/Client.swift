@@ -56,6 +56,7 @@ struct LibraryState: Codable {
     @Published var warning: String?
     @Published var busy = false
     @Published var vpnBusy = false
+    @Published var memorySample: String?
     @Published var bytes = [UInt64]()
     @Published var account = ""
     @Published var devices = [[String: String]]()
@@ -109,22 +110,37 @@ struct LibraryState: Codable {
         Task { @MainActor in self.sync() }
     }
 
+    private let liveStatus = LiveStatus()
+
+    func updateLiveStatus(force: Bool = false) {
+        liveStatus.sync(start: status == .connected ? started : nil,
+                        enabled: UserDefaults.standard.object(forKey: "liveVPN") as? Bool ?? true,
+                        force: force)
+    }
+
     func sync() {
         let next = manager?.connection.status ?? .invalid
         if status != next { status = next }
         let date = manager?.connection.connectedDate
         if started != date { started = date }
+        if inactive && memorySample != nil { memorySample = nil }
         if inactive && !bytes.isEmpty { bytes = [] }
+        updateLiveStatus()
     }
 
-    func poll() {
+    func poll(diagnostics: Bool = false) {
         sync()
         guard status == .connected, let session = manager?.connection as? NETunnelProviderSession else { return }
+        let connectionDate = started
         try? session.sendProviderMessage(Data([1])) { [weak self] data in
-            guard let data, let values = try? JSONDecoder().decode([UInt64].self, from: data), values.count == 2 else { return }
+            guard let data, let values = try? JSONDecoder().decode([UInt64].self, from: data), values.count >= 2 else { return }
             Task { @MainActor in
-                if self?.status == .connected && self?.bytes != values {
-                    self?.bytes = values
+                guard let self, self.status == .connected, self.started == connectionDate else { return }
+                let counters = Array(values.prefix(2))
+                if self.bytes != counters { self.bytes = counters }
+                if diagnostics, values.count == 4, values[2] > 0 {
+                    self.memorySample = String(format: "%.1f МиБ · макс. %.1f МиБ",
+                                               Double(values[2]) / 1048576, Double(values[3]) / 1048576)
                 }
             }
         }
@@ -171,14 +187,20 @@ struct LibraryState: Codable {
             ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == provider
         }
         sync()
+        updateLiveStatus(force: true)
     }
 
     private func startSelected(dns: String, killSwitch: Bool) async throws {
         guard let current, IPv4Address(dns) != nil || IPv6Address(dns) != nil else {
             throw ApiError.invalidInput
         }
-        let payload = try current.preparedConfig(dns: dns, resources: library.resources)
-        let compressed = (try? (payload as NSData).compressed(using: .lzfse) as Data) ?? payload
+        let resources = library.resources
+        let routing = SitePolicy.preferences
+        let compressed = try await Task.detached(priority: .userInitiated) {
+            let payload = try current.preparedConfig(dns: dns, resources: resources, policy: routing)
+            return try (payload as NSData).compressed(using: .lzfse) as Data
+        }.value
+        guard current.id == library.selected else { throw ApiError.invalidInput }
 
         let m = manager ?? NETunnelProviderManager()
         let p = (m.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
@@ -199,11 +221,8 @@ struct LibraryState: Codable {
         try await m.loadFromPreferences()
         manager = m
 
-        try m.connection.startVPNTunnel(options: [
-            "profile": payload as NSData,
-            "wire": NSNumber(value: current.wire),
-            "dns": dns as NSString
-        ])
+        // PacketTunnel reads the same saved profile for app and Settings launches.
+        try m.connection.startVPNTunnel()
         sync()
     }
 

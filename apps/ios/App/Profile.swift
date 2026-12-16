@@ -380,6 +380,7 @@ extension Server {
             case "mtu": mtu = Int(v) ?? 0
             case "allowedips":
                 guard peer && pub else { throw SubscriptionError.invalid }
+                guard list.allSatisfy({ AllowedNetwork($0) != nil }) else { throw SubscriptionError.invalid }
                 allowed = !list.isEmpty
                 lines += list.map { "allowed_ip=" + $0 }
             case "privatekey", "publickey", "presharedkey":

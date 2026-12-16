@@ -26,7 +26,10 @@ case "${1:-all}" in
     ditto build/Derived/Build/Products/Release-iphoneos/iDrug.app build/Payload/iDrug.app
     app=build/Payload/iDrug.app
     ext=$app/PlugIns/PacketTunnel.appex
-    for binary in "$app/iDrug" "$ext/PacketTunnel"; do
+    live=$app/PlugIns/LiveVPN.appex
+    test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$live/Info.plist")" = com.apple.widgetkit-extension
+    test "$(plutil -extract NSSupportsLiveActivities raw "$app/Info.plist")" = true
+    for binary in "$live/LiveVPN" "$app/iDrug" "$ext/PacketTunnel"; do
       lipo "$binary" -verify_arch arm64
       xcrun vtool -show-build "$binary" | grep -E 'platform IOS$'
     done

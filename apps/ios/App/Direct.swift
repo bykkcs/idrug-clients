@@ -1,7 +1,7 @@
 import Foundation
 
 extension Server {
-    // Fits safely inside iOS 50 MiB NE Jetsam budget (~6.3 MiB live Go heap with DynamicMatcher nil-rules patch).
+    // Entry limit only. Verify PacketTunnel footprint separately on a physical device.
     static let maxExpandedRuleEntries = 150_000
 
     static func detectSmart(name: String, src: ObjectMap, hasBalancer: Bool, rules: [ObjectMap]) -> Bool {
@@ -73,7 +73,7 @@ extension Server {
 
     static func expand(_ doc: inout ObjectMap, resources: ResourceTable, allowUnresolvedWhenNoBundle: Bool = false) throws {
         var budget = maxExpandedRuleEntries
-        let bundled = fallbackResources
+
 
         func expandEntries(_ values: [String], kind: String) throws -> [String] {
             var rows = [String]()
@@ -82,11 +82,11 @@ extension Server {
                 guard !value.hasPrefix("ext:") else { throw SubscriptionError.unsupported }
                 if value.hasPrefix("geoip:") || value.hasPrefix("geosite:") {
                     let code = String(value.drop(while: { $0 != ":" }).dropFirst())
-                    if let items = resources[kind]?[code] ?? bundled[kind]?[code] {
+                    if let items = resources[kind]?[code] ?? fallbackResources[kind]?[code] {
                         guard items.count <= budget else { throw SubscriptionError.tooLarge }
                         budget -= items.count
                         rows.append(contentsOf: items)
-                    } else if allowUnresolvedWhenNoBundle && bundled.isEmpty {
+                    } else if allowUnresolvedWhenNoBundle && fallbackResources.isEmpty {
                         rows.append(value)
                     } else {
                         throw SubscriptionError.unsupported
@@ -129,7 +129,7 @@ extension Server {
     /// Produces the runtime Xray or WireGuard configuration ready for `PacketTunnelProvider`,
     /// expanding geo resources on demand, wiring port-53 DNS interception for Smart profiles,
     /// and clamping background observatory intervals for iOS battery & 50 MiB memory safety.
-    func preparedConfig(dns: String, resources: ResourceTable = [:]) throws -> Data {
+    func preparedConfig(dns: String, resources: ResourceTable = [:], policy: SitePolicy = SitePolicy()) throws -> Data {
         if wire { return config }
         guard var doc = try JSONSerialization.jsonObject(with: config) as? ObjectMap,
               Self.safe(doc),
@@ -138,11 +138,12 @@ extension Server {
         else { throw SubscriptionError.invalid }
 
         Self.clampMobileObservatory(&doc)
-        try Self.expand(&doc, resources: resources)
 
         var routing = doc["routing"] as? ObjectMap ?? [:]
         var rules = routing["rules"] as? [ObjectMap] ?? []
 
+        try policy.apply(to: &rules, outbounds: &outs)
+        doc["outbounds"] = outs
         // Ensure TUN sniffing is active whenever routing rules inspect domains.
         let hasDomainRules = rules.contains { $0["domain"] != nil }
         if hasDomainRules || doc["dns"] != nil {
@@ -162,7 +163,7 @@ extension Server {
                 outs.append([
                     "tag": dnsTag,
                     "protocol": "dns",
-                    "settings": ["nonIPQuery": "drop"] as ObjectMap
+                    "settings": ["rules": [["action": "hijack", "qType": "1,28"], ["action": "drop"]]] as ObjectMap
                 ])
                 doc["outbounds"] = outs
             }
@@ -210,7 +211,79 @@ extension Server {
             doc["routing"] = routing
         }
 
+        try Self.expand(&doc, resources: resources)
         guard Self.safe(doc) else { throw SubscriptionError.unsupported }
         return try JSONSerialization.data(withJSONObject: doc)
+    }
+}
+
+struct SitePolicy: Sendable {
+    var global = false
+    var direct = ""
+    var proxy = ""
+
+    static var preferences: Self {
+        let d = UserDefaults.standard
+        return Self(global: d.bool(forKey: "globalSites"),
+                    direct: d.string(forKey: "directSites") ?? "",
+                    proxy: d.string(forKey: "proxySites") ?? "")
+    }
+
+    static func domains(_ text: String) throws -> [String] {
+        guard text.utf8.count <= 32768 else { throw SubscriptionError.tooLarge }
+        let names = Set(text.lowercased().split { $0.isWhitespace || $0 == "," }.map(String.init))
+        guard names.count <= 512 else { throw SubscriptionError.tooLarge }
+        for name in names {
+            let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+            guard name.utf8.count <= 253, parts.count > 1,
+                  parts.last?.contains(where: { $0.isLetter }) == true,
+                  parts.allSatisfy({ part in
+                      (1...63).contains(part.count) && part.first != "-" && part.last != "-" &&
+                      part.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+                  }) else { throw SubscriptionError.invalid }
+        }
+        return names.sorted().map { "domain:" + $0 }
+    }
+
+    func apply(to rules: inout [ObjectMap], outbounds: inout [ObjectMap]) throws {
+        let bypass = global ? [] : try Self.domains(direct)
+        let forced = global ? [] : try Self.domains(proxy)
+        guard global || !bypass.isEmpty || !forced.isEmpty else { return }
+        let reserved = ["freedom", "blackhole", "dns", "loopback"]
+        guard let index = outbounds.firstIndex(where: { !reserved.contains($0["protocol"] as? String ?? "") })
+        else { throw SubscriptionError.unsupported }
+        let used = Set(outbounds.compactMap { $0["tag"] as? String })
+        func fresh(_ prefix: String) -> String {
+            var tag = prefix
+            while used.contains(tag) { tag += "-" }
+            return tag
+        }
+        var target: ObjectMap
+        if let balancer = rules.last(where: { $0["network"] as? String == "tcp,udp" && $0["domain"] == nil && $0["ip"] == nil })?["balancerTag"] as? String {
+            target = ["balancerTag": balancer]
+        } else {
+            let tag = outbounds[index]["tag"] as? String ?? fresh("idrug-vpn")
+            outbounds[index]["tag"] = tag
+            target = ["outboundTag": tag]
+        }
+        if global {
+            let directTags = Set(outbounds.filter { $0["protocol"] as? String == "freedom" }.compactMap { $0["tag"] as? String })
+            rules.removeAll { directTags.contains($0["outboundTag"] as? String ?? "") }
+            var fallback = target
+            fallback["type"] = "field"
+            fallback["network"] = "tcp,udp"
+            rules.append(fallback)
+        }
+        if !bypass.isEmpty {
+            let tag = fresh("idrug-local")
+            outbounds.append(["protocol": "freedom", "tag": tag])
+            rules.insert(["type": "field", "domain": bypass, "outboundTag": tag, "inboundTag": ["packet"]], at: 0)
+        }
+        if !forced.isEmpty {
+            target["type"] = "field"
+            target["domain"] = forced
+            target["inboundTag"] = ["packet"]
+            rules.insert(target, at: 0)
+        }
     }
 }

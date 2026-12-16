@@ -261,25 +261,8 @@ extension Root {
                 }
 
                 if connected, let start = client.started {
-                    HStack(spacing: 14) {
-                        Label {
-                            Text(start, style: .timer).fixedSize()
-                        } icon: {
-                            Image(systemName: "clock")
-                        }
-                        if client.bytes.count == 2 {
-                            Divider().frame(height: 12)
-                            Label(formatBytes(client.bytes[0]), systemImage: "arrow.up")
-                            Label(formatBytes(client.bytes[1]), systemImage: "arrow.down")
-                        }
-                    }
-                    .font(.caption.monospacedDigit().weight(.medium))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .liquidGlassCapsule(tint: .green)
-                    .contentTransition(.numericText())
-                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+                    SessionMetrics(start: start, counters: client.bytes.map { formatBytes($0) })
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.95)))
                 }
             }
             .frame(maxWidth: .infinity)
@@ -506,6 +489,7 @@ extension Root {
                 }
             }
             .padding(.vertical, 3)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

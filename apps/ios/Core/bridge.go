@@ -31,7 +31,7 @@ import (
 	_ "github.com/xtls/xray-core/app/proxyman/outbound"
 	_ "github.com/xtls/xray-core/app/router"
 	_ "github.com/xtls/xray-core/app/stats"
-	_ "github.com/xtls/xray-core/main/json"
+	"github.com/xtls/xray-core/mobilejson"
 	_ "github.com/xtls/xray-core/proxy/blackhole"
 	_ "github.com/xtls/xray-core/proxy/dns"
 	_ "github.com/xtls/xray-core/proxy/freedom"
@@ -76,23 +76,20 @@ func updatePhysicalGate() {
 }
 
 //export DrugStart
-func DrugStart(data unsafe.Pointer, n C.int) C.int {
+func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 	if n <= 0 || data == nil {
 		return -1
 	}
-	if runtime.NumCPU() > 2 {
-		runtime.GOMAXPROCS(2)
-	}
-	debug.SetGCPercent(40)
-	debug.SetMemoryLimit(24 << 20)
-
-	raw := C.GoBytes(data, n)
+	// Swift pins Data until DrugStart returns. Both decoders consume it synchronously.
+	raw := unsafe.Slice((*byte)(data), int(n))
 	gen := startGen.Add(1)
-
-	// Resolve WireGuard DNS outside mu.Lock so DrugStop can interrupt immediately.
-	pw, wireStatus := prepareWire(raw)
-	if wireStatus < 0 {
-		return -2
+	var pw *preparedWire
+	if isWire != 0 {
+		var status int
+		pw, status = prepareWire(raw)
+		if status <= 0 || pw == nil {
+			return -2
+		}
 	}
 
 	mu.Lock()
@@ -102,7 +99,7 @@ func DrugStart(data unsafe.Pointer, n C.int) C.int {
 	}
 	updatePhysicalGate()
 
-	if wireStatus > 0 && pw != nil {
+	if pw != nil {
 		code := startPreparedWire(pw)
 		raw = nil
 		if code < 0 {
@@ -111,7 +108,7 @@ func DrugStart(data unsafe.Pointer, n C.int) C.int {
 		return 0
 	}
 
-	x, err := core.StartInstance("json", raw)
+	x, err := mobilejson.Start(raw)
 	raw = nil
 	if err != nil || tun.Active.Load() == nil {
 		if p := tun.Active.Load(); p != nil {
@@ -123,12 +120,10 @@ func DrugStart(data unsafe.Pointer, n C.int) C.int {
 		grpc.CloseRuntimeDialers()
 		hysteria.CloseRuntimeDialers()
 		splithttp.CloseRuntimeDialers()
-		runtime.GC()
 		debug.FreeOSMemory()
 		return -2
 	}
 	instance = x
-	runtime.GC()
 	debug.FreeOSMemory()
 	return 0
 }
@@ -159,7 +154,6 @@ func DrugStop() {
 		hysteria.CloseRuntimeDialers()
 		splithttp.CloseRuntimeDialers()
 	}
-	runtime.GC()
 	debug.FreeOSMemory()
 }
 

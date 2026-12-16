@@ -85,14 +85,27 @@ struct LibraryState: Codable {
             catch { warning = "Операция не выполнена · \( (error as NSError).code )" }
         }
     }
+    @Published var vpnIssue: String?
+    func restoreVPN() async {
+        do { try await load() }
+        catch {
+            #if targetEnvironment(simulator)
+            vpnIssue = "Для системного VPN нужен физический iPhone."
+            #else
+            vpnIssue = "Нет доступа к конфигурации VPN. Проверьте разрешения приложения и Packet Tunnel в профилях подписи."
+            #endif
+        }
+    }
     func load() async throws {
+        vpnIssue = nil
         manager = try await NETunnelProviderManager.loadAllFromPreferences().first {
             ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == provider
         }
         sync()
     }
     func toggle(dns: String) async throws {
-        try await load()
+        await restoreVPN()
+        if let vpnIssue { throw ApiError.networkError(vpnIssue) }
         if !inactive { manager?.connection.stopVPNTunnel(); return }
         guard let current, IPv4Address(dns) != nil || IPv6Address(dns) != nil else { throw ApiError.invalidInput }
         let m = manager ?? NETunnelProviderManager()

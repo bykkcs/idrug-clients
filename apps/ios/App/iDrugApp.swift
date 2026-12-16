@@ -94,7 +94,7 @@ struct Root: View {
         .tint(accent)
         .task {
             client.run {
-                try await client.load()
+                await client.restoreVPN()
                 if let token = Vault.token { try await client.refresh(token) }
             }
             while !Task.isCancelled {
@@ -152,7 +152,7 @@ struct Root: View {
         NavigationStack {
             Form {
                 Section("Ссылка HTTPS, URI, Base64 или JSON") {
-                    TextEditor(text:$raw).font(.body.monospaced()).frame(minHeight:135).autocorrectionDisabled().textInputAutocapitalization(.never).accessibilityIdentifier("subscription.input")
+                    TextEditor(text:$raw).font(.body.monospaced()).frame(height:168).autocorrectionDisabled().textInputAutocapitalization(.never).accessibilityIdentifier("subscription.input")
                     PasteButton(payloadType:String.self) { values in raw = values.first ?? "" }
                 }
                 if let link = URL(string:raw.trimmingCharacters(in:.whitespacesAndNewlines)), link.scheme == "https" {
@@ -164,13 +164,19 @@ struct Root: View {
                     }
                 }
                 Text("Трафик пойдёт через один выход Xray. Правила из файла не переносятся. Ручной импорт заменит подборку из аккаунта.").font(.footnote)
-                Button("Импортировать") {
-                    let text = raw, allowed = partnerHWID
-                    importing = false
-                    client.run { try await client.install(text,partnerHWID:allowed) }
-                }.disabled(raw.isEmpty || client.busy).accessibilityIdentifier("import.submit")
             }.navigationTitle("Новый профиль")
-            .toolbar { Button("Отмена") { importing = false } }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement:.cancellationAction) { Button("Отмена") { importing = false } }
+                ToolbarItem(placement:.confirmationAction) {
+                    Button("Импорт") {
+                        let text = raw, allowed = partnerHWID
+                        importing = false
+                        client.run { try await client.install(text,partnerHWID:allowed) }
+                    }.disabled(raw.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || client.busy)
+                     .accessibilityIdentifier("import.submit")
+                }
+            }
         }.onAppear {
             #if DEBUG
             if let fixture = ProcessInfo.processInfo.environment["IOS_IMPORT_FIXTURE"] { raw = fixture }
@@ -187,6 +193,12 @@ struct Root: View {
             Section("Сеть") {
                 TextField("IP DNS-сервера",text:$dns).autocorrectionDisabled().textInputAutocapitalization(.never)
                 Text("IPv4 и IPv6 через VPN. Изменения DNS применятся при следующем подключении.").font(.footnote)
+            }
+            if let issue = client.vpnIssue {
+                Section("Системный VPN") {
+                    Text(issue).font(.footnote)
+                    Button("Проверить заново") { client.run { await client.restoreVPN() } }
+                }
             }
             ShareLink(item:"iDRUG iOS 0.2 · Xray 26.10.21 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)") {
                 Label("Поделиться диагностикой",systemImage:"square.and.arrow.up")

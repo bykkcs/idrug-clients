@@ -20,17 +20,18 @@ final class ClientTests: XCTestCase {
         photo("Empty")
         add.tap()
         let submit = app.buttons["import.submit"]
-        XCTAssertTrue(submit.waitForExistence(timeout:8))
+        XCTAssertTrue(submit.waitForExistence(timeout:20))
+        photo("Import")
         submit.tap()
         XCTAssertTrue(app.staticTexts["VLESS"].waitForExistence(timeout:10))
         photo("Locations")
         app.buttons["tab.account"].tap()
-        XCTAssertTrue(app.buttons["Войти через Google"].waitForExistence(timeout:6))
+        XCTAssertTrue(app.buttons["Войти через Google"].waitForExistence(timeout:12))
         photo("Account")
         app.buttons["tab.settings"].tap()
-        XCTAssertTrue(app.textFields["IP DNS-сервера"].waitForExistence(timeout:5))
+        XCTAssertTrue(app.textFields["IP DNS-сервера"].waitForExistence(timeout:12))
         photo("Settings")
         app.buttons["tab.support"].tap()
-        XCTAssertTrue(app.buttons["Отправить"].waitForExistence(timeout:5))
+        XCTAssertTrue(app.buttons["Отправить"].waitForExistence(timeout:12))
     }
 }

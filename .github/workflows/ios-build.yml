@@ -53,6 +53,7 @@ jobs:
           key: ${{ steps.native.outputs.cache-primary-key }}
       - run: bash build.sh device
         timeout-minutes: 8
+      - run: bash build.sh package
       - run: bash build.sh test
         timeout-minutes: 17
       - name: Export simulator screenshots
@@ -66,7 +67,6 @@ jobs:
         with:
           name: iOS-review
           path: apps/ios/build/Review/
-      - run: bash build.sh package
       - uses: actions/upload-artifact@v4
         with:
           name: iDrug-iOS-arm64

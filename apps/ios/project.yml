@@ -7,7 +7,7 @@ settings:
     SWIFT_VERSION: "6.0"
     TARGETED_DEVICE_FAMILY: "1"
     MARKETING_VERSION: "0.2.0"
-    CURRENT_PROJECT_VERSION: "2"
+    CURRENT_PROJECT_VERSION: "3"
     BASE_ID: pw.idrug.connections.ios
     GENERATE_INFOPLIST_FILE: YES
 targets:
@@ -65,6 +65,7 @@ targets:
       - Tests
       - App/Profile.swift
       - App/Contracts.swift
+      - App/Loopback.swift
       - ../macos/Sources/iDrug/Core/Models.swift
       - ../macos/Sources/iDrug/Core/ConfigParser.swift
       - ../macos/Sources/iDrug/Core/SubscriptionParser.swift

@@ -44,7 +44,7 @@ extension Root {
                             ProgressView("Ожидаем вход")
                             Button("Отменить") { client.cancelLogin() }
                         } else {
-                            Button { client.login() } label: {
+                            Button { client.googleLogin() } label: {
                                 Label("Войти через Google",systemImage:"person.badge.key").font(.headline).frame(maxWidth:.infinity).padding(.vertical,8)
                             }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).foregroundStyle(dark ? .black : .white)
                             Button("Открыть вход в Safari") { client.login(safari:true) }

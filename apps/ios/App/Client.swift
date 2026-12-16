@@ -243,6 +243,7 @@ struct LibraryState: Codable {
     func logout() throws {
         if library.official { manager?.connection.stopVPNTunnel(); try commit(LibraryState()) }
         try Vault.save("jwt",nil)
+        clearGoogle()
         email = ""
         deviceCount = nil
         deviceLimit = nil

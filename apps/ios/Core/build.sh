@@ -17,6 +17,8 @@ sed -i '' 's/^func NewTun(/func newDarwinTun(/' proxy/tun/tun_darwin.go
 cp "$root/Core/packet.go" proxy/tun/packet_ios.go
 mkdir -p mobile
 cp "$root/Core/bridge.go" mobile/main.go
+cp "$root/Core/awg.go" mobile/awg.go
+go get github.com/amnezia-vpn/amneziawg-go/v3/device@v3.1.20260814
 export GOOS=ios GOARCH=arm64 CGO_ENABLED=1
 for sdk in iphoneos iphonesimulator; do
   target=arm64-apple-ios17.0

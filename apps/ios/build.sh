@@ -30,7 +30,7 @@ case "${1:-all}" in
     test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$app/Info.plist")" = idrug
     test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$ext/Info.plist")" = com.apple.networkextension.packet-tunnel
     test "$(plutil -extract CFBundleIdentifier raw "$ext/Info.plist")" = "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist").PacketTunnel"
-    ipa=iDrug-Connections-iOS-0.2.0-arm64-unsigned.ipa
+    ipa=iDrug-Connections-iOS-0.3.0-arm64-unsigned.ipa
     (cd build && zip -qry "../dist/$ipa" Payload)
     cp build/module.json Tunnel.entitlements dist/
     (cd dist && unzip -tq "$ipa" && shasum -a 256 "$ipa" | tee SHA256SUMS)

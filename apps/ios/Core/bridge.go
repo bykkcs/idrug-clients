@@ -14,9 +14,11 @@ var instance *core.Instance
 //export DrugStart
 func DrugStart(data unsafe.Pointer,n C.int) C.int {
  mu.Lock();defer mu.Unlock()
- if instance!=nil || n<=0{return -1}
+ if instance!=nil || wire!=nil || n<=0{return -1}
  debug.SetMemoryLimit(30<<20)
- x,err:=core.StartInstance("json",C.GoBytes(data,n))
+ raw:=C.GoBytes(data,n)
+ if code:=startWire(raw);code!=0{return C.int(code-1)}
+ x,err:=core.StartInstance("json",raw)
  if err!=nil || tun.Active.Load()==nil{
  if p:=tun.Active.Load();p!=nil{p.Close()}
  if x!=nil{x.Close()}
@@ -29,6 +31,7 @@ func DrugStart(data unsafe.Pointer,n C.int) C.int {
 //export DrugStop
 func DrugStop(){
  mu.Lock();defer mu.Unlock()
+ if wire!=nil{wire.Close();wire=nil;return}
  if p:=tun.Active.Load();p!=nil{p.Close()}
  if instance!=nil{instance.Close();instance=nil}
 }

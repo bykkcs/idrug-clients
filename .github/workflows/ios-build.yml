@@ -13,7 +13,7 @@ jobs:
       group: ios-staged-${{ github.ref }}
       cancel-in-progress: true
     runs-on: macos-15
-    timeout-minutes: 50
+    timeout-minutes: 75
     defaults:
       run:
         working-directory: apps/ios
@@ -52,10 +52,15 @@ jobs:
             apps/ios/build/module.json
           key: ${{ steps.native.outputs.cache-primary-key }}
       - run: bash build.sh device
-        timeout-minutes: 8
+        timeout-minutes: 25
       - run: bash build.sh package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iDrug-iOS-arm64
+          path: apps/ios/dist/*
+          if-no-files-found: error
       - run: bash build.sh test
-        timeout-minutes: 17
+        timeout-minutes: 30
       - name: Export simulator screenshots
         if: always() && hashFiles('apps/ios/build/Checks.xcresult/Info.plist') != ''
         run: |
@@ -67,8 +72,3 @@ jobs:
         with:
           name: iOS-review
           path: apps/ios/build/Review/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: iDrug-iOS-arm64
-          path: apps/ios/dist/*
-          if-no-files-found: error

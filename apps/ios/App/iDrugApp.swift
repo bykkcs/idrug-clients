@@ -25,13 +25,14 @@ struct LoginBrowser: UIViewControllerRepresentable {
 }
 
 @main struct DrugApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var client = Client()
     @AppStorage("theme") var theme = 2
     var body: some Scene {
         WindowGroup {
             Root(client:client)
                 .preferredColorScheme(theme == 0 ? nil : theme == 1 ? .light : .dark)
-                .onOpenURL { client.handleURL($0) }
+                .onOpenURL { if !client.googleCallback($0) { client.handleURL($0) } }
         }
     }
 }

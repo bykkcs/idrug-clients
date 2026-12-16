@@ -68,11 +68,11 @@ enum SubscriptionIdentity {
 
     static func headers(url: URL, installation: String, os: String, partnerHWID: Bool) -> [String:String] {
         let trusted = trusted(url)
-        guard trusted || partnerHWID else { return ["User-Agent":"iDrugConnections/0.2 (iOS; private)"] }
+        guard trusted || partnerHWID else { return ["User-Agent":"iDrugConnections/0.3.0 (iOS; private)"] }
         let scope = "\(url.host?.lowercased() ?? ""):\(url.port ?? 443)"
         let scoped = SHA256.hash(data:Data((installation + "|" + scope).utf8)).prefix(16).map { String(format:"%02x",$0) }.joined()
         let incy = trusted && url.host?.lowercased() == "idrug.pw" && url.path.hasPrefix("/api/v1/")
-        let ua = "iDrugConnections/0.2 (iOS \(os); Apple iPhone)"
+        let ua = "iDrugConnections/0.3.0 (iOS \(os); Apple iPhone)"
         var fields = ["User-Agent":incy ? "Incy (compatible; \(ua))" : ua,
                       "X-Hwid":trusted ? installation : scoped, "X-Device-OS":"iOS",
                       "X-Ver-OS":os,"X-Device-Model":"Apple iPhone"]
@@ -92,5 +92,16 @@ enum SubscriptionIdentity {
             return "Сервер не принял HWID. Для внешней подписки включите передачу HWID при импорте и обновите её."
         }
         return nil
+    }
+}
+
+enum SessionExchange {
+    static func token(_ data: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with:data) as? [String:Any] else { return nil }
+        if let token = json["jwt"] as? String, !token.isEmpty { return token }
+        guard let redirect = json["redirect"] as? String,
+              let values = URLComponents(string:redirect)?.queryItems?.filter({$0.name == "jwt"}),
+              values.count == 1, let jwt = values.first?.value, !jwt.isEmpty else { return nil }
+        return jwt
     }
 }

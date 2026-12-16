@@ -33,7 +33,7 @@ if __name__ == '__main__':
     p.add_argument('extension')
     p.add_argument('certificate',type=pathlib.Path,help='Public DER .cer only')
     p.add_argument('udid')
-    p.add_argument('--bundle', default='pw.idrug.connections.ios')
+    p.add_argument('--bundle', default='pw.idrug.connections')
     args = p.parse_args()
     cert = args.certificate.read_bytes()
     check(subprocess.call(['openssl','x509','-inform','DER','-in',str(args.certificate),'-noout','-checkend','0']) == 0,'Certificate expired')

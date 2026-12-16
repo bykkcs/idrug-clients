@@ -55,10 +55,21 @@ targets:
       - ../macos/Sources/iDrug/Core/SubscriptionParser.swift
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: $(BASE_ID).Tests
+      SWIFT_OBJC_BRIDGING_HEADER: PacketTunnel/Bridge.h
+      OTHER_LDFLAGS: $(inherited) $(SRCROOT)/build/$(PLATFORM_NAME)/libDrug.a -framework Security -framework CoreFoundation -lresolv
+  ClientTests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: iDrug
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(BASE_ID).UITests
+      TEST_TARGET_NAME: iDrug
 schemes:
   iDrug:
     build:
       targets:
         iDrug: all
     test:
-      targets: [ParserTests]
+      targets: [ParserTests, ClientTests]

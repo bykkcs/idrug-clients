@@ -26,5 +26,5 @@ for sdk in iphoneos iphonesimulator; do
   export CGO_LDFLAGS="$CGO_CFLAGS"
   mkdir -p "../$sdk"
   go build -trimpath -buildmode=c-archive -ldflags="-s -w" -o "../$sdk/libDrug.a" ./mobile
-  lipo -verify_arch arm64 "../$sdk/libDrug.a"
+  lipo "../$sdk/libDrug.a" -verify_arch arm64
 done

@@ -33,7 +33,22 @@ jobs:
             ~/go/pkg/mod
             ~/Library/Caches/go-build
           key: ios26.3-go1273-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**') }}
+      - uses: actions/cache/restore@v4
+        id: native
+        with:
+          path: |
+            apps/ios/build/iphone*
+            apps/ios/build/module.json
+          key: ios-native-26.3-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**') }}
       - run: bash Core/build.sh
+        if: steps.native.outputs.cache-hit != 'true'
+      - uses: actions/cache/save@v4
+        if: steps.native.outputs.cache-hit != 'true'
+        with:
+          path: |
+            apps/ios/build/iphone*
+            apps/ios/build/module.json
+          key: ${{ steps.native.outputs.cache-primary-key }}
       - run: CORE_READY=1 bash build.sh
       - uses: actions/upload-artifact@v4
         with:

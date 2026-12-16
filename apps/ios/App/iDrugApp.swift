@@ -1,221 +1,491 @@
-import SwiftUI
 import NetworkExtension
 import SafariServices
+import SwiftUI
 import UniformTypeIdentifiers
 
-extension Color {
-    init(_ rgb: Int) {
-        self.init(red:Double(rgb >> 16)/255,green:Double((rgb >> 8) & 255)/255,blue:Double(rgb & 255)/255)
-    }
-}
 struct LoginBrowser: UIViewControllerRepresentable {
     let url: URL
-    func makeUIViewController(context: Context) -> SFSafariViewController { SFSafariViewController(url:url) }
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        SFSafariViewController(url: url)
+    }
     func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
 }
 
 @main struct DrugApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var client = Client()
-    @AppStorage("theme") var theme = 2
+    @AppStorage("appearance") var appearance = 0
+
     var body: some Scene {
         WindowGroup {
-            Root(client:client)
-                .preferredColorScheme(theme == 0 ? nil : theme == 1 ? .light : .dark)
-                .onOpenURL { if !client.googleCallback($0) { client.handleURL($0) } }
+            Root(client: client)
+                .preferredColorScheme(appearance == 0 ? nil : appearance == 1 ? .light : .dark)
+                .onOpenURL { url in
+                    if !client.googleCallback(url) {
+                        client.handleURL(url)
+                    }
+                }
         }
     }
 }
 
-enum SectionTab { case connection, account, settings }
-enum Removal: Equatable { case server(String), subscription, settings, device(String), logout }
+enum SectionTab: Hashable {
+    case connection, account, settings
+}
+
+enum LocationFilter: Int, CaseIterable, Identifiable {
+    case all = 0
+    case smart = 1
+    case favorites = 2
+
+    var id: Int { rawValue }
+    var title: String {
+        switch self {
+        case .all: "Все"
+        case .smart: "Smart"
+        case .favorites: "Избранные"
+        }
+    }
+}
+
+enum PendingConfirmation: Identifiable {
+    case deleteServer(Server)
+    case removeAllLocations
+    case unlinkDevice(id: String, name: String)
+    case logout
+
+    var id: String {
+        switch self {
+        case .deleteServer(let s): "server:\(s.id)"
+        case .removeAllLocations: "removeAll"
+        case .unlinkDevice(let id, _): "device:\(id)"
+        case .logout: "logout"
+        }
+    }
+}
 
 struct Root: View {
     @ObservedObject var client: Client
-    @Environment(\.colorScheme) var scheme
     @Environment(\.accessibilityReduceMotion) var reduceMotion
-    @Environment(\.dynamicTypeSize) var typeSize
     @Environment(\.scenePhase) var phase
-    @AppStorage("theme") var theme = 2
+
+    @AppStorage("appearance") var appearance = 0
     @AppStorage("dns") var dns = "1.1.1.1"
-    @AppStorage("oneColumn") var oneColumn = true
+    @AppStorage("killSwitch") var killSwitch = false
     @AppStorage("analytics") var analytics = false
     @AppStorage("hwid") var hwid = 1
     @AppStorage("autoUpdate") var autoUpdate = true
     @AppStorage("deferLow") var deferLow = true
     @AppStorage("hours") var hours = 6
+
     @State var choosingFile = false
     @State var duration: UInt32 = 0
     @State var tab = SectionTab.connection
     @State var importing = false
     @State var raw = ""
     @State var partnerHWID = false
-    @State var stars = false
+    @State var filter = LocationFilter.all
     @State var search = ""
     @State var expanded = false
     @State var showDevices = false
     @State var showSupport = false
-    @State var removal: Removal?
-    @State var latency = [String:Int]()
+    @State var confirmation: PendingConfirmation?
+    @State var latency = [String: Int]()
     @State var testing = false
-    @State var latencyTask: Task<Void,Never>?
-    var motion: Animation? { reduceMotion ? nil : .smooth(duration:0.28) }
-    var dark: Bool { scheme == .dark }
-    var accent: Color { Color(dark ? 0x71EDAB : 0x007A47) }
+    @State var latencyTask: Task<Void, Never>?
+
+    var motion: Animation? { reduceMotion ? nil : .smooth(duration: 0.28) }
+    var cannotEditLocations: Bool { client.busy || client.vpnBusy || !client.inactive }
 
     var body: some View {
-        TabView(selection:$tab) {
-            page { home }.tabItem { Label("VPN",systemImage:"shield.lefthalf.filled") }.tag(SectionTab.connection)
-            page { account }.tabItem { Label("Профиль",systemImage:"person.crop.circle") }.tag(SectionTab.account)
-            page { settings }.tabItem { Label("Настройки",systemImage:"gearshape") }.tag(SectionTab.settings)
+        TabView(selection: $tab) {
+            NavigationStack { home }
+                .tabItem { Label("VPN", systemImage: "shield.lefthalf.filled") }
+                .tag(SectionTab.connection)
+
+            NavigationStack { account }
+                .tabItem { Label("Профиль", systemImage: "person.crop.circle") }
+                .tag(SectionTab.account)
+
+            NavigationStack { settings }
+                .tabItem { Label("Настройки", systemImage: "gearshape") }
+                .tag(SectionTab.settings)
         }
-        .sensoryFeedback(.selection,trigger:tab)
-        .onChange(of:tab) { removal = nil }
-        .tint(accent)
+        .adaptiveTabMinimize()
+        .sensoryFeedback(.selection, trigger: tab)
         .task {
-            client.run {
-                await client.restoreVPN()
-                if let token = Vault.token { try await client.refresh(token) }
+            await client.restoreVPN()
+            if let token = Vault.token {
+                client.run { try await client.refresh(token) }
             }
         }
-        .task(id:phase) {
+        .task(id: phase) {
             guard phase == .active else { return }
             while !Task.isCancelled {
                 if tab == .connection { client.poll() }
                 client.autoRefresh()
-                do { try await Task.sleep(for:.seconds(client.inactive ? 10 : 3)) } catch { break }
+                do {
+                    try await Task.sleep(for: .seconds(client.inactive ? 10 : 2))
+                } catch {
+                    break
+                }
             }
         }
-        .sheet(isPresented:$showSupport) { SupportChat() }
-        .sheet(isPresented:$importing) { importer }
-        .sheet(isPresented:$showDevices,onDismiss:{ removal = nil }) { deviceSheet }
-        .sheet(isPresented:Binding(get:{client.safariURL != nil},set:{ if !$0 && client.safariURL != nil { client.cancelLogin() } })) {
-            if let url = client.safariURL { LoginBrowser(url:url).ignoresSafeArea() }
-        }
-        .alert("iDrug Connections",isPresented:Binding(get:{client.warning != nil && !showDevices && !showSupport},set:{if !$0 { client.warning = nil }})) {
-            Button("Закрыть",role:.cancel) {}
-        } message: { Text(client.warning ?? "") }
-    }
-    func selectRemoval(_ value: Removal?) {
-        withAnimation(motion) { removal = value }
-    }
-    var cannotEdit: Bool { client.busy || !client.inactive }
-    func clearLocations(_ place: Removal) -> some View {
-        VStack(alignment:.leading) {
-            Button("Удалить подписку и все серверы",systemImage:"trash",role:.destructive) {
-                selectRemoval(place)
-            }.buttonStyle(.borderless)
-            if removal == place { removeAllPrompt }
-        }.disabled(cannotEdit || client.library.servers.isEmpty)
-    }
-    var removeAllPrompt: some View {
-        InlineRemoval(title:"Удалить с iPhone ссылку, локации и избранное? Аккаунт и оплаченный срок сохранятся.",action:"Удалить",cancel:{ selectRemoval(nil) }) {
-            guard !cannotEdit else { return }
-            selectRemoval(nil)
-            latencyTask?.cancel()
-            client.run {
-                try await client.removeAllLocations()
-                latency.removeAll()
-                search = ""
-                stars = false
-                expanded = false
+        .sheet(isPresented: $showSupport) { SupportChat() }
+        .sheet(isPresented: $importing) { importer }
+        .sheet(isPresented: $showDevices) { deviceSheet }
+        .sheet(
+            isPresented: Binding(
+                get: { client.safariURL != nil },
+                set: { if !$0 && client.safariURL != nil { client.cancelLogin() } }
+            )
+        ) {
+            if let url = client.safariURL {
+                LoginBrowser(url: url).ignoresSafeArea()
             }
         }
+        .confirmationDialog(
+            confirmationTitle,
+            isPresented: Binding(
+                get: { confirmation != nil },
+                set: { if !$0 { confirmation = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: confirmation
+        ) { item in
+            confirmationButtons(for: item)
+        } message: { item in
+            Text(confirmationMessage(for: item))
+        }
+        .alert(
+            "iDrug Connections",
+            isPresented: Binding(
+                get: { client.warning != nil && !showDevices && !showSupport },
+                set: { if !$0 { client.warning = nil } }
+            )
+        ) {
+            Button("ОК", role: .cancel) {}
+        } message: {
+            Text(client.warning ?? "")
+        }
     }
+
+    var supportToolbarButton: some View {
+        Button {
+            showSupport = true
+        } label: {
+            Label("Поддержка", systemImage: "bubble.left.and.bubble.right")
+        }
+        .accessibilityIdentifier("tab.support")
+    }
+
+    // MARK: - Confirmation Dialogs (Apple HIG Action Sheets)
+
+    private var confirmationTitle: String {
+        switch confirmation {
+        case .deleteServer(let s): "Удалить «\(s.title)»?"
+        case .removeAllLocations: "Удалить подписку и локации?"
+        case .unlinkDevice(_, let name): "Отвязать «\(name)»?"
+        case .logout: "Выйти из аккаунта?"
+        case nil: ""
+        }
+    }
+
+    private func confirmationMessage(for item: PendingConfirmation) -> String {
+        switch item {
+        case .deleteServer:
+            "Профиль будет удалён с этого iPhone."
+        case .removeAllLocations:
+            "С iPhone будут удалены ссылка подписки, локации и избранное. Аккаунт и оплаченный срок сохранятся."
+        case .unlinkDevice:
+            "Устройство освободит место в лимите вашей подписки."
+        case .logout:
+            "Подписка аккаунта будет отключена на этом iPhone."
+        }
+    }
+
+    @ViewBuilder private func confirmationButtons(for item: PendingConfirmation) -> some View {
+        switch item {
+        case .deleteServer(let server):
+            Button("Удалить локацию", role: .destructive) {
+                guard !cannotEditLocations else { return }
+                if client.library.servers.count <= 1 {
+                    performRemoveAll()
+                } else {
+                    client.edit { lib in
+                        lib.servers.removeAll { $0.id == server.id }
+                        if lib.selected == server.id {
+                            lib.selected = lib.servers.first?.id ?? ""
+                        }
+                    }
+                    latency.removeValue(forKey: server.id)
+                }
+            }
+        case .removeAllLocations:
+            Button("Удалить всё с iPhone", role: .destructive) {
+                performRemoveAll()
+            }
+        case .unlinkDevice(let id, _):
+            Button("Отвязать устройство", role: .destructive) {
+                client.run {
+                    guard let jwt = Vault.token else { throw ApiError.loginRequired }
+                    try await ApiClient.shared.deleteDevice(id: id, token: jwt)
+                    try await client.loadDevices(jwt)
+                }
+            }
+        case .logout:
+            Button("Выйти", role: .destructive) {
+                client.run { try client.logout() }
+            }
+        }
+        Button("Отмена", role: .cancel) {}
+    }
+
+    private func performRemoveAll() {
+        guard !cannotEditLocations else { return }
+        latencyTask?.cancel()
+        client.run {
+            try await client.removeAllLocations()
+            latency.removeAll()
+            search = ""
+            filter = .all
+            expanded = false
+        }
+    }
+
+    // MARK: - Importer Sheet
+
     var importer: some View {
         NavigationStack {
             Form {
-                Section("Ссылка HTTPS, URI, Base64 или JSON") {
-                    TextEditor(text:$raw).font(.body.monospaced()).frame(height:168).autocorrectionDisabled().textInputAutocapitalization(.never).accessibilityIdentifier("subscription.input")
-                    PasteButton(payloadType:String.self) { values in raw = values.first ?? "" }
+                Section {
+                    TextEditor(text: $raw)
+                        .font(.callout.monospaced())
+                        .frame(minHeight: 148)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .accessibilityIdentifier("subscription.input")
+
+                    HStack {
+                        PasteButton(payloadType: String.self) { values in
+                            raw = values.first ?? ""
+                        }
+                        Spacer()
+                        Button("Выбрать файл", systemImage: "doc.badge.plus") {
+                            choosingFile = true
+                        }
+                    }
+                } header: {
+                    Text("Ссылка подписки, URI, Base64 или JSON")
+                } footer: {
+                    Text("Поддерживаются Smart-маршруты iDrug, Xray JSON, VLESS/VMess/Trojan/Shadowsocks, Clash, sing-box, WireGuard и AmneziaWG.")
                 }
-                if let link = URL(string:raw.trimmingCharacters(in:.whitespacesAndNewlines)), link.scheme == "https" {
-                    if SubscriptionIdentity.trusted(link) {
-                        Label(hwid == 0 ? "HWID отключён" : "HWID iDrug включён",systemImage:"iphone")
-                    } else {
-                        Toggle("Передать HWID этому серверу",isOn:$partnerHWID)
-                        Text("Для \(link.host ?? "сервера") создаётся отдельный стабильный ID. Токен аккаунта не отправляется.").font(.footnote)
+
+                if let link = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+                   link.scheme?.lowercased() == "https" {
+                    Section("Идентификация устройства") {
+                        if SubscriptionIdentity.trusted(link) {
+                            Label(
+                                hwid == 0 ? "Передача HWID отключена в настройках" : "Используется защищённый HWID iDrug",
+                                systemImage: "checkmark.shield"
+                            )
+                            .foregroundStyle(.secondary)
+                        } else {
+                            Toggle("Передавать HWID этому серверу", isOn: $partnerHWID)
+                            Text("Для \(link.host ?? "внешнего сервера") создаётся изолированный идентификатор. Токен аккаунта iDrug не передаётся.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
-                Button("Открыть файл",systemImage:"doc.badge.plus") { choosingFile = true }
-                Text("Импортируются только прямые подключения без маршрутизации. Поддерживаются JSON Xray, узлы Clash и sing-box, WireGuard и AmneziaWG. Ручной импорт заменит подборку из аккаунта.").font(.footnote)
-            }.navigationTitle("Новый профиль")
+            }
+            .navigationTitle("Импорт профиля")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement:.cancellationAction) { Button("Отмена") { importing = false } }
-                ToolbarItem(placement:.confirmationAction) {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") { importing = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Импорт") {
                         let text = raw, allowed = partnerHWID
                         importing = false
-                        client.run { try await client.install(text,partnerHWID:allowed) }
-                    }.disabled(raw.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || client.busy)
-                     .accessibilityIdentifier("import.submit")
+                        client.run { try await client.install(text, partnerHWID: allowed) }
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || cannotEditLocations)
+                    .accessibilityIdentifier("import.submit")
                 }
             }
-        }.fileImporter(isPresented:$choosingFile,allowedContentTypes:[.data]) { selection in
+        }
+        .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data]) { selection in
             do {
                 let url = try selection.get()
                 let access = url.startAccessingSecurityScopedResource()
                 defer { if access { url.stopAccessingSecurityScopedResource() } }
-                guard let size = try url.resourceValues(forKeys:[.fileSizeKey]).fileSize, size <= SubscriptionParser.maxImportBytes else { throw SubscriptionError.tooLarge }
-                raw = try String(contentsOf:url,encoding:.utf8)
-            } catch { importing = false; client.warning = "Не удалось прочитать файл конфигурации." }
-        }.onAppear {
+                guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                      size <= SubscriptionParser.maxImportBytes else {
+                    throw SubscriptionError.tooLarge
+                }
+                raw = try String(contentsOf: url, encoding: .utf8)
+            } catch {
+                importing = false
+                client.warning = "Не удалось прочитать файл конфигурации."
+            }
+        }
+        .onAppear {
             #if DEBUG
-            if let fixture = ProcessInfo.processInfo.environment["IOS_IMPORT_FIXTURE"] { raw = fixture }
+            if let fixture = ProcessInfo.processInfo.environment["IOS_IMPORT_FIXTURE"] {
+                raw = fixture
+            }
             #endif
-        }.onDisappear { raw = ""; partnerHWID = false }
+        }
+        .onDisappear {
+            raw = ""
+            partnerHWID = false
+        }
     }
+
+    // MARK: - Settings Tab (Apple HIG Settings Form)
+
     var settings: some View {
         Form {
-            Picker("Тема",selection:$theme) {
-                Text("Системная").tag(0)
-                Text("Светлая").tag(1)
-                Text("Тёмная").tag(2)
-            }
-            Section("Компоненты VPN") {
-                VStack(alignment:.leading) { Text("Xray"); Text("26.10.21").font(.subheadline).foregroundStyle(.secondary) }
-                VStack(alignment:.leading) { Text("AmneziaWG"); Text("3.1.20260814").font(.subheadline).foregroundStyle(.secondary) }
-            }
-            Section("Подписки") {
-                Toggle("Обновлять при открытии",isOn:$autoUpdate)
-                Picker("Интервал",selection:$hours) {
-                    ForEach([1,3,6,12,24],id:\.self) { h in Text("Каждые \(h) ч").tag(h) }
+            Section("Оформление") {
+                Picker(selection: $appearance) {
+                    Text("Системное").tag(0)
+                    Text("Светлое").tag(1)
+                    Text("Тёмное").tag(2)
+                } label: {
+                    SettingsLabel(title: "Тема", symbol: "circle.lefthalf.filled", color: .indigo)
                 }
-                Toggle("Отложить при энергосбережении",isOn:$deferLow)
             }
-            Section("Идентификатор подписки") {
-                ForEach(0..<3,id:\.self) { n in
-                    Button { hwid = n } label: {
-                        Label(["Не отправлять","ID установки","Отдельный ID для сервера"][n],systemImage:n == hwid ? "largecircle.fill.circle" : "circle")
+
+            Section {
+                Menu {
+                    Button("Cloudflare · 1.1.1.1") { dns = "1.1.1.1" }
+                    Button("Google · 8.8.8.8") { dns = "8.8.8.8" }
+                    Button("Quad9 · 9.9.9.9") { dns = "9.9.9.9" }
+                } label: {
+                    HStack {
+                        SettingsLabel(title: "Быстрый выбор DNS", symbol: "network", color: .blue)
+                        Spacer()
+                        Text(dnsPresetName).foregroundStyle(.secondary)
                     }
                 }
-                Text("Для внешних подписок передача HWID требует согласия при импорте. Смена ID может занять ещё одно место.").font(.footnote)
+
+                HStack {
+                    Text("IP-адрес DNS")
+                    Spacer()
+                    TextField("1.1.1.1", text: $dns)
+                        .multilineTextAlignment(.trailing)
+                        .keyboardType(.numbersAndPunctuation)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                }
+
+                Toggle(isOn: $killSwitch) {
+                    SettingsLabel(title: "Строгий туннель (Kill Switch)", symbol: "lock.shield.fill", color: .green)
+                }
+            } header: {
+                Text("Сеть и маршрутизация")
+            } footer: {
+                Text("Smart-профили автоматически направляют российские сайты напрямую, а зарубежные и заблокированные сервисы — через VPN. Локальная сеть (AirPlay, роутер, принтеры) всегда доступна. Изменения сети применяются при следующем подключении.")
             }
-            Section("Конфиденциальность") {
-                Toggle("Аналитика Firebase",isOn:$analytics).onChange(of:analytics) { AppDelegate.changeAnalytics(analytics) }
+
+            Section {
+                Toggle(isOn: $autoUpdate) {
+                    SettingsLabel(title: "Автообновление", symbol: "arrow.triangle.2.circlepath", color: .teal)
+                }
+                if autoUpdate {
+                    Picker("Интервал", selection: $hours) {
+                        ForEach([1, 3, 6, 12, 24], id: \.self) { h in
+                            Text("Каждые \(h) ч").tag(h)
+                        }
+                    }
+                    Toggle("Откладывать при энергосбережении", isOn: $deferLow)
+                }
+            } header: {
+                Text("Подписки")
             }
-            Section("Сеть") {
-                TextField("IP DNS-сервера",text:$dns).autocorrectionDisabled().textInputAutocapitalization(.never)
-                Text("VPN действует для всех приложений. DNS применяется при следующем подключении. WireGuard использует DNS из профиля, если он задан.").font(.footnote)
+
+            Section {
+                Picker(selection: $hwid) {
+                    Text("Не отправлять").tag(0)
+                    Text("ID установки").tag(1)
+                    Text("Отдельный ID для домена").tag(2)
+                } label: {
+                    SettingsLabel(title: "Режим HWID", symbol: "iphone", color: .purple)
+                }
+
+                Toggle(isOn: $analytics) {
+                    SettingsLabel(title: "Аналитика Firebase", symbol: "chart.bar.fill", color: .orange)
+                }
+                .onChange(of: analytics) {
+                    AppDelegate.changeAnalytics(analytics)
+                }
+            } header: {
+                Text("Конфиденциальность")
+            } footer: {
+                Text("Внешние подписки получают изолированный HWID только с вашего согласия при импорте.")
             }
+
             if let issue = client.vpnIssue {
-                Section("Системный VPN") {
-                    Text(issue).font(.footnote)
-                    Button("Проверить заново") { client.run { await client.restoreVPN() } }
+                Section("Системный профиль VPN") {
+                    Text(issue).font(.footnote).foregroundStyle(.secondary)
+                    Button("Проверить разрешение VPN") {
+                        Task { await client.restoreVPN() }
+                    }
                 }
             }
-            ShareLink(item:"iDRUG iOS 1.0.0 Beta 2 · Xray 26.10.21 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)") {
-                Label("Поделиться диагностикой",systemImage:"square.and.arrow.up")
+
+            Section("Помощь и диагностика") {
+                Button {
+                    showSupport = true
+                } label: {
+                    SettingsLabel(title: "Чат с поддержкой", symbol: "bubble.left.and.bubble.right.fill", color: .blue)
+                }
+
+                ShareLink(
+                    item: "iDrug Connections iOS 1.0.0 · Xray 26.10.21 · AmneziaWG 3.1.20260814 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)"
+                ) {
+                    SettingsLabel(title: "Поделиться диагностикой", symbol: "square.and.arrow.up", color: .gray)
+                }
             }
-            Section("Данные на iPhone") {
-                clearLocations(.settings)
-                if !client.inactive { Text("Для удаления отключите VPN.").font(.footnote) }
+
+            Section("Ядро и версии") {
+                LabeledContent("Версия приложения", value: "1.0.0")
+                LabeledContent("Xray-core", value: "26.10.21")
+                LabeledContent("AmneziaWG", value: "3.1.20260814")
             }
-            Section("О приложении") {
-                LabeledContent("iDrug Connections",value:"1.0.0 Beta 2")
-                Text("Имени Бляденко Дениса").foregroundStyle(.secondary)
+
+            if !client.library.servers.isEmpty {
+                Section {
+                    Button(role: .destructive) {
+                        confirmation = .removeAllLocations
+                    } label: {
+                        Label("Удалить подписку и все локации", systemImage: "trash")
+                    }
+                    .disabled(cannotEditLocations)
+                } footer: {
+                    if !client.inactive {
+                        Text("Отключите VPN перед удалением сохранённых профилей.")
+                    }
+                }
             }
-        }.navigationTitle("Настройки")
+        }
+        .navigationTitle("Настройки")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                supportToolbarButton
+            }
+        }
+    }
+
+    private var dnsPresetName: String {
+        switch dns {
+        case "1.1.1.1", "1.0.0.1": "Cloudflare"
+        case "8.8.8.8", "8.8.4.4": "Google"
+        case "9.9.9.9": "Quad9"
+        default: "Свой"
+        }
     }
 }

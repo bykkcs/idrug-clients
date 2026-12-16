@@ -10,10 +10,56 @@ cp -R "$(go env GOMODCACHE)/github.com/xtls/xray-core@$version/." xray/
 chmod -R u+w xray
 cd xray
 patches="$root/../android/scripts/xray-patches"
-for name in activity-timer-lifetime xhttp-drain xhttp-reader-lifetime; do
-  patch -p1 < "$patches/$name.patch"
+native_path="$root/../android/scripts/native-path"
+
+for name in \
+  core \
+  activity-timer-lifetime \
+  transports \
+  xhttp-drain \
+  xhttp-reader-lifetime \
+  dns \
+  dns-tcp-cancellation \
+  dns-owner-lifetime \
+  dns-quic-lifetime \
+  dns-cache-publication \
+  dns-waiter-cancellation \
+  hysteria-lifetime \
+  grpc-drain \
+  udp-dispatcher-lifetime \
+  udp-dial-cancellation \
+  inbound_runtime \
+  observatory_network \
+  burst-network-lifetime \
+  burst-config-bounds; do
+  patch --batch --forward -p1 < "$patches/$name.patch"
 done
-sed -i '' 's/^func NewTun(/func newDarwinTun(/' proxy/tun/tun_darwin.go
+
+mkdir -p common/idrugpath
+cp "$native_path/gate.go" "$native_path/health.go" common/idrugpath/
+cp "$patches/persistent.go" app/dns/fakedns/idrug_persistent.go
+cp "$patches/udp_dial_context.go" transport/internet/idrug_udp_context.go
+cp "$patches/inbound_runtime.go" app/proxyman/inbound/idrug_runtime.go
+cp "$patches/dns_runtime.go" app/dns/idrug_runtime.go
+cp "$patches/dns_owner_lifetime.go" app/dns/idrug_owner_lifetime.go
+cp "$patches/hysteria_runtime.go" transport/internet/hysteria/idrug_runtime.go
+cp "$patches/grpc_runtime.go" transport/internet/grpc/idrug_runtime.go
+cp "$patches/xhttp_runtime.go" transport/internet/splithttp/idrug_runtime.go
+
+# Drop unused hot-reload protobuf rule slices inside DynamicMatcher (~12 MiB RAM savings in 50 MiB NE).
+python3 - <<'PY'
+for path, old, new in [
+    ("common/geodata/ip_registry.go", "NewDynamicIPMatcher(rules, m)", "NewDynamicIPMatcher(nil, m)"),
+    ("common/geodata/domain_registry.go", "NewDynamicDomainMatcher(rules, m)", "NewDynamicDomainMatcher(nil, m)"),
+    ("proxy/tun/tun_darwin.go", "\nfunc NewTun(", "\nfunc newDarwinTun("),
+]:
+    with open(path, "r", encoding="utf-8") as f:
+        text = f.read()
+    assert old in text, f"Expected pattern {old!r} in {path}"
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text.replace(old, new, 1))
+PY
+
 cp "$root/Core/packet.go" proxy/tun/packet_ios.go
 mkdir -p mobile
 cp "$root/Core/bridge.go" mobile/main.go

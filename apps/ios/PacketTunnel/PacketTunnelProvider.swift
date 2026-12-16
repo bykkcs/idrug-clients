@@ -1,64 +1,128 @@
 import NetworkExtension
 import Network
+import os
 
 final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
+    private struct State: Sendable {
+        var generation = 0
+        var running = false
+        var sent: UInt64 = 0
+        var received: UInt64 = 0
+        var pathSignature: String?
+    }
+
     private let control = DispatchQueue(label: "pw.idrug.lifecycle")
-    private let output = DispatchQueue(label: "pw.idrug.output")
-    private var generation = 0
-    private var running = false
-    private var sent: UInt64 = 0
-    private var received: UInt64 = 0
+    private let output = DispatchQueue(label: "pw.idrug.output", qos: .userInitiated)
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private var pathMonitor: NWPathMonitor?
+
+    private func resolveLaunchConfig(options: [String: NSObject]?) -> (data: Data, dns: String, isWire: Bool)? {
+        if let data = options?["profile"] as? Data, !data.isEmpty,
+           let dns = options?["dns"] as? String, IPv4Address(dns) != nil || IPv6Address(dns) != nil {
+            let isWire = (options?["wire"] as? NSNumber)?.boolValue == true
+            return (data, dns, isWire)
+        }
+        guard let proto = protocolConfiguration as? NETunnelProviderProtocol,
+              let saved = proto.providerConfiguration,
+              let dns = saved["dns"] as? String, IPv4Address(dns) != nil || IPv6Address(dns) != nil else {
+            return nil
+        }
+        let isWire = (saved["wire"] as? NSNumber)?.boolValue == true
+        if let compressed = saved["profileLzfse"] as? Data,
+           let decompressed = try? (compressed as NSData).decompressed(using: .lzfse) as Data,
+           !decompressed.isEmpty {
+            return (decompressed, dns, isWire)
+        }
+        if let raw = saved["profile"] as? Data, !raw.isEmpty {
+            return (raw, dns, isWire)
+        }
+        return nil
+    }
 
     override func startTunnel(options: [String: NSObject]?, completionHandler done: @escaping @Sendable (Error?) -> Void) {
-        guard let data = options?["profile"] as? Data, !data.isEmpty,
-              let dns = options?["dns"] as? String, IPv4Address(dns) != nil || IPv6Address(dns) != nil
-        else { done(NEVPNError(.configurationInvalid)); return }
-        let isWire = (options?["wire"] as? NSNumber)?.boolValue == true
+        guard let launch = resolveLaunchConfig(options: options) else {
+            done(NEVPNError(.configurationInvalid))
+            return
+        }
         control.async {
-            guard !self.running else { done(NEVPNError(.connectionFailed)); return }
-            self.generation += 1
-            let id = self.generation
-            guard data.withUnsafeBytes({ DrugStart($0.baseAddress, Int32($0.count)) }) == 0 else {
-                done(NEVPNError(.configurationInvalid)); return
+            let id: Int? = self.state.withLock { s in
+                guard !s.running else { return nil }
+                s.generation += 1
+                s.sent = 0
+                s.received = 0
+                s.pathSignature = nil
+                return s.generation
             }
-            self.running = true
-            self.sent = 0
-            self.received = 0
-            let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+            guard let id else {
+                done(NEVPNError(.connectionFailed))
+                return
+            }
+
+            guard launch.data.withUnsafeBytes({ DrugStart($0.baseAddress, Int32($0.count)) }) == 0 else {
+                done(NEVPNError(.configurationInvalid))
+                return
+            }
+
+            let stillCurrent = self.state.withLock { s -> Bool in
+                guard s.generation == id else { return false }
+                s.running = true
+                return true
+            }
+            guard stillCurrent else {
+                DrugStop()
+                done(NEVPNError(.connectionFailed))
+                return
+            }
+
+            let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "198.18.0.2")
             let v4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.255.252"])
             v4.includedRoutes = [.default()]
             let v6 = NEIPv6Settings(addresses: ["fd71:6472:7567::1"], networkPrefixLengths: [64])
             v6.includedRoutes = [.default()]
-            let profile = isWire ? (try? JSONSerialization.jsonObject(with:data) as? [String:Any]) : nil
-            let addresses = (profile?["addresses"] as? [String] ?? []).map { String($0.prefix(while:{$0 != "/"})) }
+
+            let profile = launch.isWire ? (try? JSONSerialization.jsonObject(with: launch.data) as? [String: Any]) : nil
+            let addresses = (profile?["addresses"] as? [String] ?? []).map { String($0.prefix(while: { $0 != "/" })) }
             let resolvers = (profile?["dns"] as? [String] ?? []).filter { IPv4Address($0) != nil || IPv6Address($0) != nil }
-            if profile?["uapi"] != nil {
-                if let address = addresses.first(where:{IPv4Address($0) != nil}) {
-                    let wg4 = NEIPv4Settings(addresses:[address],subnetMasks:["255.255.255.255"])
+
+            if let uapi = profile?["uapi"] as? String {
+                if let address = addresses.first(where: { IPv4Address($0) != nil }) {
+                    let wg4 = NEIPv4Settings(addresses: [address], subnetMasks: ["255.255.255.255"])
                     wg4.includedRoutes = [.default()]
                     settings.ipv4Settings = wg4
-                } else { settings.ipv4Settings = v4 }
-                if let address = addresses.first(where:{IPv6Address($0) != nil}) {
-                    let wg6 = NEIPv6Settings(addresses:[address],networkPrefixLengths:[128])
+                } else {
+                    settings.ipv4Settings = v4
+                }
+                let hasIPv6Allowed = uapi.split(separator: "\n").contains { $0.hasPrefix("allowed_ip=") && $0.contains(":") }
+                if hasIPv6Allowed, let address = addresses.first(where: { IPv6Address($0) != nil }) {
+                    let wg6 = NEIPv6Settings(addresses: [address], networkPrefixLengths: [128])
                     wg6.includedRoutes = [.default()]
                     settings.ipv6Settings = wg6
-                } else { settings.ipv6Settings = v6 }
-                settings.mtu = NSNumber(value:profile?["mtu"] as? Int ?? 1280)
+                } else {
+                    settings.ipv6Settings = nil
+                }
+                settings.mtu = NSNumber(value: profile?["mtu"] as? Int ?? 1280)
             } else {
-            settings.ipv4Settings = v4
-            settings.ipv6Settings = v6
-            settings.mtu = 1400
+                settings.ipv4Settings = v4
+                settings.ipv6Settings = v6
+                settings.mtu = 1400
             }
-            settings.dnsSettings = NEDNSSettings(servers: resolvers.isEmpty ? [dns] : resolvers)
+
+            settings.dnsSettings = NEDNSSettings(servers: resolvers.isEmpty ? [launch.dns] : resolvers)
             settings.dnsSettings?.matchDomains = [""]
+
             self.setTunnelNetworkSettings(settings) { error in
                 self.control.async {
-                    guard self.generation == id else { done(NEVPNError(.connectionFailed)); return }
+                    let valid = self.state.withLock { $0.generation == id && $0.running }
+                    guard valid else {
+                        done(NEVPNError(.connectionFailed))
+                        return
+                    }
                     if let error {
                         self.shutdown()
                         done(error)
                         return
                     }
+                    self.startPathMonitor(id: id)
                     self.read(id)
                     self.output.async { self.write(id) }
                     done(nil)
@@ -67,62 +131,131 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
     }
 
+    private func startPathMonitor(id: Int) {
+        pathMonitor?.cancel()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let sig = "\(path.status)-\(path.availableInterfaces.map(\.name).joined(separator: ","))"
+            let shouldNotify = self.state.withLock { s -> Bool in
+                guard s.generation == id && s.running else { return false }
+                let previous = s.pathSignature
+                s.pathSignature = sig
+                return previous != nil && previous != sig
+            }
+            if shouldNotify {
+                DrugNetworkChanged(path.status == .satisfied ? 1 : 0)
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: control)
+    }
+
     private func read(_ id: Int) {
         packetFlow.readPackets { [weak self] packets, _ in
             guard let self else { return }
-            self.control.async {
-                guard self.generation == id else { return }
-                for packet in packets {
-                    let n = packet.withUnsafeBytes { DrugFeed($0.baseAddress, Int32($0.count)) }
-                    if n > 0 { self.sent += UInt64(n) }
+            guard self.state.withLock({ $0.generation == id && $0.running }) else { return }
+            var totalSent: UInt64 = 0
+            for packet in packets {
+                let n = packet.withUnsafeBytes { DrugFeed($0.baseAddress, Int32($0.count)) }
+                if n > 0 { totalSent += UInt64(n) }
+            }
+            if totalSent > 0 {
+                self.state.withLock { s in
+                    if s.generation == id { s.sent += totalSent }
                 }
+            }
+            if self.state.withLock({ $0.generation == id && $0.running }) {
                 self.read(id)
             }
         }
     }
 
     private func write(_ id: Int) {
-        var buffer = [UInt8](repeating: 0, count: 65535)
-        var failedSince: TimeInterval?
-        while control.sync(execute: { generation == id }) {
-            let count = buffer.withUnsafeMutableBytes { DrugRead($0.baseAddress, Int32($0.count)) }
-            guard count >= 0 else { break }
-            if count == 0 { continue }
-            let accepted = autoreleasepool { () -> Bool in
-                let packet = Data(buffer.prefix(Int(count)))
-                let family = NSNumber(value: buffer[0] >> 4 == 6 ? AF_INET6 : AF_INET)
-                return control.sync {
-                    guard generation == id else { return false }
-                    let ok = packetFlow.writePackets([packet], withProtocols: [family])
-                    if ok { received += UInt64(count) }
-                    return ok
+        let maxBatch = 32
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        var sizes = [UInt16](repeating: 0, count: maxBatch)
+
+        while state.withLock({ $0.generation == id && $0.running }) {
+            let count = buffer.withUnsafeMutableBytes { bufPtr in
+                sizes.withUnsafeMutableBufferPointer { sizePtr in
+                    DrugReadBatch(bufPtr.baseAddress, Int32(bufPtr.count), sizePtr.baseAddress, Int32(maxBatch))
                 }
             }
-            if accepted { failedSince = nil }
-            else {
-                // A single drop under backpressure must not kill the VPN.
-                let now = ProcessInfo.processInfo.systemUptime
-                if let since = failedSince, now - since > 5 { break }
-                if failedSince == nil { failedSince = now }
-                Thread.sleep(forTimeInterval:0.005)
+            guard count >= 0 else { break }
+            if count == 0 { continue }
+
+            let accepted = autoreleasepool { () -> Bool in
+                let packetCount = Int(count)
+                var packets = [Data]()
+                var families = [NSNumber]()
+                packets.reserveCapacity(packetCount)
+                families.reserveCapacity(packetCount)
+                var offset = 0
+                var batchBytes: UInt64 = 0
+
+                for i in 0..<packetCount {
+                    let length = Int(sizes[i])
+                    guard length > 0, offset + length <= buffer.count else { break }
+                    let firstByte = buffer[offset]
+                    packets.append(Data(buffer[offset..<(offset + length)]))
+                    families.append(NSNumber(value: (firstByte >> 4) == 6 ? AF_INET6 : AF_INET))
+                    offset += length
+                    batchBytes += UInt64(length)
+                }
+                guard !packets.isEmpty, state.withLock({ $0.generation == id && $0.running }) else {
+                    return true
+                }
+                let ok = packetFlow.writePackets(packets, withProtocols: families)
+                if ok {
+                    state.withLock { s in
+                        if s.generation == id { s.received += batchBytes }
+                    }
+                }
+                return ok
+            }
+
+            if !accepted {
+                Thread.sleep(forTimeInterval: 0.002)
             }
         }
+
         control.async {
-            if self.generation == id {
+            let shouldCancel = self.state.withLock { $0.generation == id && $0.running }
+            if shouldCancel {
                 self.shutdown()
                 self.cancelTunnelWithError(NEVPNError(.connectionFailed))
             }
         }
     }
 
+    override func sleep(completionHandler: @escaping () -> Void) {
+        DrugSetSleep(1)
+        completionHandler()
+    }
+
+    override func wake() {
+        DrugSetSleep(0)
+    }
+
     override func handleAppMessage(_ messageData: Data, completionHandler: (@Sendable (Data?) -> Void)?) {
-        control.async { completionHandler?(try? JSONEncoder().encode([self.sent, self.received])) }
+        let pair = state.withLock { [$0.sent, $0.received] }
+        completionHandler?(try? JSONEncoder().encode(pair))
     }
 
     private func shutdown() {
-        generation += 1
-        if running { DrugStop() }
-        running = false
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        let wasRunning = state.withLock { s -> Bool in
+            s.generation += 1
+            let active = s.running
+            s.running = false
+            s.pathSignature = nil
+            return active
+        }
+        if wasRunning {
+            DrugStop()
+        }
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler done: @escaping @Sendable () -> Void) {

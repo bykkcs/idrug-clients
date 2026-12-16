@@ -8,46 +8,101 @@ import Crypto
 import Yams
 #endif
 
-typealias ObjectMap = [String:Any]
+typealias ObjectMap = [String: Any]
+typealias ResourceTable = [String: [String: [String]]]
 
-struct Server: Identifiable, Codable, Sendable {
+struct ParsedSubscription: Sendable {
+    var servers: [Server]
+    var rejected: Int
+    var resources: ResourceTable
+}
+
+struct Server: Identifiable, Codable, Sendable, Equatable {
     let id: String
     let name: String
     let kind: String
     let config: Data
     var favorite = false
+    var isSmart = false
+
     var wire: Bool { kind == "AmneziaWG" || kind == "WireGuard" }
 
+    init(id: String, name: String, kind: String, config: Data, favorite: Bool = false, isSmart: Bool = false) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.config = config
+        self.favorite = favorite
+        self.isSmart = isSmart
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, kind, config, favorite, isSmart
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        kind = try c.decode(String.self, forKey: .kind)
+        config = try c.decode(Data.self, forKey: .config)
+        favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
+        if let explicit = try c.decodeIfPresent(Bool.self, forKey: .isSmart) {
+            isSmart = explicit
+        } else {
+            let lower = name.lowercased()
+            isSmart = ["🧠", "smart", "смарт", "лучший для вас", "автовыбор"].contains { lower.contains($0) }
+        }
+    }
+
     static func parse(_ data: Data) throws -> ([Server], Int) {
+        let bundle = try parseBundle(data)
+        return (bundle.servers, bundle.rejected)
+    }
+
+    static func parseBundle(_ data: Data) throws -> ParsedSubscription {
         guard data.count <= SubscriptionParser.maxImportBytes else { throw SubscriptionError.tooLarge }
-        let raw = String(decoding:data,as:UTF8.self).trimmingCharacters(in:CharacterSet(charactersIn:"\u{feff} \n\r\t"))
-        let body = SubscriptionParser.decodeBase64(raw).flatMap {String(data:$0,encoding:.utf8)}?.trimmingCharacters(in:.whitespacesAndNewlines) ?? raw
+        let raw = String(decoding: data, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\u{feff} \n\r\t"))
+        let body = SubscriptionParser.decodeBase64(raw).flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? raw
         var batch = SubscriptionBatch()
+        var extractedResources: ResourceTable = [:]
+
         if body.hasPrefix("[Interface]") || body.hasPrefix("[Device]") {
-            batch = try SubscriptionParser.parseSubscription(data:Data(body.utf8))
+            batch = try SubscriptionParser.parseSubscription(data: Data(body.utf8))
         } else if body.hasPrefix("{") || body.hasPrefix("[") {
             var json = Data(body.utf8)
+            if let rootObj = try? JSONSerialization.jsonObject(with: json) as? ObjectMap,
+               let rawRes = rootObj["resources"] as? ObjectMap {
+                extractedResources = Self.decodeResourceTable(rawRes)
+            }
             if body.lowercased().contains("amneziawg") || body.lowercased().contains("wireguard") {
                 func normalize(_ object: Any) -> Any {
                     if let items = object as? [Any] { return items.map(normalize) }
                     guard var m = object as? ObjectMap else { return object }
                     if let entries = m["profiles"] as? [Any] { m["profiles"] = entries.map(normalize) }
-                    if ["amneziawg","wireguard"].contains((m["type"] as? String ?? "").lowercased()), var servers = m["servers"] as? [ObjectMap] {
+                    if ["amneziawg", "wireguard"].contains((m["type"] as? String ?? "").lowercased()),
+                       var servers = m["servers"] as? [ObjectMap] {
                         m["type"] = "amneziawg"
                         for i in servers.indices {
-                            if let text = servers[i]["config"] as? String, let data = SubscriptionParser.decodeBase64(text), let ini = String(data:data,encoding:.utf8) { servers[i]["config"] = ini }
+                            if let text = servers[i]["config"] as? String,
+                               let decoded = SubscriptionParser.decodeBase64(text),
+                               let ini = String(data: decoded, encoding: .utf8) {
+                                servers[i]["config"] = ini
+                            }
                         }
                         m["servers"] = servers
                     }
                     return m
                 }
-                json = try JSONSerialization.data(withJSONObject:normalize(JSONSerialization.jsonObject(with:json)))
+                json = try JSONSerialization.data(withJSONObject: normalize(JSONSerialization.jsonObject(with: json)))
             }
-            batch = try SubscriptionParser.parseSubscription(data:json)
+            batch = try SubscriptionParser.parseSubscription(data: json)
         } else if body.contains("proxies:") {
             #if canImport(Yams)
-            guard data.count <= 2097152, let map = try Yams.load(yaml:body) as? ObjectMap,
-                  let nodes = map["proxies"] as? [ObjectMap], nodes.count <= 200 else { throw SubscriptionError.invalid }
+            guard data.count <= 2_097_152,
+                  let map = try Yams.load(yaml: body) as? ObjectMap,
+                  let nodes = map["proxies"] as? [ObjectMap],
+                  nodes.count <= 200 else { throw SubscriptionError.invalid }
             for node in nodes {
                 if let profile = try? convert(node) { batch.profiles.append(.json(profile)) }
                 else { batch.rejected += 1 }
@@ -56,130 +111,239 @@ struct Server: Identifiable, Codable, Sendable {
             throw SubscriptionError.unsupported
             #endif
         } else {
-            let lines = body.split(whereSeparator:\.isNewline)
+            let lines = body.split(whereSeparator: \.isNewline)
             guard lines.count <= 2000 else { throw SubscriptionError.tooLarge }
             for row in lines {
-                var line = row.trimmingCharacters(in:.whitespaces)
-                for scheme in ["wg://","wireguard://"] where line.lowercased().hasPrefix(scheme) {
+                var line = row.trimmingCharacters(in: .whitespaces)
+                for scheme in ["wg://", "wireguard://"] where line.lowercased().hasPrefix(scheme) {
                     line = "awg://" + line.dropFirst(scheme.count)
                 }
                 if line.isEmpty || line.hasPrefix("#") { continue }
                 if line.lowercased().hasPrefix("vmess://"),
                    let bytes = SubscriptionParser.decodeBase64(String(line.dropFirst(8))),
-                   var node = try? JSONSerialization.jsonObject(with:bytes) as? ObjectMap {
+                   var node = try? JSONSerialization.jsonObject(with: bytes) as? ObjectMap {
                     node["type"] = "vmess"
                     node["network"] = node["net"]
                     if let p = try? convert(node) { batch.profiles.append(.json(p)) }
                     else { batch.rejected += 1 }
-                } else if line.contains("://"), let p = try? SubscriptionParser.parseSubscription(data:Data(line.utf8)).profiles.first {
+                } else if line.contains("://"),
+                          let p = try? SubscriptionParser.parseSubscription(data: Data(line.utf8)).profiles.first {
                     batch.profiles.append(p)
-                } else { batch.rejected += 1 }
+                } else {
+                    batch.rejected += 1
+                }
                 guard batch.profiles.count <= 200 else { throw SubscriptionError.tooLarge }
             }
         }
-        var result = [Server](), seen = Set<String>(), rejected = batch.rejected, total = 0
+
+        var result = [Server]()
+        var seen = Set<String>()
+        var rejected = batch.rejected
+        var total = 0
+
         func add(_ item: Server?) throws {
             guard let item else { rejected += 1; return }
-            guard !excluded(item.name) else { return }
             if seen.insert(item.id).inserted {
                 total += item.config.count
-                guard result.count < 200, total <= 48*1024*1024 else { throw SubscriptionError.tooLarge }
+                guard result.count < 200, total <= 48 * 1024 * 1024 else { throw SubscriptionError.tooLarge }
                 result.append(item)
             }
         }
+
         for item in batch.profiles {
             switch item {
-            case .awg(let p): try add(try? wireGuard(p))
+            case .awg(let p):
+                try add(try? wireGuard(p))
             case .json(let p):
-                if excluded(p.summary.name) || p.summary.hasBalancer { continue }
-                if p.summary.engine == .xray { try add(try? xray(p)) }
-                else {
-                    guard p.document["route"] == nil else { continue }
+                if p.summary.engine == .xray {
+                    try add(try? xray(p, resources: extractedResources))
+                } else {
                     for node in p.document["outbounds"] as? [ObjectMap] ?? [] {
-                        if ["selector","urltest","direct","block","dns"].contains(node["type"] as? String ?? "") { continue }
-                        try add(try? xray(convert(node)))
+                        if ["selector", "urltest", "direct", "block", "dns"].contains(node["type"] as? String ?? "") {
+                            continue
+                        }
+                        try add(try? xray(convert(node), resources: extractedResources))
                     }
                 }
             }
         }
+
         guard !result.isEmpty else { throw SubscriptionError.unsupported }
-        return (result,rejected)
+        return ParsedSubscription(servers: result, rejected: rejected, resources: extractedResources)
+    }
+
+    static func decodeResourceTable(_ raw: ObjectMap) -> ResourceTable {
+        var out: ResourceTable = [:]
+        for (kind, value) in raw {
+            guard let groups = value as? ObjectMap else { continue }
+            var map = [String: [String]]()
+            for (code, items) in groups {
+                if let list = items as? [String] {
+                    map[code] = list
+                }
+            }
+            if !map.isEmpty { out[kind] = map }
+        }
+        return out
     }
 
     static func safe(_ value: Any) -> Bool {
         if let m = value as? ObjectMap {
-            for (key,v) in m {
+            for (key, v) in m {
                 let k = key.lowercased()
-                if ["keyfile","certificatefile","masterkeylog","script","interface","sockoptfile","logfile","finalrules","webhook","unixsocket","echconfiglistfile"].contains(k) || (k == "allowinsecure" && (v as? Bool) != false) || !safe(v) { return false }
+                if ["keyfile", "certificatefile", "masterkeylog", "script", "interface", "sockoptfile", "logfile", "finalrules", "webhook", "unixsocket", "echconfiglistfile"].contains(k)
+                    || (k == "allowinsecure" && (v as? Bool) != false)
+                    || !safe(v) {
+                    return false
+                }
             }
-        } else if let a = value as? [Any] { return a.allSatisfy(safe) }
+        } else if let a = value as? [Any] {
+            return a.allSatisfy(safe)
+        }
         return true
     }
 
-    static func xray(_ profile: ImportedProfile) throws -> Server {
+    static func xray(_ profile: ImportedProfile, resources: ResourceTable = [:]) throws -> Server {
         let src = profile.document
-        guard let outs = src["outbounds"] as? [ObjectMap], outs.count <= 64,
-              let primary = outs.first(where:{!["freedom","blackhole","dns","loopback"].contains($0["protocol"] as? String ?? "")}),
+        guard var outs = src["outbounds"] as? [ObjectMap], outs.count <= 64,
+              let primary = outs.first(where: { !["freedom", "blackhole", "dns", "loopback"].contains($0["protocol"] as? String ?? "") }),
               let kind = primary["protocol"] as? String, safe(outs),
-              outs.allSatisfy({ ["vless","vmess","shadowsocks","trojan","socks","http","wireguard","freedom","blackhole","dns","loopback","hysteria","hysteria2","tuic"].contains($0["protocol"] as? String ?? "") }) else { throw SubscriptionError.unsupported }
-        let doc = try direct(src,name:profile.summary.name)
+              outs.allSatisfy({ ["vless", "vmess", "shadowsocks", "trojan", "socks", "http", "wireguard", "freedom", "blackhole", "dns", "loopback", "hysteria", "hysteria2", "tuic"].contains($0["protocol"] as? String ?? "") })
+        else { throw SubscriptionError.unsupported }
+
+        var routing = src["routing"] as? ObjectMap ?? [:]
+        var rules = routing["rules"] as? [ObjectMap] ?? []
+        let tags = Set((src["inbounds"] as? [ObjectMap] ?? []).compactMap { $0["tag"] as? String })
+        for i in rules.indices {
+            if let original = rules[i]["inboundTag"] as? [String] {
+                rules[i]["inboundTag"] = Array(Set(original.map { tags.contains($0) ? "packet" : $0 }))
+            }
+        }
+        routing["rules"] = rules
+
+        let smartDetected = Self.detectSmart(name: profile.summary.name, src: src, hasBalancer: profile.summary.hasBalancer, rules: rules)
+
+        if rules.isEmpty && !profile.summary.hasBalancer && profile.summary.endpointCount == 1
+            && primary["proxySettings"] == nil && src["dns"] == nil
+            && outs.dropFirst().allSatisfy({ ["freedom", "blackhole"].contains($0["protocol"] as? String ?? "") }) {
+            outs = [primary]
+        }
+
+        var inbound: ObjectMap = [
+            "protocol": "tun",
+            "tag": "packet",
+            "settings": ["name": "packetFlow", "mtu": 1400] as ObjectMap
+        ]
+        if smartDetected || !rules.isEmpty {
+            inbound["sniffing"] = [
+                "enabled": true,
+                "destOverride": ["http", "tls", "quic"],
+                "routeOnly": true
+            ] as ObjectMap
+        }
+
+        var doc: ObjectMap = [
+            "inbounds": [inbound],
+            "outbounds": outs,
+            "log": ["loglevel": "none"]
+        ]
+        if !routing.isEmpty && (!rules.isEmpty || !(routing["balancers"] as? [Any] ?? []).isEmpty) {
+            doc["routing"] = routing
+        }
+        for key in ["observatory", "burstObservatory", "dns", "policy", "fakedns"] {
+            if let val = src[key] { doc[key] = val }
+        }
+
+        Self.clampMobileObservatory(&doc)
+
+        // Validate geoip/geosite references against envelope + bundled tables without bloating stored JSON.
+        var validationCopy = doc
+        try Self.expand(&validationCopy, resources: resources, allowUnresolvedWhenNoBundle: false)
         guard safe(doc) else { throw SubscriptionError.unsupported }
+
         let stream = primary["streamSettings"] as? ObjectMap
-        let net = (stream?["network"] as? String ?? "tcp").uppercased()
-        return Server(id:profile.summary.id,name:profile.summary.name,kind:kind.uppercased()+" · "+net,config:try JSONSerialization.data(withJSONObject:doc,options:.sortedKeys))
+        let net = profile.summary.hasBalancer ? "Smart" : (stream?["network"] as? String ?? "tcp").uppercased()
+        let encoded = try JSONSerialization.data(withJSONObject: doc, options: .sortedKeys)
+        return Server(
+            id: profile.summary.id,
+            name: profile.summary.name,
+            kind: kind.uppercased() + " · " + net,
+            config: encoded,
+            isSmart: smartDetected
+        )
     }
+
     static func convert(_ n: ObjectMap) throws -> ImportedProfile {
         let proto = n["type"] as? String ?? ""
-        guard let host = (n["server"] ?? n["add"]) as? String, let port = Int(String(describing:n["server_port"] ?? n["port"] ?? "")), (1...65535).contains(port),
+        guard let host = (n["server"] ?? n["add"]) as? String,
+              let port = Int(String(describing: n["server_port"] ?? n["port"] ?? "")),
+              (1...65535).contains(port),
               n["detour"] == nil, n["plugin"] == nil else { throw SubscriptionError.invalid }
-        var endpoint: ObjectMap = ["address":host,"port":port]
-        let method = ["ss":"shadowsocks","socks5":"socks"][proto] ?? proto
+        var endpoint: ObjectMap = ["address": host, "port": port]
+        let method = ["ss": "shadowsocks", "socks5": "socks"][proto] ?? proto
         let key: String
         switch method {
-        case "vless","vmess":
+        case "vless", "vmess":
             guard let id = (n["uuid"] ?? n["id"]) as? String else { throw SubscriptionError.invalid }
-            var user: ObjectMap = ["id":id]
-            if method == "vless" { user["encryption"] = "none"; user["flow"] = n["flow"] }
-            else { user["security"] = n["scy"] as? String ?? "auto" }
+            var user: ObjectMap = ["id": id]
+            if method == "vless" {
+                user["encryption"] = "none"
+                user["flow"] = n["flow"]
+            } else {
+                user["security"] = n["scy"] as? String ?? "auto"
+            }
             endpoint["users"] = [user]
             key = "vnext"
-        case "trojan","shadowsocks":
+        case "trojan", "shadowsocks":
             guard let password = n["password"] as? String else { throw SubscriptionError.invalid }
             endpoint["password"] = password
             endpoint["method"] = n["method"] ?? n["cipher"]
             key = "servers"
-        case "socks","http":
-            if let name = n["username"] as? String { endpoint["users"] = [["user":name,"pass":n["password"] as? String ?? ""]] }
+        case "socks", "http":
+            if let name = n["username"] as? String {
+                endpoint["users"] = [["user": name, "pass": n["password"] as? String ?? ""]]
+            }
             key = "servers"
-        default: throw SubscriptionError.unsupported
+        default:
+            throw SubscriptionError.unsupported
         }
         let tls = n["tls"] as? ObjectMap ?? [:]
         let reality = (tls["reality"] ?? n["reality-opts"]) as? ObjectMap
-        guard n["skip-cert-verify"] as? Bool != true, tls["insecure"] as? Bool != true else { throw SubscriptionError.unsupported }
+        guard n["skip-cert-verify"] as? Bool != true, tls["insecure"] as? Bool != true else {
+            throw SubscriptionError.unsupported
+        }
         let transport = n["transport"] as? ObjectMap ?? [:]
         let net = transport["type"] as? String ?? n["network"] as? String ?? "tcp"
-        let opts = n[net+"-opts"] as? ObjectMap ?? transport
+        let opts = n[net + "-opts"] as? ObjectMap ?? transport
         let sni = (tls["server_name"] ?? n["servername"] ?? n["sni"]) as? String ?? host
-        var stream: ObjectMap = ["network":net]
+        var stream: ObjectMap = ["network": net]
         if let r = reality, let pbk = (r["public_key"] ?? r["public-key"]) as? String {
             stream["security"] = "reality"
-            stream["realitySettings"] = ["serverName":sni,"publicKey":pbk,"shortId":(r["short_id"] ?? r["short-id"]) as? String ?? "","fingerprint":"chrome"]
+            stream["realitySettings"] = [
+                "serverName": sni,
+                "publicKey": pbk,
+                "shortId": (r["short_id"] ?? r["short-id"]) as? String ?? "",
+                "fingerprint": "chrome"
+            ]
         } else if proto == "trojan" || n["tls"] as? Bool == true || n["tls"] as? String == "tls" || tls["enabled"] as? Bool == true {
             stream["security"] = "tls"
-            stream["tlsSettings"] = ["serverName":sni.isEmpty ? host : sni,"fingerprint":"chrome"]
+            stream["tlsSettings"] = ["serverName": sni.isEmpty ? host : sni, "fingerprint": "chrome"]
         }
         let path = (opts["path"] ?? n["path"]) as? String ?? "/"
-        let headers = opts["headers"] as? [String:String] ?? [:]
+        let headers = opts["headers"] as? [String: String] ?? [:]
         switch net {
-        case "ws","xhttp","httpupgrade":
-            stream[net+"Settings"] = ["path":path,"host":headers["Host"] ?? n["host"] as? String ?? "","headers":headers] as ObjectMap
-        case "grpc": stream["grpcSettings"] = ["serviceName":(opts["service_name"] ?? opts["grpc-service-name"]) as? String ?? path]
-        case "tcp","raw": break
-        default: throw SubscriptionError.unsupported
+        case "ws", "xhttp", "httpupgrade":
+            stream[net + "Settings"] = ["path": path, "host": headers["Host"] ?? n["host"] as? String ?? "", "headers": headers] as ObjectMap
+        case "grpc":
+            stream["grpcSettings"] = ["serviceName": (opts["service_name"] ?? opts["grpc-service-name"]) as? String ?? path]
+        case "tcp", "raw":
+            break
+        default:
+            throw SubscriptionError.unsupported
         }
-        let out: ObjectMap = ["tag":"proxy","protocol":method,"settings":[key:[endpoint]],"streamSettings":stream]
+        let out: ObjectMap = ["tag": "proxy", "protocol": method, "settings": [key: [endpoint]], "streamSettings": stream]
         let name = (n["name"] ?? n["ps"] ?? n["tag"]) as? String ?? host
-        return try ConfigParser.inspect(document:["remarks":name,"outbounds":[out]],index:0)
+        return try ConfigParser.inspect(document: ["remarks": name, "outbounds": [out]], index: 0)
     }
 }
 
@@ -187,20 +351,29 @@ extension Server {
     static func wireGuard(_ p: AwgProfile) throws -> Server {
         var lines = [String](), addresses = [String](), dns = [String]()
         var mtu = 1280, special = false
-        let aliases = ["privatekey":"private_key","publickey":"public_key","presharedkey":"preshared_key","persistentkeepalive":"persistent_keepalive_interval","endpoint":"endpoint","listenport":"listen_port"]
+        let aliases = [
+            "privatekey": "private_key",
+            "publickey": "public_key",
+            "presharedkey": "preshared_key",
+            "persistentkeepalive": "persistent_keepalive_interval",
+            "endpoint": "endpoint",
+            "listenport": "listen_port"
+        ]
         var peer = false, pub = false, endpoint = false, allowed = false, priv = false
-        for line in p.ini.split(separator:"\n") {
-            if line == "[Peer]" {
+        for line in p.ini.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") { continue }
+            if trimmed == "[Peer]" {
                 if peer && !(endpoint && pub && allowed) { throw SubscriptionError.invalid }
                 peer = true; pub = false; endpoint = false; allowed = false
                 continue
             }
-            if line == "[Interface]" { continue }
-            let pair = line.split(separator:"=",maxSplits:1).map { $0.trimmingCharacters(in:.whitespaces) }
+            if trimmed == "[Interface]" || trimmed == "[Device]" { continue }
+            let pair = trimmed.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
             guard pair.count == 2, !pair[1].isEmpty else { throw SubscriptionError.invalid }
             let key = pair[0].lowercased()
             let v = pair[1]
-            let list = v.split(separator:",").map { $0.trimmingCharacters(in:.whitespaces) }
+            let list = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
             switch key {
             case "address": addresses += list
             case "dns": dns += list
@@ -208,25 +381,40 @@ extension Server {
             case "allowedips":
                 guard peer && pub else { throw SubscriptionError.invalid }
                 allowed = !list.isEmpty
-                lines += list.map { "allowed_ip="+$0 }
-            case "privatekey","publickey","presharedkey":
-                guard let bytes = Data(base64Encoded:v), bytes.count == 32, let field = aliases[key] else { throw SubscriptionError.invalid }
+                lines += list.map { "allowed_ip=" + $0 }
+            case "privatekey", "publickey", "presharedkey":
+                guard let bytes = Data(base64Encoded: v), bytes.count == 32, let field = aliases[key] else {
+                    throw SubscriptionError.invalid
+                }
                 if key == "privatekey" { priv = true }
                 if key == "publickey" { pub = true }
-                lines.append(field+"="+bytes.map { String(format:"%02x",$0) }.joined())
-            case "endpoint","listenport","persistentkeepalive":
+                lines.append(field + "=" + bytes.map { String(format: "%02x", $0) }.joined())
+            case "endpoint", "listenport", "persistentkeepalive":
                 if key == "endpoint" { endpoint = true }
-                lines.append((aliases[key] ?? key)+"="+v)
-            case "jc","jmin","jmax","s1","s2","s3","s4","h1","h2","h3","h4","i1","i2","i3","i4","i5":
+                lines.append((aliases[key] ?? key) + "=" + v)
+            case "jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4", "i1", "i2", "i3", "i4", "i5":
                 special = true
-                lines.append(key+"="+v)
-            default: throw SubscriptionError.unsupported
+                lines.append(key + "=" + v)
+            default:
+                throw SubscriptionError.unsupported
             }
         }
-        guard lines.contains("allowed_ip=0.0.0.0/0"), peer && priv && endpoint && pub && allowed, !addresses.isEmpty, (1280...1500).contains(mtu) else { throw SubscriptionError.invalid }
-        let doc: ObjectMap = ["uapi":lines.joined(separator:"\n")+"\n","mtu":mtu,"addresses":addresses,"dns":dns]
-        let hash = SHA256.hash(data:Data(p.ini.utf8)).map { String(format:"%02x",$0) }.joined()
+        guard peer && priv && endpoint && pub && allowed, !addresses.isEmpty, (1280...1500).contains(mtu) else {
+            throw SubscriptionError.invalid
+        }
+        let doc: ObjectMap = [
+            "uapi": lines.joined(separator: "\n") + "\n",
+            "mtu": mtu,
+            "addresses": addresses,
+            "dns": dns
+        ]
+        let hash = SHA256.hash(data: Data(p.ini.utf8)).map { String(format: "%02x", $0) }.joined()
         let title = p.name == "AmneziaWG" ? p.host : p.name
-        return Server(id:"wg:"+hash,name:title,kind:special ? "AmneziaWG" : "WireGuard",config:try JSONSerialization.data(withJSONObject:doc,options:.sortedKeys))
+        return Server(
+            id: "wg:" + hash,
+            name: title,
+            kind: special ? "AmneziaWG" : "WireGuard",
+            config: try JSONSerialization.data(withJSONObject: doc, options: .sortedKeys)
+        )
     }
 }

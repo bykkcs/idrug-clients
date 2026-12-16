@@ -8,11 +8,13 @@ case "${1:-all}" in
     ;;
   device)
     swift Scripts/Icon.swift
+    gzip -dc ../android/ui/src/main/resources/idrug/incy-routing.json.gz > App/Routing.json
     xcodegen generate
     xcodebuild -resolvePackageDependencies -project iDrug.xcodeproj -scheme iDrug -derivedDataPath build/Derived
     xcodebuild -quiet -showBuildTimingSummary -disableAutomaticPackageResolution -project iDrug.xcodeproj -scheme iDrug -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/Derived CODE_SIGNING_ALLOWED=NO ARCHS=arm64 build
     ;;
   test)
+    gzip -dc ../android/ui/src/main/resources/idrug/incy-routing.json.gz > App/Routing.json
     sim=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,ds in sorted(json.load(sys.stdin)["devices"].items(),reverse=True) if "iOS" in k for d in ds if d["name"].startswith("iPhone")))')
     rm -rf build/Checks.xcresult
     xcrun simctl bootstatus "$sim" -b
@@ -31,7 +33,7 @@ case "${1:-all}" in
     test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$app/Info.plist")" = idrug
     test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$ext/Info.plist")" = com.apple.networkextension.packet-tunnel
     test "$(plutil -extract CFBundleIdentifier raw "$ext/Info.plist")" = "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist").PacketTunnel"
-    ipa=iDrug-Connections-iOS-1.0.0-beta.2-arm64-unsigned.ipa
+    ipa=iDrug-Connections-iOS-1.0.0-arm64-unsigned.ipa
     (cd build && zip -qry "../dist/$ipa" Payload)
     cp build/module.json Tunnel.entitlements dist/
     (cd dist && unzip -tq "$ipa" && shasum -a 256 "$ipa" | tee SHA256SUMS)

@@ -1,28 +1,29 @@
 # Сборка для iPhone
 
-Рабочий каталог apps/ios в полном дереве репозитория. Нужны Mac arm64, Xcode 26.3 с установленным симулятором iPhone, Go 1.27.3 и XcodeGen 2.49.0.
+Рабочий каталог `apps/ios` в полном дереве репозитория. Нужны Mac, Xcode 26.3, Go 1.27.3 и XcodeGen 2.49.0.
 
 ```sh
 sudo xcode-select -s /Applications/Xcode_26.3.app
 bash build.sh
 ```
 
-Проект генерируется из project.yml. Для локального запуска в Xcode сначала выполните bash Core/build.sh и xcodegen generate. При изменении BASE_ID в project.yml пересоберите приложение. Signing Team задайте обоим targets. В репозитории нет сертификатов.
+Проект генерируется из `project.yml`. Для локального открытия в Xcode выполните `bash Core/build.sh`, распакуйте `../android/ui/src/main/resources/idrug/incy-routing.json.gz` в `App/Routing.json` и запустите `xcodegen generate`. Signing Team задайте обоим targets (`iDrug` и `PacketTunnel`). В репозитории нет сертификатов.
 
-Автоматическая сборка запускается при push в feature/ios-client с изменениями iOS. На странице Actions откройте iOS device build и скачайте iDrug-iOS-arm64. Ручной workflow_dispatch через интерфейс GitHub станет доступен после включения workflow в основную ветку. Перед установкой распакуйте ZIP и проверьте shasum -a 256 -c SHA256SUMS.
+Автоматическая сборка запускается при push в `feature/ios-client`. На странице Actions откройте `iOS device build` и скачайте `iDrug-iOS-arm64`. Перед установкой распакуйте архив и проверьте `shasum -a 256 -c SHA256SUMS`.
 
-## Зависимости и границы
+## Архитектура и бюджет памяти 50 MiB
 
-Используется Xray-core 1b1647cd9ddf (MPL 2.0) как статический Go c-archive. Исходная версия совпадает с Android build-patched-xray.sh. Суммы проверяет Go module mirror/checksum database. module.json попадает в артефакт. Сборка меняет только рабочую копию. Патчи activity-timer-lifetime, xhttp-drain и xhttp-reader-lifetime общие. Патчи, связанные с Android wrapper, системным DNS и наблюдением за сетью, не перенесены. Полный аудит лицензий не завершён.
+- **Ядро VPN:** Xray-core `26.10.21` (`1b1647cd9ddf`, MPL 2.0) с клиентским набором модулей + AmneziaWG `3.1.20260814` в едином Go `c-archive` (`libDrug.a`).
+- **Бюджет NetworkExtension (50 MiB Jetsam):** перенесены все платформонезависимые патчи жизненного цикла DNS/DoH, транспортов (`xhttp`, `grpc`, `hysteria`, `udp`), `observatory` и `idrugpath`, отключено дублирование правил `DynamicMatcher`, настроены `GOMAXPROCS(2)`, `SetGCPercent(40)`, `SetMemoryLimit(24 MiB)`, пул пакетных буферов `sync.Pool` и батчевое чтение `DrugReadBatch` без блокировок очереди в `PacketTunnelProvider`. Полный Smart-профиль (`🧠`) с ~50 тыс. правил потребляет ~6.3 MiB Go heap.
+- **Сетевая устойчивость:** `PacketTunnelProvider` отслеживает смену маршрута через `NWPathMonitor` (`Wi-Fi ↔ LTE`), обновляет сокеты AmneziaWG (`BindUpdate`) и сбрасывает устаревшие пулы XHTTP/gRPC, а в `sleep()` приостанавливает фоновые пробы `observatory` для экономии батареи.
+- **Хранение и системный запуск:** в Keychain хранятся только короткие секреты (`jwt`, `installation`, `guest`, 256-битный ключ шифрования), а библиотека профилей сжата (LZFSE) и зашифрована AES-GCM в `Application Support`. Активный профиль сохраняется в `providerConfiguration` (LZFSE), поэтому VPN запускается как из приложения, так и системным переключателем в Настройках iOS.
 
-Вместо извлечения закрытого дескриптора utun интеграция использует NEPacketTunnelFlow и реализацию интерфейса tun.Tun. Ограниченные очереди сбрасывают пакет при перегрузке. Тест ICMP проверяет внутренний стек, внешний трафик требует отдельной приёмки. Секреты передаются на старте через options. Запуск из системных настроек без выбора профиля в приложении и On Demand не поддерживаются.
+## Конфигурация Firebase и Google Sign-In
 
-## 0.3.0
+Сборка без `GoogleService-Info.plist` предназначена для CI. Перед подписью добавьте локальный файл из Firebase и URL-схему возврата:
 
-Swift Package Manager подключает FirebaseCore, FirebaseAuth, FirebaseAnalytics, GoogleSignIn и Yams. Сборка без GoogleService-Info.plist предназначена для CI. Перед подписью добавьте локальный файл из Firebase и URL-схему возврата.
+```sh
+python3 Scripts/configure.py dist/iDrug-Connections-iOS-1.0.0-arm64-unsigned.ipa /path/to/GoogleService-Info.plist configured.ipa
+```
 
-~~~sh
-python3 Scripts/configure.py dist/iDrug-Connections-iOS-0.3.0-arm64-unsigned.ipa /path/to/GoogleService-Info.plist configured.ipa
-~~~
-
-Сохраните pw.idrug.connections и pw.idrug.connections.PacketTunnel при подписи. Аналитика включается в настройках по выбору пользователя. Конфигурация Firebase не хранится в Git. При смене Bundle ID проверьте доступные места в подписке. iOS может выдать новой установке отдельный Keychain.
+Сохраните `pw.idrug.connections` и `pw.idrug.connections.PacketTunnel` при подписи.

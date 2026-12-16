@@ -3,7 +3,12 @@ on:
   workflow_dispatch:
   push:
     branches: [feature/ios-client]
-    paths: ['apps/ios/**', '.github/workflows/ios-build.yml']
+    paths:
+      - 'apps/ios/**'
+      - 'apps/android/scripts/xray-patches/**'
+      - 'apps/android/scripts/native-path/**'
+      - 'apps/android/ui/src/main/resources/idrug/incy-routing.json.gz'
+      - '.github/workflows/ios-build.yml'
 permissions:
   contents: read
 jobs:
@@ -39,14 +44,14 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/Library/Caches/go-build
-          key: ios26.3-go1273-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**') }}
+          key: ios26.3-go1273-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**','apps/android/scripts/native-path/**') }}
       - uses: actions/cache/restore@v4
         id: native
         with:
           path: |
             apps/ios/build/iphone*
             apps/ios/build/module.json
-          key: ios-device-26.3-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**') }}
+          key: ios-device-26.3-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**','apps/android/scripts/native-path/**') }}
       - run: IOS_DEVICE_ONLY=1 bash Core/build.sh
         if: steps.native.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4

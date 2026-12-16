@@ -7,7 +7,7 @@ settings:
     SWIFT_VERSION: "6.0"
     TARGETED_DEVICE_FAMILY: "1"
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "6"
+    CURRENT_PROJECT_VERSION: "7"
     BASE_ID: pw.idrug.connections
     GENERATE_INFOPLIST_FILE: YES
 packages:
@@ -28,7 +28,7 @@ targets:
       path: build/App.plist
       properties:
         CFBundleDisplayName: iDrug Connections
-        IDrugRelease: "1.0.0 Beta 2 · имени Бляденко Дениса"
+        IDrugRelease: "1.0.0"
         CFBundleURLTypes:
           - CFBundleURLName: $(BASE_ID).login
             CFBundleURLSchemes: [idrug]
@@ -50,7 +50,7 @@ targets:
       OTHER_LDFLAGS: $(inherited) -ObjC
       CODE_SIGN_ENTITLEMENTS: Tunnel.entitlements
       ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-      INFOPLIST_KEY_CFBundleDisplayName: iDRUG Connections
+      INFOPLIST_KEY_CFBundleDisplayName: iDrug Connections
       INFOPLIST_KEY_UILaunchScreen_Generation: YES
       INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
     dependencies:
@@ -68,7 +68,9 @@ targets:
   PacketTunnel:
     type: app-extension
     platform: iOS
-    sources: [PacketTunnel]
+    sources:
+      - PacketTunnel
+      - App/PrivacyInfo.xcprivacy
     info:
       path: build/Extension.plist
       properties:

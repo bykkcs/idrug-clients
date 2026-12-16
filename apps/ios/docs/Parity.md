@@ -1,13 +1,12 @@
-# Соответствие Android
+# Соответствие функциональности и гайдлайнам Apple HIG
 
-| Эталон | Сценарий | iOS | Проверка |
-|---|---|---|---|
-| ConnectionScreen.kt | Список, выбор, избранное, статус, счётчики | SwiftUI и NETunnelProviderManager | Нужен iPhone |
-| XrayConfigurationBuilder.kt, XrayTunnelCore.kt | Передача IP | Xray с одним выходом Direct, туннель IPv4 и IPv6 | Нужен стенд |
-| IDrugExpressiveTheme.kt | Светлая и тёмная темы | Системный список или сетка, зелёный акцент и Liquid Glass в iOS 26 | Нужна визуальная сверка |
-| NativeGoogleAuth.kt | Вход | Google Sign-In и Firebase, резервный вход Safari | Не проверено |
-| AccountRepository.kt | Подписка, устройства, продление | API iDRUG | Нужен тестовый аккаунт |
-| RoutingScreen.kt | Исключения и правила | В Beta 2 удалены. Подключение одно для всех приложений | XCTest для фильтра импорта |
-| SettingsScreen.kt | DNS, оформление | Системная тема, DNS сервера | Не проверено |
-| XrayShareLink.kt | Ссылки и подписки | Swift, WireGuard и AmneziaWG, совместимые узлы Clash и sing-box | XCTest |
-| SupportRepository.kt | Переписка | Чат из каждой вкладки, гостевая сессия или аккаунт | XCTest для форматов ответа, живая доставка требует проверки |
+| Область | Реализация iOS 1.0.0 | Статус проверки |
+|---|---|---|
+| Дизайн и навигация | Нативный Apple HIG + iOS 26 Liquid Glass (`GlassEffectContainer`, `.glassEffect`, `.glassProminent`, семантические цвета Apple, авто-тема) | SwiftUI + UI тесты |
+| Главный экран VPN | Интерактивная сфера Liquid Glass, капсула живой телеметрии, переключение сервера в 1 касание без ручного отключения, параллельный замер задержки | Нужна приёмка на iPhone |
+| Smart-профили (`🧠`) и Direct (`🍏`) | Полная поддержка `idrug-full-profiles` v1, перехват DNS порт 53 (`idrug-dns-out`), route-only TLS/HTTP/QUIC sniffing, лимит `observatory >= 180s`, ~6.3 MiB Go heap | Go тест памяти + XCTest |
+| WireGuard и AmneziaWG | Полная поддержка, защита от IPv6 blackhole для IPv4-туннелей, обновление сокета `BindUpdate` при смене Wi-Fi ↔ LTE | XCTest + нужен стенд |
+| Авторизация | Google Sign-In + Firebase Auth (с автообновлением токена при 401), браузерный вход через `ASWebAuthenticationSession` (`idrug://auth` и loopback) | XCTest контрактов |
+| Аккаунт и тариф | Статус подписки, управление устройствами, семейный доступ, промокоды и продление | Нужен тестовый аккаунт |
+| Хранение и системный VPN | AES-GCM + LZFSE в `Application Support` (миграция из Keychain), запуск из Настроек iOS через `providerConfiguration`, `PrivacyInfo.xcprivacy` | Проверено архитектурно |
+| Поддержка | Чат в стиле Apple Сообщений с панелью ввода Liquid Glass, гостевая сессия и авторизованный режим | XCTest форматов ответа |

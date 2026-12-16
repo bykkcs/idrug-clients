@@ -200,6 +200,10 @@ struct LibraryState: Codable {
         signedIn = true
         let user = root["user"] as? [String:Any]
         account = user?["first_name"] as? String ?? user?["username"] as? String ?? "iDRUG"
+        email = user?["email"] as? String ?? ""
+        google = ((user?["auth_provider"] ?? root["auth_provider"]) as? String ?? "").lowercased().contains("google")
+        let tg = root["telegram"] as? [String:Any]
+        telegram = tg?["linked"] as? Bool == true ? "Подключён" : ""
         prices = [:]
         for (key,value) in root["prices"] as? [String:Int] ?? [:] {
             if let days = UInt32(key), days > 0, value >= 0 { prices[days] = value }
@@ -222,7 +226,8 @@ struct LibraryState: Codable {
             guard let id = $0["id"] as? String, let name = $0["name"] as? String else { return nil }
             return ["id":id,"name":name,"os":$0["os"] as? String ?? "","seen":$0["last_used_at"] as? String ?? ""]
         }
-    }\n    func logout() throws {
+    }
+    func logout() throws {
         if library.official { manager?.connection.stopVPNTunnel(); try commit(LibraryState()) }
         try Vault.save("jwt",nil)
         email = ""

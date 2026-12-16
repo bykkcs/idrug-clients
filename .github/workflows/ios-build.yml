@@ -54,7 +54,18 @@ jobs:
       - run: bash build.sh device
         timeout-minutes: 8
       - run: bash build.sh test
-        timeout-minutes: 10
+        timeout-minutes: 17
+      - name: Export simulator screenshots
+        if: always() && hashFiles('apps/ios/build/Checks.xcresult/Info.plist') != ''
+        run: |
+          mkdir -p build/Review
+          xcrun xcresulttool export attachments --path build/Checks.xcresult --output-path build/Review
+          cp App/Assets.xcassets/AppIcon.appiconset/Icon.png build/Review/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iOS-review
+          path: apps/ios/build/Review/
       - run: bash build.sh package
       - uses: actions/upload-artifact@v4
         with:

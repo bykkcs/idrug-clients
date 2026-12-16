@@ -1,5 +1,6 @@
 import SwiftUI
 import NetworkExtension
+import SafariServices
 
 extension Color {
     init(_ rgb: Int) {
@@ -7,49 +8,90 @@ extension Color {
     }
 }
 extension View {
-    @ViewBuilder func floating() -> some View {
-        if #available(iOS 26, *) { glassEffect(.regular.interactive(),in:Capsule()) }
-        else { background(.regularMaterial,in:Capsule()) }
+    @ViewBuilder func glassButton() -> some View {
+        if #available(iOS 26, *) { glassEffect(.clear.tint(Color(0x169B5D).opacity(0.23)).interactive(),in:Circle()) }
+        else { background(.ultraThinMaterial,in:Circle()) }
     }
+    @ViewBuilder func glassDock(_ dark: Bool) -> some View {
+        if #available(iOS 26, *) {
+            glassEffect(.clear.tint(Color(dark ? 0x174F37 : 0xB3FFD2).opacity(0.23)),in:Capsule())
+        } else { background(.ultraThinMaterial,in:Capsule()) }
+    }
+}
+struct LoginBrowser: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> SFSafariViewController { SFSafariViewController(url:url) }
+    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
 }
 
 @main struct DrugApp: App {
     @StateObject private var client = Client()
-    @AppStorage("theme") var theme = 0
+    @AppStorage("theme") var theme = 2
     var body: some Scene {
         WindowGroup {
             Root(client:client)
                 .preferredColorScheme(theme == 0 ? nil : theme == 1 ? .light : .dark)
+                .onOpenURL { client.handleURL($0) }
         }
     }
 }
+
+enum SectionTab: String, CaseIterable {
+    case connection = "Главная", account = "Аккаунт", settings = "Настройки", support = "Помощь"
+    var glyph: String {
+        switch self {
+        case .connection: "shield.lefthalf.filled"
+        case .account: "person.crop.circle"
+        case .settings: "gearshape"
+        case .support: "bubble.left.and.bubble.right"
+        }
+    }
+}
+
 struct Root: View {
     @ObservedObject var client: Client
     @Environment(\.colorScheme) var scheme
-    @AppStorage("theme") var theme = 0
+    @Environment(\.accessibilityReduceMotion) var reduceMotion
+    @Environment(\.dynamicTypeSize) var typeSize
+    @AppStorage("theme") var theme = 2
     @AppStorage("dns") var dns = "1.1.1.1"
+    @AppStorage("oneColumn") var oneColumn = false
+    @State var tab = SectionTab.connection
     @State var importing = false
     @State var raw = ""
+    @State var partnerHWID = false
     @State var stars = false
     @State var search = ""
+    @State var searching = false
+    @State var expanded = true
     @State var message = ""
     @State var category = "connection"
     @State var removing: String?
+    @State var showDevices = false
+    @State var deleting: Server?
     @State var reset = false
     @State var latency = [String:Int]()
+    @State var testing = false
     var dark: Bool { scheme == .dark }
-    var accent: Color { Color(dark ? 0xB5C5FF : 0x53669B) }
-    var surface: Color { Color(dark ? 0x121318 : 0xF9F7FF) }
-    var container: Color { Color(dark ? 0x3B4E81 : 0xDCE2FF) }
+    var accent: Color { Color(dark ? 0x79F0AD : 0x006D3B) }
+    var surface: Color { Color(dark ? 0x090E0C : 0xF3FAF5) }
+    var panel: Color { Color(dark ? 0x131C18 : 0xE5F3EA) }
+    var raised: Color { Color(dark ? 0x213329 : 0xD4ECDD) }
+    var selected: Color { Color(dark ? 0x234F39 : 0xB7F1CC) }
+
     var body: some View {
-        TabView {
-            NavigationStack { home }.tabItem { Label("Подключение",systemImage:"power") }
-            NavigationStack { account }.tabItem { Label("Аккаунт",systemImage:"person.crop.circle") }
-            NavigationStack { settings }.tabItem { Label("Настройки",systemImage:"gearshape") }
-            NavigationStack { support }.tabItem { Label("Поддержка",systemImage:"bubble.left.and.bubble.right") }
+        ZStack {
+            surface.ignoresSafeArea()
+            switch tab {
+            case .connection: home
+            case .account: NavigationStack { account }
+            case .settings: NavigationStack { settings }
+            case .support: NavigationStack { support }
+            }
         }
+        .safeAreaInset(edge:.bottom, spacing:0) { dock }
+        .overlay(alignment:.topTrailing) { if client.busy { ProgressView().padding(16).allowsHitTesting(false) } }
         .tint(accent)
-        .overlay(alignment:.top) { if client.busy { ProgressView().padding(8).floating() } }
         .task {
             client.run {
                 try await client.load()
@@ -61,159 +103,79 @@ struct Root: View {
             }
         }
         .sheet(isPresented:$importing) { importer }
-        .alert("iDRUG Connections",isPresented:Binding(get:{client.warning != nil},set:{if !$0 { client.warning = nil }})) {
+        .sheet(isPresented:$showDevices) { deviceSheet }
+        .sheet(isPresented:Binding(get:{client.safariURL != nil},set:{ if !$0 && client.safariURL != nil { client.cancelLogin() } })) {
+            if let url = client.safariURL { LoginBrowser(url:url).ignoresSafeArea() }
+        }
+        .alert("iDrug Connections",isPresented:Binding(get:{client.warning != nil && !showDevices},set:{if !$0 { client.warning = nil }})) {
             Button("Закрыть",role:.cancel) {}
         } message: { Text(client.warning ?? "") }
+        .confirmationDialog("Удалить локацию?",isPresented:Binding(get:{deleting != nil},set:{if !$0 { deleting = nil }}),presenting:deleting) { item in
+            Button("Удалить",role:.destructive) {
+                client.edit { lib in
+                    lib.servers.removeAll { $0.id == item.id }
+                    if lib.selected == item.id { lib.selected = lib.servers.first?.id ?? "" }
+                    if lib.servers.isEmpty { lib = LibraryState() }
+                }
+            }
+        }
     }
-    var hero: some View {
-        VStack(spacing:14) {
-            HStack {
-                Circle().fill(client.status == .connected ? Color.green : accent).frame(width:9,height:9)
-                Text(client.label).font(.subheadline.bold())
-                Spacer()
-                if let date = client.started, client.status == .connected { Text(date,style:.timer).monospacedDigit().fixedSize() }
-            }
-            Button {
-                if client.current == nil && client.inactive { importing = true }
-                else { client.run { try await client.toggle(dns:dns) } }
-            } label: {
-                Image(systemName:"power").font(.system(size:50,weight:.medium))
-                    .foregroundStyle(dark ? Color(0x233766) : .white)
-                    .frame(width:124,height:124)
-                    .background(accent,in:RoundedRectangle(cornerRadius:client.inactive ? 62 : 38))
-                    .padding(9).overlay(Circle().stroke(accent.opacity(0.24),lineWidth:3))
-            }
-            .accessibilityLabel(client.inactive ? "Подключить" : "Отключить")
-            .disabled(client.busy || client.status == .disconnecting)
-            .sensoryFeedback(.selection,trigger:client.status)
-            .animation(.spring(duration:0.36),value:client.inactive)
-            Text(client.current?.name ?? "Добавьте подключение").font(.title3.bold()).lineLimit(2)
-            if let item = client.current, client.inactive {
+    var dock: some View {
+        HStack(spacing:0) {
+            ForEach(SectionTab.allCases,id:\.self) { item in
+                let active = tab == item
                 Button {
-                    client.run { latency[item.id] = try await item.measure() }
+                    withAnimation(reduceMotion ? nil : .spring(duration:0.31)) { tab = item }
                 } label: {
-                    Label(latency[item.id].map { "TCP · " + String($0) + " мс" } ?? "Измерить задержку TCP",systemImage:"waveform.path.ecg")
-                        .font(.subheadline)
+                    VStack(spacing:3) {
+                        Image(systemName:item.glyph).font(.system(size:20,weight:.medium))
+                        Text(item.rawValue).font(.system(size:11,weight:.medium)).lineLimit(1).minimumScaleFactor(0.75)
+                    }
+                    .foregroundStyle(active ? accent : Color.primary.opacity(0.86))
+                    .frame(maxWidth:.infinity,minHeight:54)
+                    .background(active ? accent.opacity(0.15) : Color.clear,in:Capsule())
+                    .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.rawValue)
+                .accessibilityIdentifier("tab.\(String(describing:item))")
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
-            if client.bytes.count == 2 {
-                HStack {
-                    ForEach(0..<2,id:\.self) { i in
-                        Label(ByteCountFormatter.string(fromByteCount:Int64(client.bytes[i]),countStyle:.file),
-                              systemImage:i == 0 ? "arrow.up" : "arrow.down")
-                    }
-                }.font(.caption.monospacedDigit())
-            }
-        }.padding(22).background(container,in:RoundedRectangle(cornerRadius:32))
-    }
-    var filtered: [Server] {
-        client.library.servers.filter {
-            (!stars || $0.favorite) && (search.isEmpty || ($0.name + " " + $0.kind).localizedCaseInsensitiveContains(search))
         }
-    }
-    var home: some View {
-        ScrollView {
-            LazyVStack(spacing:10) {
-                hero
-                HStack {
-                    Text("Локации").font(.title2.bold())
-                    Spacer()
-                    Button { stars.toggle() } label: { Image(systemName:stars ? "star.fill" : "star") }
-                        .accessibilityLabel("Избранное")
-                    if let link = client.library.source {
-                        Button { client.run { try await client.install(link.absoluteString,official:client.library.official) } }
-                        label: { Image(systemName:"arrow.clockwise") }.disabled(!client.inactive)
-                    }
-                }.padding(.vertical,8)
-                if !client.library.servers.isEmpty {
-                    TextField("Поиск по названию или протоколу",text:$search).textFieldStyle(.roundedBorder)
-                }
-                ForEach(filtered) { item in
-                    HStack {
-                        Button {
-                            client.edit { $0.selected = item.id }
-                        } label: {
-                            HStack {
-                                Image(systemName:item.id == client.library.selected ? "checkmark.circle.fill" : "circle")
-                                VStack(alignment:.leading,spacing:4) {
-                                    Text(item.name).foregroundStyle(.primary).font(.headline)
-                                    Text(item.kind).font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                            }.contentShape(Rectangle())
-                        }.disabled(!client.inactive || client.busy)
-                        Button { client.edit { lib in
-                            if let i = lib.servers.firstIndex(where: { $0.id == item.id }) { lib.servers[i].favorite.toggle() }
-                        } } label: { Image(systemName:item.favorite ? "star.fill" : "star") }
-                    }
-                    .padding(18).background(container.opacity(0.45),in:RoundedRectangle(cornerRadius:20))
-                    .contextMenu {
-                        Button("Удалить",role:.destructive) {
-                            client.edit { lib in
-                                lib.servers.removeAll { $0.id == item.id }
-                                if lib.selected == item.id { lib.selected = lib.servers.first?.id ?? "" }
-                                if lib.servers.isEmpty { lib = LibraryState() }
-                            }
-                        }.disabled(!client.inactive || client.busy)
-                    }
-                }
-            }.padding(16)
-        }.background(surface).navigationTitle("iDRUG Connections")
-        .safeAreaInset(edge:.bottom) {
-            Button { importing = true } label: {
-                Label("Добавить",systemImage:"plus").font(.headline).padding(.horizontal,22).padding(.vertical,13).floating()
-            }.disabled(!client.inactive || client.busy).padding(8)
-        }
+        .padding(5)
+        .glassDock(dark)
+        .padding(.horizontal,16).padding(.bottom,5).padding(.top,8)
+        .background(LinearGradient(colors:[.clear,surface.opacity(0.38)],startPoint:.top,endPoint:.bottom).ignoresSafeArea())
+        .sensoryFeedback(.selection,trigger:tab)
     }
     var importer: some View {
         NavigationStack {
             Form {
                 Section("Ссылка HTTPS, URI, Base64 или JSON") {
-                    TextEditor(text:$raw).font(.body.monospaced()).frame(minHeight:135).autocorrectionDisabled().textInputAutocapitalization(.never)
+                    TextEditor(text:$raw).font(.body.monospaced()).frame(minHeight:135).autocorrectionDisabled().textInputAutocapitalization(.never).accessibilityIdentifier("subscription.input")
+                    PasteButton(payloadType:String.self) { values in raw = values.first ?? "" }
                 }
-                Text("Используется один выход Xray для всего трафика. Правила из файла не переносятся. Импорт заменит официальную подборку, если она загружена.")
-                Button("Импортировать") {
-                    let text = raw
-                    importing = false
-                    client.run { try await client.install(text) }
-                }.disabled(raw.isEmpty || client.busy)
-            }.navigationTitle("Новый профиль")
-            .toolbar { Button("Отмена") { importing = false } }
-        }.onDisappear { raw = "" }
-    }
-    var account: some View {
-        List {
-            if client.signedIn {
-                Section {
-                    Text(client.account)
-                    if !client.expiry.isEmpty { LabeledContent("Действует до",value:client.expiry) }
-                    Button("Обновить аккаунт") { client.run { if let t = Vault.token { try await client.refresh(t) } } }
-                }
-                Section("Устройства") {
-                    ForEach(client.devices.indices,id:\.self) { i in
-                        HStack {
-                            Text(client.devices[i]["name"] ?? "")
-                            Spacer()
-                            Button(role:.destructive) { removing = client.devices[i]["id"] } label: { Image(systemName:"trash") }
-                        }
+                if let link = URL(string:raw.trimmingCharacters(in:.whitespacesAndNewlines)), link.scheme == "https" {
+                    if SubscriptionIdentity.trusted(link) {
+                        Label("HWID iDrug включён",systemImage:"iphone")
+                    } else {
+                        Toggle("Передать HWID этому серверу",isOn:$partnerHWID)
+                        Text("Для \(link.host ?? "сервера") создаётся отдельный стабильный ID. Токен аккаунта не отправляется.").font(.footnote)
                     }
                 }
-                NavigationLink("Семья, приглашения и продление") { Benefits(client:client) }
-                Button("Выйти",role:.destructive) { client.run { try client.logout() } }
-            } else {
-                Button("Войти через iDRUG") { client.login() }
-            }
-            Link("Личный кабинет",destination:URL(string:"https://idrug.pw")!)
-        }.navigationTitle("Аккаунт").disabled(client.busy)
-        .confirmationDialog("Удалить устройство?",isPresented:Binding(get:{ removing != nil },set:{if !$0 { removing = nil }})) {
-            Button("Удалить",role:.destructive) {
-                guard let id = removing, let t = Vault.token else { return }
-                client.run {
-                    try await ApiClient.shared.deleteDevice(id:id,token:t)
-                    try await client.refresh(t)
-                }
-            }
-        }
+                Text("Трафик пойдёт через один выход Xray. Правила из файла не переносятся. Ручной импорт заменит подборку из аккаунта.").font(.footnote)
+                Button("Импортировать") {
+                    let text = raw, allowed = partnerHWID
+                    importing = false
+                    client.run { try await client.install(text,partnerHWID:allowed) }
+                }.disabled(raw.isEmpty || client.busy).accessibilityIdentifier("import.submit")
+            }.navigationTitle("Новый профиль")
+            .toolbar { Button("Отмена") { importing = false } }
+        }.onAppear {
+            #if DEBUG
+            if let fixture = ProcessInfo.processInfo.environment["IOS_IMPORT_FIXTURE"] { raw = fixture }
+            #endif
+        }.onDisappear { raw = ""; partnerHWID = false }
     }
     var settings: some View {
         Form {
@@ -226,11 +188,11 @@ struct Root: View {
                 TextField("IP DNS-сервера",text:$dns).autocorrectionDisabled().textInputAutocapitalization(.never)
                 Text("IPv4 и IPv6 через VPN. Изменения DNS применятся при следующем подключении.").font(.footnote)
             }
-            ShareLink(item:"iDRUG iOS 0.1 · Xray 26.10.21 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)") {
+            ShareLink(item:"iDRUG iOS 0.2 · Xray 26.10.21 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)") {
                 Label("Поделиться диагностикой",systemImage:"square.and.arrow.up")
             }
             Button("Удалить все профили",role:.destructive) { reset = true }.disabled(!client.inactive || client.busy)
-        }.navigationTitle("Настройки")
+        }.scrollContentBackground(.hidden).background(surface).navigationTitle("Настройки")
         .confirmationDialog("Удалить профили?",isPresented:$reset) {
             Button("Удалить все",role:.destructive) { client.edit { $0 = LibraryState() } }
         }
@@ -257,7 +219,7 @@ struct Root: View {
                     message = ""
                 }
             }.disabled(message.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
-        }.disabled(client.busy).navigationTitle("Поддержка")
+        }.scrollContentBackground(.hidden).background(surface).disabled(client.busy).navigationTitle("Поддержка")
         .toolbar { Button("Обновить") { client.run { try await client.support() } } }
     }
 }

@@ -1,13 +1,36 @@
 import XCTest
 
 final class ClientTests: XCTestCase {
+    @MainActor func photo(_ name: String) {
+        let attachment = XCTAttachment(screenshot:XCUIScreen.main.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
     @MainActor func testTabs() {
         let app = XCUIApplication()
+        let names = ["🇩🇪 Германия","🇳🇱 Нидерланды","🇵🇱 Польша","🇫🇮 Финляндия"]
+        let links = names.enumerated().map { index, name in
+            "vless://11111111-1111-4111-8111-111111111111@test\(index).example.org:443?security=tls&type=xhttp&path=%2F#" + name.addingPercentEncoding(withAllowedCharacters:.urlFragmentAllowed)!
+        }
+        app.launchEnvironment["IOS_IMPORT_FIXTURE"] = links.joined(separator:"\n")
         app.launch()
-        XCTAssertTrue(app.buttons["Добавить"].waitForExistence(timeout:15))
-        app.tabBars.buttons["Настройки"].tap()
+        let add = app.buttons["import.add"]
+        XCTAssertTrue(add.waitForExistence(timeout:20))
+        photo("Empty")
+        add.tap()
+        let submit = app.buttons["import.submit"]
+        XCTAssertTrue(submit.waitForExistence(timeout:8))
+        submit.tap()
+        XCTAssertTrue(app.staticTexts["VLESS"].waitForExistence(timeout:10))
+        photo("Locations")
+        app.buttons["tab.account"].tap()
+        XCTAssertTrue(app.buttons["Войти через Google"].waitForExistence(timeout:6))
+        photo("Account")
+        app.buttons["tab.settings"].tap()
         XCTAssertTrue(app.textFields["IP DNS-сервера"].waitForExistence(timeout:5))
-        app.tabBars.buttons["Поддержка"].tap()
+        photo("Settings")
+        app.buttons["tab.support"].tap()
         XCTAssertTrue(app.buttons["Отправить"].waitForExistence(timeout:5))
     }
 }

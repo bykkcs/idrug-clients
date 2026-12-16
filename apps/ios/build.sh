@@ -7,14 +7,15 @@ case "${1:-all}" in
     bash build.sh package
     ;;
   device)
-    sips -z 1024 1024 ../android/ui/src/main/res/mipmap-xxxhdpi/ic_launcher.png --out App/Assets.xcassets/AppIcon.appiconset/Icon.png
+    swift Scripts/Icon.swift
     xcodegen generate
     xcodebuild -quiet -project iDrug.xcodeproj -scheme iDrug -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/Derived CODE_SIGNING_ALLOWED=NO ARCHS=arm64 build
     ;;
   test)
     sim=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,ds in sorted(json.load(sys.stdin)["devices"].items(),reverse=True) if "iOS" in k for d in ds if d["name"].startswith("iPhone")))')
+    rm -rf build/Checks.xcresult
     xcrun simctl bootstatus "$sim" -b
-    xcodebuild -project iDrug.xcodeproj -scheme iDrug -destination "id=$sim" -parallel-testing-enabled NO -derivedDataPath build/Derived -test-timeouts-enabled YES -default-test-execution-time-allowance 90 -maximum-test-execution-time-allowance 180 test
+    xcodebuild -project iDrug.xcodeproj -scheme iDrug -destination "id=$sim" -parallel-testing-enabled NO -derivedDataPath build/Derived -resultBundlePath build/Checks.xcresult -test-timeouts-enabled YES -default-test-execution-time-allowance 90 -maximum-test-execution-time-allowance 180 test
     ;;
   package)
     rm -rf build/Payload dist
@@ -26,9 +27,10 @@ case "${1:-all}" in
       lipo "$binary" -verify_arch arm64
       xcrun vtool -show-build "$binary" | grep -E 'platform IOS$'
     done
+    test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$app/Info.plist")" = idrug
     test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$ext/Info.plist")" = com.apple.networkextension.packet-tunnel
     test "$(plutil -extract CFBundleIdentifier raw "$ext/Info.plist")" = "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist").PacketTunnel"
-    ipa=iDrug-Connections-iOS-arm64-unsigned.ipa
+    ipa=iDrug-Connections-iOS-0.2.0-arm64-unsigned.ipa
     (cd build && zip -qry "../dist/$ipa" Payload)
     cp build/module.json Tunnel.entitlements dist/
     (cd dist && unzip -tq "$ipa" && shasum -a 256 "$ipa" | tee SHA256SUMS)

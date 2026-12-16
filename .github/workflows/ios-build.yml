@@ -10,7 +10,7 @@ jobs:
   build:
     if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[defer ios]')
     concurrency:
-      group: ios-device-${{ github.ref }}
+      group: ios-staged-${{ github.ref }}
       cancel-in-progress: true
     runs-on: macos-15
     timeout-minutes: 50
@@ -51,7 +51,11 @@ jobs:
             apps/ios/build/iphone*
             apps/ios/build/module.json
           key: ${{ steps.native.outputs.cache-primary-key }}
-      - run: CORE_READY=1 bash build.sh
+      - run: bash build.sh device
+        timeout-minutes: 8
+      - run: bash build.sh test
+        timeout-minutes: 10
+      - run: bash build.sh package
       - uses: actions/upload-artifact@v4
         with:
           name: iDrug-iOS-arm64

@@ -1,0 +1,30 @@
+name: iOS portable checks
+on:
+  push:
+    branches: [feature/ios-client]
+    paths: ['apps/ios/**', '.github/workflows/ios-portable.yml','tools/ios-tests/**']
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: swiftc -frontend -parse apps/ios/{App,PacketTunnel,Tests,UITests}/*.swift
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - name: Exercise Xray and packet queues against local UDP echo
+        run: |
+          set -eu
+          version=$(sed -n 's/^version=//p' apps/ios/Core/build.sh)
+          go mod download github.com/xtls/xray-core@$version
+          cp -R "$(go env GOMODCACHE)/github.com/xtls/xray-core@$version" "$RUNNER_TEMP/core"
+          chmod -R u+w "$RUNNER_TEMP/core"
+          cp apps/ios/Core/packet.go "$RUNNER_TEMP/core/proxy/tun/packet_port.go"
+          cp tools/ios-tests/packet_test.go "$RUNNER_TEMP/core/proxy/tun/"
+          cd "$RUNNER_TEMP/core"
+          sed -i 's/^func NewTun(/func newLinuxTun(/' proxy/tun/tun_linux.go
+          go test -timeout 45s -v ./proxy/tun -run '^TestMobile'

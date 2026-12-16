@@ -161,8 +161,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 if n > 0 { totalSent += UInt64(n) }
             }
             if totalSent > 0 {
+                let sentBytes = totalSent
                 self.state.withLock { s in
-                    if s.generation == id { s.sent += totalSent }
+                    if s.generation == id { s.sent += sentBytes }
                 }
             }
             if self.state.withLock({ $0.generation == id && $0.running }) {
@@ -208,8 +209,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 }
                 let ok = packetFlow.writePackets(packets, withProtocols: families)
                 if ok {
+                    let receivedBytes = batchBytes
                     state.withLock { s in
-                        if s.generation == id { s.received += batchBytes }
+                        if s.generation == id { s.received += receivedBytes }
                     }
                 }
                 return ok

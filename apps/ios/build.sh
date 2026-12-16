@@ -1,5 +1,21 @@
 set -euo pipefail
-bash Core/build.sh
+if [[ ${CORE_READY:-0} != 1 ]]; then bash Core/build.sh; fi
 xcodegen generate
 sim=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,ds in sorted(json.load(sys.stdin)["devices"].items(),reverse=True) if "iOS" in k for d in ds if d["name"].startswith("iPhone")))')
 xcodebuild -quiet -project iDrug.xcodeproj -scheme iDrug -destination "id=$sim" -derivedDataPath build/Derived test
+xcodebuild -quiet -project iDrug.xcodeproj -scheme iDrug -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/Derived CODE_SIGNING_ALLOWED=NO ARCHS=arm64 build
+rm -rf build/Payload dist
+mkdir -p build/Payload dist
+ditto build/Derived/Build/Products/Release-iphoneos/iDrug.app build/Payload/iDrug.app
+app=build/Payload/iDrug.app
+ext=$app/PlugIns/PacketTunnel.appex
+for binary in "$app/iDrug" "$ext/PacketTunnel"; do
+  lipo -verify_arch arm64 "$binary"
+  xcrun vtool -show-build "$binary" | grep -E 'platform IOS$'
+done
+test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$ext/Info.plist")" = com.apple.networkextension.packet-tunnel
+test "$(plutil -extract CFBundleIdentifier raw "$ext/Info.plist")" = "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist").PacketTunnel"
+ipa=iDrug-Connections-iOS-arm64-unsigned.ipa
+(cd build && zip -qry "../dist/$ipa" Payload)
+cp build/module.json Tunnel.entitlements dist/
+(cd dist && unzip -tq "$ipa" && shasum -a 256 "$ipa" | tee SHA256SUMS)

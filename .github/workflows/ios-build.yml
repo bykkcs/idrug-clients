@@ -33,7 +33,8 @@ jobs:
             ~/go/pkg/mod
             ~/Library/Caches/go-build
           key: ios26.3-go1273-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**') }}
-      - run: bash build.sh
+      - run: bash Core/build.sh
+      - run: CORE_READY=1 bash build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: iDrug-iOS-arm64

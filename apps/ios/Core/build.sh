@@ -13,7 +13,8 @@ patches="$root/../android/scripts/xray-patches"
 for name in activity-timer-lifetime xhttp-drain xhttp-reader-lifetime; do
   patch -p1 < "$patches/$name.patch"
 done
-cp "$root/Core/packet.go" proxy/tun/tun_darwin.go
+sed -i '' 's/^func NewTun(/func newDarwinTun(/' proxy/tun/tun_darwin.go
+cp "$root/Core/packet.go" proxy/tun/packet_ios.go
 mkdir -p mobile
 cp "$root/Core/bridge.go" mobile/main.go
 export GOOS=ios GOARCH=arm64 CGO_ENABLED=1

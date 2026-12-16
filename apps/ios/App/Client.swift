@@ -19,6 +19,7 @@ struct LibraryState: Codable {
     @Published var account = ""
     @Published var devices = [[String:String]]()
     @Published var expiry = ""
+    @Published var prices = [UInt32:Int]()
     @Published var messages = [ChatMessage]()
     @Published var signedIn = Vault.token != nil
     @Published var started: Date?
@@ -157,6 +158,10 @@ struct LibraryState: Codable {
         signedIn = true
         let user = root["user"] as? [String:Any]
         account = user?["first_name"] as? String ?? user?["username"] as? String ?? "iDRUG"
+        prices = [:]
+        for (key,value) in root["prices"] as? [String:Int] ?? [:] {
+            if let days = UInt32(key), days > 0, value >= 0 { prices[days] = value }
+        }
         let subscription = root["subscription"] as? [String:Any]
         expiry = subscription?["expires_at"] as? String ?? ""
         let response = try await ApiClient.shared.getDevices(token:jwt)
@@ -171,12 +176,13 @@ struct LibraryState: Codable {
         if library.official { manager?.connection.stopVPNTunnel(); try commit(LibraryState()) }
         try Vault.save("jwt",nil)
         signedIn = false
+        prices = [:]
         devices = []
         messages = []
         account = ""
         expiry = ""
     }
-    func support(_ message: String? = nil, category: String = "technical") async throws {
+    func support(_ message: String? = nil, category: String = "connection") async throws {
         let api = ApiClient.shared
         let token = Vault.token
         var guest = Vault.read("guest").flatMap { String(data:$0,encoding:.utf8) }

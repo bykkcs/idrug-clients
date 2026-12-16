@@ -33,9 +33,9 @@ struct Root: View {
     @State var stars = false
     @State var search = ""
     @State var message = ""
-    @State var category = "technical"
+    @State var category = "connection"
     @State var removing: String?
-    @State var reset = false
+    @State var reset = false\n    @State var latency = [String:Int]()
     var dark: Bool { scheme == .dark }
     var accent: Color { Color(dark ? 0xB5C5FF : 0x53669B) }
     var surface: Color { Color(dark ? 0x121318 : 0xF9F7FF) }
@@ -87,6 +87,14 @@ struct Root: View {
             .sensoryFeedback(.selection,trigger:client.status)
             .animation(.spring(duration:0.36),value:client.inactive)
             Text(client.current?.name ?? "Добавьте подключение").font(.title3.bold()).lineLimit(2)
+            if let item = client.current, client.inactive {
+                Button {
+                    client.run { latency[item.id] = try await item.measure() }
+                } label: {
+                    Label(latency[item.id].map { "TCP · " + String($0) + " мс" } ?? "Измерить задержку TCP",systemImage:"waveform.path.ecg")
+                        .font(.subheadline)
+                }
+            }
             if client.bytes.count == 2 {
                 HStack {
                     ForEach(0..<2,id:\.self) { i in
@@ -189,6 +197,7 @@ struct Root: View {
                         }
                     }
                 }
+                NavigationLink("Семья, приглашения и продление") { Benefits(client:client) }
                 Button("Выйти",role:.destructive) { client.run { try client.logout() } }
             } else {
                 Button("Войти через iDRUG") { client.login() }
@@ -234,8 +243,11 @@ struct Root: View {
                 }
             }
             Picker("Категория",selection:$category) {
-                Text("Подключение").tag("technical")
+                Text("Подключение").tag("connection")
                 Text("Оплата").tag("payment")
+                Text("Аккаунт").tag("account")
+                Text("Устройства").tag("devices")
+                Text("Другое").tag("other")
             }
             TextField("Сообщение",text:$message,axis:.vertical)
             Button("Отправить") {

@@ -14,8 +14,8 @@
 
 ## Структура
 
-Core содержит адаптер Xray для Packet Flow.
+App содержит SwiftUI и API, PacketTunnel обслуживает VPN, Core адаптирует Xray к Packet Flow. Tests и UITests запускаются из схемы iDrug.
 
 ## Документация
 
-[Сборка](docs/BUILD.md) · [Приёмка](docs/RELEASE.md)
+[Сборка](docs/BUILD.md) · [Приёмка](docs/RELEASE.md) · [Соответствие Android](docs/Parity.md)

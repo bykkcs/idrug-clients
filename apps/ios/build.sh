@@ -1,5 +1,6 @@
 set -euo pipefail
 if [[ ${CORE_READY:-0} != 1 ]]; then bash Core/build.sh; fi
+sips -z 1024 1024 ../android/ui/src/main/res/mipmap-xxxhdpi/ic_launcher.png --out App/Assets.xcassets/AppIcon.appiconset/Icon.png
 xcodegen generate
 sim=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,ds in sorted(json.load(sys.stdin)["devices"].items(),reverse=True) if "iOS" in k for d in ds if d["name"].startswith("iPhone")))')
 xcodebuild -quiet -project iDrug.xcodeproj -scheme iDrug -destination "id=$sim" -parallel-testing-enabled NO -derivedDataPath build/Derived test

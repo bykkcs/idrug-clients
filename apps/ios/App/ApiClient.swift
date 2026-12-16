@@ -241,7 +241,7 @@ public final class ApiClient {
             "source=ios"
         ]
         if !promoCode.isEmpty {
-            params.append("promo_code=\(promoCode.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? promoCode)")
+            params.append("promo_code=\(promoCode.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? promoCode)")
         }
         let formBody = params.joined(separator: "&").data(using: .utf8)
         let data = try await request(
@@ -253,7 +253,7 @@ public final class ApiClient {
         )
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawUrl = (json["payment_url"] as? String) ?? (json["paymentUrl"] as? String),
-              let url = URL(string: rawUrl) else {
+              let url = URL(string: rawUrl), url.scheme == "https", url.host != nil else {
             throw ApiError.invalidResponse
         }
         return url

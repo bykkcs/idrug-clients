@@ -74,7 +74,6 @@ extension Server {
     static func expand(_ doc: inout ObjectMap, resources: ResourceTable, allowUnresolvedWhenNoBundle: Bool = false) throws {
         var budget = maxExpandedRuleEntries
 
-
         func expandEntries(_ values: [String], kind: String) throws -> [String] {
             var rows = [String]()
             rows.reserveCapacity(values.count)

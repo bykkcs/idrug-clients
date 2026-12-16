@@ -302,16 +302,30 @@ struct LibraryState: Codable {
         guard inactive else { throw ApiError.stale }
         var next = library
         next.removedLocally = nil
-        if official || next.official || (url != nil && next.source == url) {
+        let refreshSameSource = (official && next.official) || (url != nil && next.source == url)
+        let replacing = official || next.official || refreshSameSource
+        if replacing {
             next.servers = []
-        }
-        if !parsed.resources.isEmpty {
+            next.resources = parsed.resources
+        } else if !parsed.resources.isEmpty {
             next.resources = parsed.resources
         }
-        let stars = Set(library.servers.filter(\.favorite).map(\.id))
+        let incoming = Set(parsed.servers.map(\.id))
+        var stars = Set(library.servers.filter(\.favorite).map(\.id))
+        if refreshSameSource {
+            // Profile IDs include credentials and routing rules, which can rotate on refresh.
+            // Transfer preferences only when a label and transport identify a unique row.
+            for old in library.servers where (old.favorite || old.id == library.selected) && !incoming.contains(old.id) {
+                let matches: (Server) -> Bool = { $0.name == old.name && $0.kind == old.kind && $0.isSmart == old.isSmart }
+                let candidates = parsed.servers.filter(matches)
+                guard candidates.count == 1, library.servers.filter(matches).count == 1 else { continue }
+                if old.favorite { stars.insert(candidates[0].id) }
+                if old.id == library.selected { next.selected = candidates[0].id }
+            }
+        }
+        next.servers.removeAll { incoming.contains($0.id) }
         for var item in parsed.servers {
             item.favorite = stars.contains(item.id)
-            next.servers.removeAll { $0.id == item.id }
             next.servers.append(item)
         }
         next.usage = usage

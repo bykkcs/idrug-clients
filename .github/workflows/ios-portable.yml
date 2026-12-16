@@ -75,6 +75,7 @@ jobs:
           sed -i 's/NewDynamicIPMatcher(rules, m)/NewDynamicIPMatcher(nil, m)/' common/geodata/ip_registry.go
           sed -i 's/NewDynamicDomainMatcher(rules, m)/NewDynamicDomainMatcher(nil, m)/' common/geodata/domain_registry.go
           sed -i 's/^func NewTun(/func newLinuxTun(/' proxy/tun/tun_linux.go
+          python3 "$repo/apps/ios/Core/patch-retry.py"
           mkdir -p mobilejson
           cp "$repo/apps/ios/Core/mobilejson.go" mobilejson/
           cp "$repo/apps/ios/Core/packet.go" proxy/tun/packet_port.go

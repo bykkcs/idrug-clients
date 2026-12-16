@@ -3,8 +3,10 @@ package tun_test
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -14,9 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/idrugpath"
+	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/mobilejson"
 	_ "github.com/xtls/xray-core/main/distro/all"
+	"github.com/xtls/xray-core/mobilejson"
 	"github.com/xtls/xray-core/proxy/tun"
 )
 
@@ -158,7 +162,9 @@ func TestMobileSmartMemoryBudget(t *testing.T) {
 	debug.SetGCPercent(40)
 	debug.SetMemoryLimit(24 << 20)
 
-	for cycle := 1; cycle <= 3; cycle++ {
+	defer idrugpath.Physical.Set(true)
+	for cycle := 1; cycle <= 10; cycle++ {
+		idrugpath.Physical.Set(true)
 		x, err := mobilejson.Start(payload)
 		if err != nil {
 			t.Fatalf("cycle %d start failed: %v", cycle, err)
@@ -173,11 +179,53 @@ func TestMobileSmartMemoryBudget(t *testing.T) {
 			_ = x.Close()
 			t.Fatalf("Smart profile HeapAlloc %.2f MiB exceeds 16 MiB mobile budget (50 MiB iOS NE limit)", heapMiB)
 		}
+		idrugpath.Physical.Set(false)
 		if p := tun.Active.Load(); p != nil {
 			_ = p.Close()
 		}
 		if err := x.Close(); err != nil {
 			t.Fatalf("cycle %d close failed: %v", cycle, err)
+		}
+	}
+}
+
+func TestMobileCancelBackoff(t *testing.T) {
+	for _, stopTunnel := range []bool{false, true} {
+		idrugpath.Physical.Set(true)
+		ctx, cancel := context.WithCancel(context.Background())
+		waiting := make(chan struct{})
+		finished := make(chan error, 1)
+		attempts := 0
+		go func() {
+			finished <- retry.MobileDial(ctx, 5, 10000, func() error {
+				attempts++
+				if attempts == 2 {
+					close(waiting)
+				}
+				return errors.New("unavailable")
+			})
+		}()
+		select {
+		case <-waiting:
+		case <-time.After(time.Second):
+			cancel()
+			t.Fatal("missing immediate retry")
+		}
+		if stopTunnel {
+			idrugpath.Physical.Set(false)
+			idrugpath.Physical.Set(true)
+		} else {
+			cancel()
+		}
+		select {
+		case err := <-finished:
+			cancel()
+			if !errors.Is(err, context.Canceled) || attempts != 2 {
+				t.Fatalf("attempts=%d err=%v", attempts, err)
+			}
+		case <-time.After(time.Second):
+			cancel()
+			t.Fatal("retry survived cancellation")
 		}
 	}
 }

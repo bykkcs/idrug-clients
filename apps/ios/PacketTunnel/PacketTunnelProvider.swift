@@ -162,7 +162,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 guard s.generation == id && s.running else { return false }
                 let previous = s.pathSignature
                 s.pathSignature = sig
-                return previous != sig
+                return previous.map { $0 != sig } ?? (path.status != .satisfied)
             }
             if shouldNotify {
                 DrugNetworkChanged(path.status == .satisfied ? 1 : 0)

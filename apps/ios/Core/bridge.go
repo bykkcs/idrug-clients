@@ -111,6 +111,7 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 	x, err := mobilejson.Start(raw)
 	raw = nil
 	if err != nil || tun.Active.Load() == nil {
+		idrugpath.Physical.Set(false)
 		if p := tun.Active.Load(); p != nil {
 			_ = p.Close()
 		}
@@ -134,6 +135,7 @@ func DrugStop() {
 	cancelPendingResolve()
 
 	mu.Lock()
+	idrugpath.Physical.Set(false)
 	w := wire
 	wire = nil
 	wireEndpoints = nil

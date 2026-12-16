@@ -61,6 +61,7 @@ for path, old, new in [
 PY
 
 cp "$root/Core/packet.go" proxy/tun/packet_ios.go
+python3 "$root/Core/patch-retry.py"
 mkdir -p mobile mobilejson
 cp "$root/Core/mobilejson.go" mobilejson/
 cp "$root/Core/bridge.go" mobile/main.go

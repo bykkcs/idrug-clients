@@ -24,9 +24,15 @@ jobs:
           for path in re.findall(r'<script[^>]+src=["\x27]([^"\x27]+)',html):
               if path.startswith('/') and not path.startswith('//') and '.js' in path:
                   parts.append(read(path))
+          names=set(re.findall(r'[\w./-]+\.js\b',parts[-1]))
+          print("Login modules",sorted(x for x in names if re.search('login|auth|firebase|account|native',x,re.I))[:30])
+          for name in sorted(names):
+              if re.search(r'login|auth|firebase|native', name,re.I) and not name.startswith(('http','//')) and '..' not in name:
+                  try: parts.append(read(urls.urljoin(path,name) if not name.startswith('assets/') else '/'+name))
+                  except Exception as e: print('module unavailable',type(e).__name__)
           body='\n'.join(parts)
           print("Loaded login page and",len(parts)-1,"scripts")
-          for mode in ('127.0.0.1','idrug://','/auth/firebase','/auth/google','signInWithRedirect','signInWithPopup','popup-blocked','redirect_uri','/login?','/auth/desktop'):
+          for mode in ('127.0.0.1','localhost','idrug:','idrug://','/auth/firebase','/auth/google','signInWithRedirect','signInWithPopup','popup-blocked','redirect_uri','/login?','/auth/desktop'):
               print('client contract',mode,body.count(mode))
               for hit in list(re.finditer(re.escape(mode),body))[:3]:
                   context=body[max(0,hit.start()-155):hit.end()+155]

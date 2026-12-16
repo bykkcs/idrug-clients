@@ -6,6 +6,30 @@ on:
 permissions:
   contents: read
 jobs:
+  subscriptions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Run shared Swift subscription tests
+        run: |
+          set -eu
+          folder=$RUNNER_TEMP/Subscriptions
+          mkdir -p "$folder/Tests/Subscriptions"
+          cp apps/macos/Sources/iDrug/Core/{Models,SubscriptionParser,ConfigParser}.swift apps/ios/App/Profile.swift "$folder/Tests/Subscriptions/"
+          sed -i 's/^import CryptoKit$/import Crypto/' "$folder"/Tests/Subscriptions/*.swift
+          sed '/func testNativeRoundTripAndRestart/,/^    }/d' apps/ios/Tests/ParserTests.swift > "$folder/Tests/Subscriptions/ParserTests.swift"
+          cd "$folder"
+          cat > Package.swift <<'EOF'
+          // swift-tools-version: 6.0
+          import PackageDescription
+          let package = Package(name: "Subscriptions", dependencies: [
+              .package(url:"https://github.com/apple/swift-crypto.git", exact:"3.12.3")
+          ], targets: [
+              .testTarget(name:"Subscriptions", dependencies:[.product(name:"Crypto",package:"swift-crypto")])
+          ])
+          EOF
+          swift test -q
   portable:
     runs-on: ubuntu-latest
     timeout-minutes: 12

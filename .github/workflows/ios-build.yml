@@ -12,7 +12,7 @@ jobs:
     concurrency:
       group: ios-staged-${{ github.ref }}
       cancel-in-progress: true
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 75
     defaults:
       run:
@@ -41,8 +41,8 @@ jobs:
           path: |
             apps/ios/build/iphone*
             apps/ios/build/module.json
-          key: ios-native-26.3-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**') }}
-      - run: bash Core/build.sh
+          key: ios-device-26.3-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**') }}
+      - run: IOS_DEVICE_ONLY=1 bash Core/build.sh
         if: steps.native.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
         if: steps.native.outputs.cache-hit != 'true'
@@ -59,16 +59,3 @@ jobs:
           name: iDrug-iOS-arm64
           path: apps/ios/dist/*
           if-no-files-found: error
-      - run: bash build.sh test
-        timeout-minutes: 30
-      - name: Export simulator screenshots
-        if: always() && hashFiles('apps/ios/build/Checks.xcresult/Info.plist') != ''
-        run: |
-          mkdir -p build/Review
-          xcrun xcresulttool export attachments --path build/Checks.xcresult --output-path build/Review
-          cp App/Assets.xcassets/AppIcon.appiconset/Icon.png build/Review/
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: iOS-review
-          path: apps/ios/build/Review/

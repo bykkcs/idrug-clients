@@ -22,6 +22,7 @@ struct LibraryState: Codable {
     @Published var devices = [[String:String]]()
     @Published var loginActive = false
     @Published var safariURL: URL?
+    @Published var photo: URL?
     @Published var email = ""
     @Published var subscriptionStatus = ""
     @Published var daysLeft: Int?
@@ -108,6 +109,11 @@ struct LibraryState: Codable {
         if let vpnIssue { throw ApiError.networkError(vpnIssue) }
         if !inactive { manager?.connection.stopVPNTunnel(); return }
         guard let current, IPv4Address(dns) != nil || IPv6Address(dns) != nil else { throw ApiError.invalidInput }
+        let prefs = UserDefaults.standard
+        let payload: Data
+        do {
+            payload = try current.routed(mode:prefs.object(forKey:"route") as? Int ?? 3,domains:prefs.string(forKey:"domains") ?? "",sniff:prefs.object(forKey:"sniff") as? Bool ?? true)
+        } catch { throw ApiError.networkError("Проверьте список доменов и включите определение сайтов в правилах трафика.") }
         let m = manager ?? NETunnelProviderManager()
         let p = NETunnelProviderProtocol()
         p.providerBundleIdentifier = provider
@@ -120,7 +126,7 @@ struct LibraryState: Codable {
         try await m.saveToPreferences()
         try await m.loadFromPreferences()
         manager = m
-        try m.connection.startVPNTunnel(options:["profile":current.config as NSData,"dns":dns as NSString])
+        try m.connection.startVPNTunnel(options:["profile":payload as NSData,"dns":dns as NSString])
         sync()
     }
     func commit(_ value: LibraryState) throws {
@@ -155,6 +161,7 @@ struct LibraryState: Codable {
         next.official = official
         if !next.servers.contains(where: { $0.id == next.selected }) { next.selected = items[0].id }
         try commit(next)
+        UserDefaults.standard.set(Date(),forKey:"lastRefresh")
         if rejected > 0 { warning = "Пропущено неподдерживаемых профилей · \(rejected)" }
     }
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
@@ -201,6 +208,14 @@ struct LibraryState: Codable {
         loginActive = false
         safariURL = nil
     }
+    func autoRefresh() {
+        let prefs = UserDefaults.standard
+        guard !busy, inactive, library.source != nil, prefs.object(forKey:"autoUpdate") as? Bool ?? true,
+              !(ProcessInfo.processInfo.isLowPowerModeEnabled && (prefs.object(forKey:"deferLow") as? Bool ?? true)),
+              Date().timeIntervalSince(prefs.object(forKey:"lastRefresh") as? Date ?? .distantPast) >= Double(prefs.object(forKey:"hours") as? Int ?? 6)*3600 else { return }
+        prefs.set(Date(),forKey:"lastRefresh")
+        run { try await self.reload() }
+    }
     func reload() async throws {
         if let url = library.source {
             try await install(url.absoluteString,official:library.official,partnerHWID:library.partnerHWID == true)
@@ -214,6 +229,8 @@ struct LibraryState: Codable {
         let user = root["user"] as? [String:Any]
         account = user?["first_name"] as? String ?? user?["username"] as? String ?? "iDRUG"
         email = user?["email"] as? String ?? ""
+        let avatar = (user?["photo_url"] ?? user?["avatar_url"]) as? String ?? ""
+        photo = avatar.hasPrefix("https://") ? URL(string:avatar) : nil
         google = ((user?["auth_provider"] ?? root["auth_provider"]) as? String ?? "").lowercased().contains("google")
         let tg = root["telegram"] as? [String:Any]
         telegram = tg?["linked"] as? Bool == true ? "Подключён" : ""
@@ -248,6 +265,7 @@ struct LibraryState: Codable {
         deviceCount = nil
         deviceLimit = nil
         daysLeft = nil
+        photo = nil
         google = false
         telegram = ""
         subscriptionStatus = ""

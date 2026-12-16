@@ -9,7 +9,7 @@ final class ClientTests: XCTestCase {
     }
     @MainActor func testTabs() {
         let app = XCUIApplication()
-        let names = ["🇩🇪 Германия","🇳🇱 Нидерланды","🇵🇱 Польша","🇫🇮 Финляндия"]
+        let names = ["🇩🇪 Германия 🍏","🇳🇱 Нидерланды","🇵🇱 Польша","🇫🇮 Финляндия"]
         let links = names.enumerated().map { index, name in
             "vless://11111111-1111-4111-8111-111111111111@test\(index).example.org:443?security=tls&type=xhttp&path=%2F#" + name.addingPercentEncoding(withAllowedCharacters:.urlFragmentAllowed)!
         }
@@ -25,12 +25,21 @@ final class ClientTests: XCTestCase {
         submit.tap()
         XCTAssertTrue(app.staticTexts["VLESS"].waitForExistence(timeout:10))
         photo("Locations")
+        app.swipeUp()
+        photo("Scrolled")
+        app.buttons["tab.apps"].tap()
+        XCTAssertTrue(app.buttons["traffic"].waitForExistence(timeout:12))
+        photo("Apps")
+        app.buttons["traffic"].tap()
+        XCTAssertTrue(app.textFields["IP DNS-сервера"].waitForExistence(timeout:12))
+        photo("Rules")
         app.buttons["tab.account"].tap()
         XCTAssertTrue(app.buttons["Войти через Google"].waitForExistence(timeout:12))
         photo("Account")
         app.buttons["tab.settings"].tap()
-        XCTAssertTrue(app.textFields["IP DNS-сервера"].waitForExistence(timeout:12))
+        XCTAssertTrue(app.staticTexts["AmneziaWG"].waitForExistence(timeout:12))
         photo("Settings")
+        app.navigationBars.buttons.firstMatch.tap()
         app.buttons["tab.support"].tap()
         XCTAssertTrue(app.buttons["Отправить"].waitForExistence(timeout:12))
     }

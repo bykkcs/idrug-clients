@@ -1,6 +1,7 @@
 import SwiftUI
 import NetworkExtension
 import SafariServices
+import UniformTypeIdentifiers
 
 extension Color {
     init(_ rgb: Int) {
@@ -38,13 +39,12 @@ struct LoginBrowser: UIViewControllerRepresentable {
 }
 
 enum SectionTab: String, CaseIterable {
-    case connection = "Главная", account = "Аккаунт", settings = "Настройки", support = "Помощь"
+    case connection = "VPN", apps = "Приложения", account = "Профиль"
     var glyph: String {
         switch self {
         case .connection: "shield.lefthalf.filled"
         case .account: "person.crop.circle"
-        case .settings: "gearshape"
-        case .support: "bubble.left.and.bubble.right"
+        case .apps: "square.grid.3x3.fill"
         }
     }
 }
@@ -57,6 +57,17 @@ struct Root: View {
     @AppStorage("theme") var theme = 2
     @AppStorage("dns") var dns = "1.1.1.1"
     @AppStorage("oneColumn") var oneColumn = false
+    @AppStorage("route") var route = 3
+    @AppStorage("domains") var domains = ""
+    @AppStorage("sniff") var sniff = true
+    @AppStorage("analytics") var analytics = false
+    @AppStorage("hwid") var hwid = 1
+    @AppStorage("autoUpdate") var autoUpdate = true
+    @AppStorage("deferLow") var deferLow = true
+    @AppStorage("hours") var hours = 6
+    @State var ruleTab = 0
+    @State var choosingFile = false
+    @State var duration: UInt32 = 0
     @State var tab = SectionTab.connection
     @State var importing = false
     @State var raw = ""
@@ -83,11 +94,11 @@ struct Root: View {
     var body: some View {
         ZStack {
             surface.ignoresSafeArea()
+            RadialGradient(colors:[accent.opacity(0.07),.clear],center:.topTrailing,startRadius:0,endRadius:410).ignoresSafeArea().allowsHitTesting(false)
             switch tab {
             case .connection: home
             case .account: NavigationStack { account }
-            case .settings: NavigationStack { settings }
-            case .support: NavigationStack { support }
+            case .apps: NavigationStack { apps }
             }
         }
         .safeAreaInset(edge:.bottom, spacing:0) { dock }
@@ -101,6 +112,7 @@ struct Root: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for:.seconds(2))
                 client.poll()
+                if UIApplication.shared.applicationState == .active { client.autoRefresh() }
             }
         }
         .sheet(isPresented:$importing) { importer }
@@ -158,13 +170,14 @@ struct Root: View {
                 }
                 if let link = URL(string:raw.trimmingCharacters(in:.whitespacesAndNewlines)), link.scheme == "https" {
                     if SubscriptionIdentity.trusted(link) {
-                        Label("HWID iDrug включён",systemImage:"iphone")
+                        Label(hwid == 0 ? "HWID отключён" : "HWID iDrug включён",systemImage:"iphone")
                     } else {
                         Toggle("Передать HWID этому серверу",isOn:$partnerHWID)
                         Text("Для \(link.host ?? "сервера") создаётся отдельный стабильный ID. Токен аккаунта не отправляется.").font(.footnote)
                     }
                 }
-                Text("Трафик пойдёт через один выход Xray. Правила из файла не переносятся. Ручной импорт заменит подборку из аккаунта.").font(.footnote)
+                Button("Открыть файл",systemImage:"doc.badge.plus") { choosingFile = true }
+                Text("Поддерживаются ссылки, JSON Xray, узлы Clash и sing-box, конфиги WireGuard и AmneziaWG. Ручной импорт заменит подборку из аккаунта.").font(.footnote)
             }.navigationTitle("Новый профиль")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -178,6 +191,14 @@ struct Root: View {
                      .accessibilityIdentifier("import.submit")
                 }
             }
+        }.fileImporter(isPresented:$choosingFile,allowedContentTypes:[.data]) { selection in
+            do {
+                let url = try selection.get()
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                guard let size = try url.resourceValues(forKeys:[.fileSizeKey]).fileSize, size <= SubscriptionParser.maxImportBytes else { throw SubscriptionError.tooLarge }
+                raw = try String(contentsOf:url,encoding:.utf8)
+            } catch { importing = false; client.warning = "Не удалось прочитать файл конфигурации." }
         }.onAppear {
             #if DEBUG
             if let fixture = ProcessInfo.processInfo.environment["IOS_IMPORT_FIXTURE"] { raw = fixture }
@@ -191,6 +212,28 @@ struct Root: View {
                 Text("Светлая").tag(1)
                 Text("Тёмная").tag(2)
             }
+            Section("Ядра VPN") {
+                VStack(alignment:.leading) { Text("Xray"); Text("26.10.21").font(.subheadline).foregroundStyle(.secondary) }
+                VStack(alignment:.leading) { Text("AmneziaWG"); Text("3.1.20260814").font(.subheadline).foregroundStyle(.secondary) }
+            }
+            Section("Подписки") {
+                Toggle("Обновлять при открытии",isOn:$autoUpdate)
+                Picker("Интервал",selection:$hours) {
+                    ForEach([1,3,6,12,24],id:\.self) { h in Text("Каждые \(h) ч").tag(h) }
+                }
+                Toggle("Отложить при энергосбережении",isOn:$deferLow)
+            }
+            Section("Идентификатор подписки") {
+                ForEach(0..<3,id:\.self) { n in
+                    Button { hwid = n } label: {
+                        Label(["Не отправлять","ID установки","Отдельный ID для сервера"][n],systemImage:n == hwid ? "largecircle.fill.circle" : "circle")
+                    }
+                }
+                Text("Для внешних подписок передача HWID требует согласия при импорте. Смена ID может занять ещё одно место.").font(.footnote)
+            }
+            Section("Конфиденциальность") {
+                Toggle("Аналитика Firebase",isOn:$analytics).onChange(of:analytics) { AppDelegate.changeAnalytics(analytics) }
+            }
             Section("Сеть") {
                 TextField("IP DNS-сервера",text:$dns).autocorrectionDisabled().textInputAutocapitalization(.never)
                 Text("IPv4 и IPv6 через VPN. Изменения DNS применятся при следующем подключении.").font(.footnote)
@@ -201,7 +244,7 @@ struct Root: View {
                     Button("Проверить заново") { client.run { await client.restoreVPN() } }
                 }
             }
-            ShareLink(item:"iDRUG iOS 0.2 · Xray 26.10.21 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)") {
+            ShareLink(item:"iDRUG iOS 0.3.0 · Xray 26.10.21 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)") {
                 Label("Поделиться диагностикой",systemImage:"square.and.arrow.up")
             }
             Button("Удалить все профили",role:.destructive) { reset = true }.disabled(!client.inactive || client.busy)

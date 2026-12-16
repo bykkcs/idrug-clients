@@ -8,6 +8,7 @@ case "${1:-all}" in
     ;;
   device)
     swift Scripts/Icon.swift
+    gzip -dc ../android/ui/src/main/resources/idrug/incy-routing.json.gz > App/Routing.json
     xcodegen generate
     xcodebuild -quiet -project iDrug.xcodeproj -scheme iDrug -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/Derived CODE_SIGNING_ALLOWED=NO ARCHS=arm64 build
     ;;

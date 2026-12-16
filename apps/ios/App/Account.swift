@@ -3,15 +3,32 @@ import SwiftUI
 extension Root {
     var account: some View {
         ScrollView {
-            VStack(alignment:.leading,spacing:22) {
+            VStack(alignment:.leading,spacing:16) {
+                HStack {
+                    NavigationLink { support } label: { Image(systemName:"headphones").frame(width:44,height:44).glassButton() }.accessibilityIdentifier("tab.support").accessibilityLabel("Поддержка")
+                    Spacer()
+                    if client.signedIn {
+                        Button { client.run { if let jwt = Vault.token { try await client.refresh(jwt) } } } label: { Image(systemName:"arrow.clockwise").frame(width:44,height:44).glassButton() }
+                    }
+                    NavigationLink { settings } label: { Image(systemName:"gearshape.fill").frame(width:44,height:44).glassButton() }.accessibilityIdentifier("tab.settings").accessibilityLabel("Настройки")
+                }.foregroundStyle(Color.primary)
+
                 if client.signedIn {
                     HStack(spacing:16) {
-                        Image(systemName:"person.fill").font(.title2).foregroundStyle(accent).frame(width:60,height:60).background(raised,in:Circle())
+                        Group {
+                            if let photo = client.photo {
+                                AsyncImage(url:photo) { image in image.resizable().scaledToFill() } placeholder: { Image(systemName:"person.fill") }
+                            } else { Text(String(client.account.prefix(1)).uppercased()).font(.title.bold()) }
+                        }.frame(width:72,height:72).clipShape(Circle()).glassButton().overlay(Circle().stroke(accent.opacity(0.45),lineWidth:2))
                         VStack(alignment:.leading,spacing:5) {
                             Text(client.account.isEmpty ? "iDrug" : client.account).font(.title2.bold())
-                            if !client.email.isEmpty { Text(client.email).font(.subheadline).foregroundStyle(.secondary) }
+                            if !client.email.isEmpty { Text(client.email).lineLimit(2).minimumScaleFactor(0.75).font(.subheadline).foregroundStyle(.secondary) }
                         }
-                    }
+                        Spacer(minLength:0)
+                        Button { client.run { try client.logout() } } label: {
+                            Image(systemName:"rectangle.portrait.and.arrow.right").frame(width:40,height:44)
+                        }.accessibilityLabel("Выйти")
+                    }.padding(.vertical,8)
                     HStack {
                         Image(systemName:"checkmark.shield").font(.title2)
                         Text(client.subscriptionStatus == "active" ? "Подписка активна" : (client.subscriptionStatus == "expired" ? "Подписка истекла" : "Подписка"))
@@ -19,7 +36,7 @@ extension Root {
                         if let days = client.daysLeft {
                             VStack { Text("\(days)").font(.title.bold()); Text("дней осталось").font(.caption) }
                         }
-                    }.padding(18).background(selected,in:RoundedRectangle(cornerRadius:24))
+                    }.padding(18).glassPanel(selected,26,selected:true)
                     Button { showDevices = true } label: {
                         line("laptopcomputer.and.iphone","Устройства подписки",deviceSummary)
                     }.buttonStyle(.plain)
@@ -30,11 +47,21 @@ extension Root {
                             if !client.telegram.isEmpty { line("paperplane","Telegram",client.telegram) }
                         }
                     }
-                    Text("Управление подпиской").font(.headline)
-                    NavigationLink { Benefits(client:client) } label: {
-                        line("creditcard","Продлить доступ","Тарифы, промокод и семья")
+                    Text("Продлить доступ").font(.headline).foregroundStyle(accent)
+                    if !client.prices.isEmpty {
+                        VStack(alignment:.leading,spacing:14) {
+                            Label("Все маршруты и транспорты включены. Меняется только срок доступа.",systemImage:"creditcard").font(.subheadline).foregroundStyle(.secondary)
+                            Picker("Срок",selection:$duration) {
+                                ForEach(client.prices.keys.sorted(),id:\.self) { days in
+                                    Text(days % 30 == 0 ? "\(days/30) мес." : "\(days) дн.").tag(days)
+                                }
+                            }.pickerStyle(.segmented)
+                            if let amount = client.prices[duration] { Text("\(amount) ₽").font(.title2.bold()).foregroundStyle(accent) }
+                        }.padding().glassPanel(panel).onAppear { duration = client.prices.keys.min() ?? 0 }
+                    }
+                    NavigationLink { Benefits(client:client,initialDuration:duration) } label: {
+                        line("creditcard","Оплата и промокод","Семья и приглашения")
                     }.buttonStyle(.plain)
-                    Button("Выйти",role:.destructive) { client.run { try client.logout() } }
                 } else {
                     VStack(alignment:.leading,spacing:18) {
                         Image(systemName:"person.crop.circle").font(.system(size:52,weight:.light)).foregroundStyle(accent)
@@ -50,20 +77,13 @@ extension Root {
                             Button("Открыть вход в Safari") { client.login(safari:true) }
                                 .frame(maxWidth:.infinity)
                         }
-                    }.padding(22).background(panel,in:RoundedRectangle(cornerRadius:28))
+                    }.padding(22).glassPanel(panel,28)
                     Button { importing = true } label: { line("link","Добавить подписку","Вставьте ссылку или конфигурацию") }
                         .buttonStyle(.plain).disabled(!client.inactive || client.loginActive)
                 }
-            }.padding(20)
+            }.padding(16)
         }
-        .background(surface).navigationTitle("Аккаунт").disabled(client.busy)
-        .toolbar {
-            if client.signedIn {
-                Button("Обновить",systemImage:"arrow.clockwise") {
-                    client.run { if let jwt = Vault.token { try await client.refresh(jwt) } }
-                }
-            }
-        }
+        .background(surface).navigationBarTitleDisplayMode(.inline).disabled(client.busy)
     }
 
     var deviceSummary: String {
@@ -72,13 +92,13 @@ extension Root {
     }
     func line(_ symbol: String,_ title: String,_ subtitle: String) -> some View {
         HStack(spacing:12) {
-            Image(systemName:symbol).foregroundStyle(accent).frame(width:42,height:42).background(raised,in:Circle())
+            Image(systemName:symbol).foregroundStyle(accent).frame(width:42,height:42).glassButton()
             VStack(alignment:.leading,spacing:4) {
                 Text(title).font(.body.weight(.medium))
                 if !subtitle.isEmpty { Text(subtitle).font(.caption).foregroundStyle(.secondary) }
             }
             Spacer()
-        }.padding(14).background(panel,in:RoundedRectangle(cornerRadius:20))
+        }.padding(14).glassPanel(panel,20)
     }
     var deviceSheet: some View {
         NavigationStack {

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct Benefits: View {
     @ObservedObject var client: Client
+    var initialDuration: UInt32 = 0
     @State private var members = [String]()
     @State private var canInvite = false
     @State private var invitation: URL?
@@ -80,6 +81,6 @@ struct Benefits: View {
         .navigationTitle("Подписка")
         .toolbar { Button("Обновить") { update() } }
         .disabled(client.busy)
-        .onAppear { update() }
+        .onAppear { duration = initialDuration; update() }
     }
 }

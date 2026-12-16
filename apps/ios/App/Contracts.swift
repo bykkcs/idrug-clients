@@ -66,11 +66,14 @@ enum SubscriptionIdentity {
         return host == "idrug.pw" || host.hasSuffix(".idrug.pw")
     }
 
+    static func scopedID(_ url: URL,_ installation: String) -> String {
+        let scope = "\(url.host?.lowercased() ?? ""):\(url.port ?? 443)"
+        return SHA256.hash(data:Data((installation + "|" + scope).utf8)).prefix(16).map { String(format:"%02x",$0) }.joined()
+    }
     static func headers(url: URL, installation: String, os: String, partnerHWID: Bool) -> [String:String] {
         let trusted = trusted(url)
         guard trusted || partnerHWID else { return ["User-Agent":"iDrugConnections/0.3.0 (iOS; private)"] }
-        let scope = "\(url.host?.lowercased() ?? ""):\(url.port ?? 443)"
-        let scoped = SHA256.hash(data:Data((installation + "|" + scope).utf8)).prefix(16).map { String(format:"%02x",$0) }.joined()
+        let scoped = scopedID(url,installation)
         let incy = trusted && url.host?.lowercased() == "idrug.pw" && url.path.hasPrefix("/api/v1/")
         let ua = "iDrugConnections/0.3.0 (iOS \(os); Apple iPhone)"
         var fields = ["User-Agent":incy ? "Incy (compatible; \(ua))" : ua,

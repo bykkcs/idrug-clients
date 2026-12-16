@@ -50,3 +50,42 @@ final class CoreTests: XCTestCase {
         }
     }
 }
+
+final class ExtendedTests: XCTestCase {
+    func testPaths() throws {
+        let response = Data(#"{"redirect":"idrug://auth?jwt=app.token.value"}"#.utf8)
+        XCTAssertEqual(SessionExchange.token(response),"app.token.value")
+        XCTAssertEqual(SessionExchange.token(Data(#"{"jwt":"abc"}"#.utf8)),"abc")
+        XCTAssertNil(SessionExchange.token(Data(#"{"redirect":"idrug://auth?jwt=a&jwt=b"}"#.utf8)))
+        let proxy = #"{"remarks":"Smart","outbounds":[{"protocol":"vless","tag":"a","proxySettings":{"tag":"b"}},{"protocol":"trojan","tag":"b"}],"routing":{"balancers":[{"tag":"lab","selector":["a"]}],"rules":[{"type":"field","network":"tcp,udp","balancerTag":"lab"}]}}"#
+        let server = try XCTUnwrap(Server.parse(Data(proxy.utf8)).0.first)
+        let data = try server.routed(mode:3,domains:"",sniff:true)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with:data) as? ObjectMap)
+        XCTAssertEqual((root["outbounds"] as? [ObjectMap])?.count,2)
+        XCTAssertNotNil((root["routing"] as? ObjectMap)?["balancers"])
+        XCTAssertThrowsError(try server.routed(mode:1,domains:"",sniff:true))
+        let custom = try server.routed(mode:2,domains:"example.org",sniff:true)
+        XCTAssertTrue(String(decoding:custom,as:UTF8.self).contains("domain:example.org"))
+    }
+    func testWire() throws {
+        let key = Data(repeating:1,count:32).base64EncodedString()
+        let ini = "[Interface]\nPrivateKey = \(key)\nAddress = 10.1.0.2/32\n[Peer]\nPublicKey = \(key)\nAllowedIPs = 0.0.0.0/0\nEndpoint = 192.0.2.1:51820"
+        for awg in [false,true] {
+            let raw = awg ? ini.replacingOccurrences(of:"[Peer]",with:"Jc = 4\nJmin = 10\nJmax = 50\n[Peer]") : ini
+            let server = try XCTUnwrap(Server.parse(Data(raw.utf8)).0.first)
+            XCTAssertEqual(server.kind,awg ? "AmneziaWG" : "WireGuard")
+            XCTAssertTrue(String(decoding:server.config,as:UTF8.self).contains("private_key=0101"))
+        }
+    }
+    func testFormats() throws {
+        let raw = #"{"add":"example.org","port":"443","id":"11111111-1111-4111-8111-111111111111","net":"ws","tls":"tls","ps":"Sample"}"#
+        let vm = "vmess://" + Data(raw.utf8).base64EncodedString()
+        XCTAssertEqual(try Server.parse(Data(vm.utf8).base64EncodedData()).0.first?.kind,"VMESS · WS")
+        let sb = #"{"outbounds":[{"type":"trojan","server":"example.org","server_port":443,"password":"test"}]}"#
+        XCTAssertEqual(try Server.parse(Data(sb.utf8)).0.count,1)
+        #if canImport(Yams)
+        let yaml = "proxies:\n  - {name: sample, type: trojan, server: example.org, port: 443, password: test}"
+        XCTAssertEqual(try Server.parse(Data(yaml.utf8)).0.count,1)
+        #endif
+    }
+}

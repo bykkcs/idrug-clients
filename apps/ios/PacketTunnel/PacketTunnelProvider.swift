@@ -28,10 +28,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             v4.includedRoutes = [.default()]
             let v6 = NEIPv6Settings(addresses: ["fd71:6472:7567::1"], networkPrefixLengths: [64])
             v6.includedRoutes = [.default()]
+            let profile = try? JSONSerialization.jsonObject(with:data) as? [String:Any]
+            let addresses = (profile?["addresses"] as? [String] ?? []).map { String($0.prefix(while:{$0 != "/"})) }
+            let resolvers = (profile?["dns"] as? [String] ?? []).filter { IPv4Address($0) != nil || IPv6Address($0) != nil }
+            if profile?["uapi"] != nil {
+                if let address = addresses.first(where:{IPv4Address($0) != nil}) {
+                    let wg4 = NEIPv4Settings(addresses:[address],subnetMasks:["255.255.255.255"])
+                    wg4.includedRoutes = [.default()]
+                    settings.ipv4Settings = wg4
+                } else { settings.ipv4Settings = v4 }
+                if let address = addresses.first(where:{IPv6Address($0) != nil}) {
+                    let wg6 = NEIPv6Settings(addresses:[address],networkPrefixLengths:[128])
+                    wg6.includedRoutes = [.default()]
+                    settings.ipv6Settings = wg6
+                } else { settings.ipv6Settings = v6 }
+                settings.mtu = NSNumber(value:profile?["mtu"] as? Int ?? 1280)
+            } else {
             settings.ipv4Settings = v4
             settings.ipv6Settings = v6
             settings.mtu = 1400
-            settings.dnsSettings = NEDNSSettings(servers: [dns])
+            }
+            settings.dnsSettings = NEDNSSettings(servers: resolvers.isEmpty ? [dns] : resolvers)
             settings.dnsSettings?.matchDomains = [""]
             self.setTunnelNetworkSettings(settings) { error in
                 self.control.async {

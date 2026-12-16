@@ -3,7 +3,11 @@ import NetworkExtension
 
 extension Server {
     var family: String { kind.components(separatedBy:" · ").first ?? kind }
+    var smart: Bool { name.contains("🧠") || kind.hasSuffix("Auto") || name.localizedCaseInsensitiveContains("мультихоп") }
+    var group: String { smart ? "Smart" : family }
+    var marker: String { smart ? "🧠" : name.contains("🍏") ? "🍏" : "" }
     var title: String {
+        let name = self.name.replacingOccurrences(of:"🍏",with:"").replacingOccurrences(of:"🧠",with:"").replacingOccurrences(of:"  ",with:" ").trimmingCharacters(in:.whitespaces)
         let flags = ["Германия":"🇩🇪","Нидерланды":"🇳🇱","Финляндия":"🇫🇮","Польша":"🇵🇱","США":"🇺🇸","Франция":"🇫🇷","Россия":"🇷🇺","Турция":"🇹🇷","Великобритания":"🇬🇧","Швеция":"🇸🇪","Латвия":"🇱🇻","Эстония":"🇪🇪","Япония":"🇯🇵"]
         if let flag = flags[name] { return "\(flag)  \(name)" }
         return name
@@ -11,9 +15,12 @@ extension Server {
 }
 extension Root {
     var home: some View {
-        ScrollView {
-            LazyVStack(alignment:.leading,spacing:14) {
-                Text("iDrug Connections").font(.system(size:26,weight:.semibold,design:.rounded)).padding(.top,18)
+        VStack(alignment:.leading,spacing:0) {
+            Text("iDrug Connections").font(.system(size:26,weight:.medium,design:.rounded))
+                .lineLimit(1).minimumScaleFactor(0.75).padding(.horizontal,16).padding(.top,18).padding(.bottom,10)
+                .accessibilityIdentifier("home.title")
+            ScrollView {
+            LazyVStack(alignment:.leading,spacing:12) {
                 connectionPanel
                 locationHeader
                 if searching {
@@ -31,26 +38,27 @@ extension Root {
                             Button(client.signedIn ? "Аккаунт" : "Войти") { tab = .account }.buttonStyle(.borderedProminent).foregroundStyle(dark ? .black : .white)
                             Button("Импорт") { importing = true }.buttonStyle(.bordered)
                         }.buttonBorderShape(.capsule)
-                    }.padding(20).frame(maxWidth:.infinity,alignment:.leading).background(panel,in:RoundedRectangle(cornerRadius:23))
+                    }.padding(20).frame(maxWidth:.infinity,alignment:.leading).glassPanel(panel,23)
                 } else if filtered.isEmpty {
                     Text(stars ? "Нет избранных локаций" : "Ничего не найдено").foregroundStyle(.secondary)
                 } else {
-                    ForEach(Array(Set(filtered.map(\.family))).sorted(),id:\.self) { group in
-                        Text(group).font(.subheadline.weight(.medium)).padding(.top,6).padding(.leading,6)
+                    ForEach(Array(Set(filtered.map(\.group))).sorted { $0 != $1 && ($0 == "Smart" || ($1 != "Smart" && $0 < $1)) },id:\.self) { group in
+                        Text(group).foregroundStyle(accent).font(.subheadline.weight(.medium)).padding(.top,6).padding(.leading,6)
                         LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:9),count:oneColumn || typeSize.isAccessibilitySize ? 1 : 2),spacing:9) {
-                            ForEach(filtered.filter { $0.family == group }) { item in serverCell(item) }
+                            ForEach(filtered.filter { $0.group == group }) { item in serverCell(item) }
                         }
                     }
                 }
                 Color.clear.frame(height:75)
-            }.padding(.horizontal,20)
+            }.padding(.horizontal,16)
+            }.clipped()
         }
         .overlay(alignment:.bottomTrailing) {
-            Button { importing = true } label: {
+            if client.inactive { Button { importing = true } label: {
                 Image(systemName:"plus").font(.system(size:24,weight:.medium)).foregroundStyle(accent)
                     .frame(width:56,height:56).glassButton()
             }.accessibilityLabel("Добавить").accessibilityIdentifier("import.add")
-                .disabled(!client.inactive || client.busy).padding(.trailing,20).padding(.bottom,7)
+                .disabled(!client.inactive || client.busy).padding(.trailing,20).padding(.bottom,7) }
         }
         .scrollDismissesKeyboard(.interactively)
     }
@@ -69,13 +77,13 @@ extension Root {
             } label: {
                 VStack(spacing:13) {
                     ZStack {
-                        RoundedRectangle(cornerRadius:client.inactive ? 25 : 43,style:.continuous).fill(client.inactive ? raised : accent)
+                        Color.clear
                         if client.status == .connecting || client.status == .disconnecting || client.status == .reasserting {
                             ProgressView().tint(surface)
                         } else {
                             Image(systemName:"power").font(.system(size:31,weight:.medium)).foregroundStyle(client.inactive ? Color.primary : surface)
                         }
-                    }.frame(width:88,height:88)
+                    }.frame(width:88,height:88).glassControl(client.inactive ? raised : accent,27)
                     Text(client.inactive ? "Подключить" : client.status == .connecting ? "Отмена" : "Отключить")
                         .font(.system(size:23,weight:.medium,design:.rounded))
                 }
@@ -83,7 +91,7 @@ extension Root {
             .buttonStyle(.plain).disabled(client.busy || client.status == .disconnecting)
             .sensoryFeedback(.selection,trigger:client.status)
             .animation(reduceMotion ? nil : .spring(duration:0.35),value:client.inactive)
-            Text(client.current?.title ?? "Локация не выбрана").font(.subheadline.weight(.medium)).lineLimit(2)
+            Text(client.current.map { ($0.smart ? "🧠 " : "")+$0.title } ?? "Локация не выбрана").font(.subheadline.weight(.medium)).lineLimit(2)
                 .foregroundStyle(client.current == nil ? Color.secondary : Color.primary)
             if let date = client.started, client.status == .connected {
                 HStack(spacing:14) {
@@ -97,11 +105,15 @@ extension Root {
         }.frame(maxWidth:.infinity).padding(.vertical,12)
     }
     func formatBytes<T: BinaryInteger>(_ count: T) -> String {
-        ByteCountFormatter.string(fromByteCount:Int64(clamping:count),countStyle:.file)
+        if count == 0 { return "0 Б" }
+        var n = Double(count), i = 0
+        let units = ["Б","КБ","МБ","ГБ","ТБ","ПБ"]
+        while n >= 1024 && i < units.count-1 { n /= 1024; i += 1 }
+        return n.formatted(.number.locale(Locale(identifier:"ru_RU")).precision(.fractionLength(i == 0 ? 0 : 1)))+" "+units[i]
     }
     func roundAction(_ name: String,_ symbol: String,_ action: @escaping () -> Void) -> some View {
         Button(action:action) {
-            Image(systemName:symbol).font(.system(size:16,weight:.medium)).frame(width:37,height:37).background(raised,in:Circle()).frame(width:44,height:44)
+            Image(systemName:symbol).font(.system(size:16,weight:.medium)).frame(width:37,height:37).glassButton().frame(width:44,height:44)
         }.buttonStyle(.plain).accessibilityLabel(name)
     }
     var locationHeader: some View {
@@ -123,7 +135,7 @@ extension Root {
                 Button(stars ? "Все локации" : "Избранное",systemImage:"star") { stars.toggle() }
                 Button("Поиск",systemImage:"magnifyingglass") { searching = true }
             } label: {
-                Image(systemName:stars ? "star.fill" : "list.bullet").frame(width:37,height:37).background(raised,in:Circle()).frame(width:44,height:44)
+                Image(systemName:stars ? "star.fill" : "list.bullet").frame(width:37,height:37).glassButton().frame(width:44,height:44)
             }.tint(Color.primary).accessibilityLabel("Вид локаций")
             roundAction("Обновить подписку","arrow.clockwise") {
                 client.run { try await client.reload() }
@@ -138,8 +150,8 @@ extension Root {
             } label: {
                 HStack {
                     Text("Детали подписки").font(.subheadline.weight(.medium))
-                    Image(systemName:expanded ? "chevron.up" : "chevron.down").font(.caption)
                     Spacer()
+                    Image(systemName:expanded ? "chevron.up" : "chevron.down").font(.caption.bold()).frame(width:36,height:36).glassButton()
                 }
             }.buttonStyle(.plain)
             if expanded {
@@ -148,33 +160,42 @@ extension Root {
                         Text(formatBytes(used) + (usage?.total.map { " из " + formatBytes($0) } ?? ""))
                     } else { Text(client.library.source?.host ?? "iDrug") }
                     Spacer()
-                    if let date = usage?.until { Text("До " + date.formatted(date:.numeric,time:.omitted)) }
+                    if let date = usage?.until { Text("До " + date.formatted(.dateTime.day().month(.abbreviated).year().locale(Locale(identifier:"ru_RU")))) }
                     else if !client.expiry.isEmpty { Text("До " + String(client.expiry.prefix(10))) }
-                }.lineLimit(1).minimumScaleFactor(0.8).font(.subheadline)
+                }.lineLimit(2).minimumScaleFactor(0.83).font(.footnote.weight(.medium))
                 if let used = usage?.used, let total = usage?.total {
                     ProgressView(value:Double(min(used,total)),total:Double(total)).tint(accent)
                 }
             }
-        }.padding(17).background(panel,in:RoundedRectangle(cornerRadius:20))
+        }.padding(17).glassPanel(panel,21)
     }
     func serverCell(_ item: Server) -> some View {
         let active = item.id == client.library.selected
         return Button {
+            guard client.inactive, !client.busy else {
+                if !client.inactive { client.warning = "Для смены локации отключите VPN." }
+                return
+            }
             client.edit { $0.selected = item.id }
         } label: {
             VStack(alignment:.leading,spacing:8) {
-                Text(item.title).font(.system(size:15,weight:.medium)).lineLimit(2).minimumScaleFactor(0.8).padding(.trailing,26)
+                HStack {
+                    if !item.marker.isEmpty { Text(item.marker).font(.title3) }
+                    else { Image(systemName:active ? "checkmark.circle.fill" : "globe").foregroundStyle(active ? accent : .secondary) }
+                    Spacer()
+                }.frame(height:23)
+                Text(item.title).font(.system(size:14,weight:.medium)).lineLimit(2,reservesSpace:true).minimumScaleFactor(0.82).multilineTextAlignment(.leading).fixedSize(horizontal:false,vertical:true)
                 Spacer(minLength:6)
                 HStack(spacing:3) {
-                    Text(item.kind.uppercased()).lineLimit(1).minimumScaleFactor(0.65)
+                    Text(item.kind).lineLimit(1).minimumScaleFactor(0.65)
                     Spacer(minLength:0)
                     if let ms = latency[item.id] { Text(ms < 0 ? "—" : "\(ms) мс") }
                     if item.favorite { Image(systemName:"star.fill").foregroundStyle(accent) }
                 }.font(.caption2).foregroundStyle(.secondary)
             }
-            .padding(13).frame(maxWidth:.infinity,minHeight:oneColumn ? 82 : 107,alignment:.leading)
-            .background(active ? selected : panel,in:RoundedRectangle(cornerRadius:21))
-        }.buttonStyle(.plain).disabled(!client.inactive || client.busy)
+            .padding(13).frame(maxWidth:.infinity,minHeight:120,alignment:.leading)
+            .glassPanel(active ? selected : panel,21,selected:active)
+        }.buttonStyle(.plain)
         .accessibilityAddTraits(active ? .isSelected : [])
         .overlay(alignment:.topTrailing) {
             Menu {

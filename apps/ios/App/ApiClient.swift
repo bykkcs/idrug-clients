@@ -85,7 +85,14 @@ public final class ApiClient {
         var request = URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:25)
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let version = [os.majorVersion,os.minorVersion,os.patchVersion].map(String.init).joined(separator:".")
-        let fields = SubscriptionIdentity.headers(url:url,installation:try Vault.identity(),os:version,partnerHWID:partnerHWID)
+        let mode = UserDefaults.standard.object(forKey:"hwid") as? Int ?? 1
+        let identity = try Vault.identity()
+        var fields = SubscriptionIdentity.headers(url:url,installation:identity,os:version,partnerHWID:partnerHWID)
+        if mode == 0 { fields = ["User-Agent":"iDrugConnections/0.3.0 (iOS; private)"] }
+        else if mode == 2 && fields["X-Hwid"] != nil {
+            fields["X-Hwid"] = SubscriptionIdentity.scopedID(url,identity)
+            fields["X-Device-Model"] = "iOS"
+        }
         for (k,v) in fields { request.setValue(v,forHTTPHeaderField:k) }
         request.setValue("application/json, text/plain, */*",forHTTPHeaderField:"Accept")
         request.setValue("no-store",forHTTPHeaderField:"Cache-Control")

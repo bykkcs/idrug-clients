@@ -219,4 +219,3 @@ struct Root: View {
         }.navigationTitle("Настройки")
     }
 }
-

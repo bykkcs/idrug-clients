@@ -124,3 +124,27 @@ final class DirectTests: XCTestCase {
         }
     }
 }
+
+final class DirectOnlyRegressionTests: XCTestCase {
+    func testSkipSmartURIAndKeepDirect() throws {
+        let uri = "vless://11111111-1111-4111-8111-111111111111@example.org:443?security=tls&type=tcp#"
+        let bytes = Data((uri+"Smart%20Germany\n"+uri+"Berlin").utf8)
+        let list = try Server.parse(bytes.base64EncodedData()).0
+        XCTAssertEqual(list.map(\.name),["Berlin"])
+    }
+
+    func testOldConditionalAndChainedProfiles() throws {
+        let fixtures = [
+            #"{"outbounds":[{"protocol":"vless","tag":"a"}],"routing":{"rules":[{"domain":["geosite:private"],"outboundTag":"a"}]}}"#,
+            #"{"outbounds":[{"protocol":"vless","tag":"a","streamSettings":{"sockopt":{"dialerProxy":"b"}}}]}"#,
+            #"{"outbounds":[{"protocol":"vless","tag":"a","proxySettings":{"tag":"b"}}]}"#,
+            #"{"outbounds":[{"protocol":"vless","tag":"a"}],"meta":{"mode":"smart"}}"#,
+            #"{"outbounds":[{"protocol":"vless","tag":"a"}],"observatory":{}}"#
+        ]
+        for fixture in fixtures {
+            let item = Server(id:"i",name:"Berlin",kind:"VLESS",config:Data(fixture.utf8))
+            XCTAssertThrowsError(try item.directCopy())
+            XCTAssertThrowsError(try Server.parse(item.config))
+        }
+    }
+}

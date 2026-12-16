@@ -31,4 +31,3 @@ extension Server {
         throw ApiError.networkError("Сервер не ответил за 5 секунд")
     }
 }
-

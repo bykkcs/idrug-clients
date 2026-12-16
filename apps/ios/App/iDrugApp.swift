@@ -35,7 +35,8 @@ struct Root: View {
     @State var message = ""
     @State var category = "connection"
     @State var removing: String?
-    @State var reset = false\n    @State var latency = [String:Int]()
+    @State var reset = false
+    @State var latency = [String:Int]()
     var dark: Bool { scheme == .dark }
     var accent: Color { Color(dark ? 0xB5C5FF : 0x53669B) }
     var surface: Color { Color(dark ? 0x121318 : 0xF9F7FF) }

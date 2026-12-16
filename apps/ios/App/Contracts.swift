@@ -108,3 +108,20 @@ enum SessionExchange {
         return jwt
     }
 }
+
+enum SupportPayload {
+    static func ticket(_ obj: ObjectMap) -> SupportTicket? {
+        func number(_ value: Any?) -> UInt64? {
+            guard let value, let id = UInt64(String(describing:value)), id > 0 else { return nil }
+            return id
+        }
+        let root = (obj["conversation"] as? ObjectMap) ?? (obj["ticket"] as? ObjectMap) ?? obj
+        guard let id = number(root["id"]) else { return nil }
+        var unique = [UInt64:ChatMessage]()
+        for row in root["messages"] as? [ObjectMap] ?? [] {
+            guard let mid = number(row["id"]), let body = row["body"] as? String else { continue }
+            unique[mid] = ChatMessage(id:mid,sender:row["sender"] as? String ?? "",body:body,createdAt:row["created_at"] as? String ?? "")
+        }
+        return SupportTicket(id:id,status:root["status"] as? String ?? "",category:root["category"] as? String ?? "",messages:unique.values.sorted { $0.id < $1.id })
+    }
+}

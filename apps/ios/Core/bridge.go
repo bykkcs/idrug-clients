@@ -15,7 +15,8 @@ var instance *core.Instance
 func DrugStart(data unsafe.Pointer,n C.int) C.int {
  mu.Lock();defer mu.Unlock()
  if instance!=nil || wire!=nil || n<=0{return -1}
- debug.SetMemoryLimit(30<<20)
+ debug.SetMemoryLimit(22<<20)
+ debug.SetGCPercent(60)
  raw:=C.GoBytes(data,n)
  if code:=startWire(raw);code!=0{return C.int(code-1)}
  x,err:=core.StartInstance("json",raw)

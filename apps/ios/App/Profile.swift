@@ -80,6 +80,7 @@ struct Server: Identifiable, Codable, Sendable {
         var result = [Server](), seen = Set<String>(), rejected = batch.rejected, total = 0
         func add(_ item: Server?) throws {
             guard let item else { rejected += 1; return }
+            guard !excluded(item.name) else { return }
             if seen.insert(item.id).inserted {
                 total += item.config.count
                 guard result.count < 200, total <= 48*1024*1024 else { throw SubscriptionError.tooLarge }
@@ -90,8 +91,10 @@ struct Server: Identifiable, Codable, Sendable {
             switch item {
             case .awg(let p): try add(try? wireGuard(p))
             case .json(let p):
+                if excluded(p.summary.name) || p.summary.hasBalancer { continue }
                 if p.summary.engine == .xray { try add(try? xray(p)) }
                 else {
+                    guard p.document["route"] == nil else { continue }
                     for node in p.document["outbounds"] as? [ObjectMap] ?? [] {
                         if ["selector","urltest","direct","block","dns"].contains(node["type"] as? String ?? "") { continue }
                         try add(try? xray(convert(node)))
@@ -103,7 +106,7 @@ struct Server: Identifiable, Codable, Sendable {
         return (result,rejected)
     }
 
-    private static func safe(_ value: Any) -> Bool {
+    static func safe(_ value: Any) -> Bool {
         if let m = value as? ObjectMap {
             for (key,v) in m {
                 let k = key.lowercased()
@@ -115,76 +118,16 @@ struct Server: Identifiable, Codable, Sendable {
 
     static func xray(_ profile: ImportedProfile) throws -> Server {
         let src = profile.document
-        guard var outs = src["outbounds"] as? [ObjectMap], outs.count <= 64,
+        guard let outs = src["outbounds"] as? [ObjectMap], outs.count <= 64,
               let primary = outs.first(where:{!["freedom","blackhole","dns","loopback"].contains($0["protocol"] as? String ?? "")}),
               let kind = primary["protocol"] as? String, safe(outs),
               outs.allSatisfy({ ["vless","vmess","shadowsocks","trojan","socks","http","wireguard","freedom","blackhole","dns","loopback","hysteria","hysteria2","tuic"].contains($0["protocol"] as? String ?? "") }) else { throw SubscriptionError.unsupported }
-        var routing = src["routing"] as? ObjectMap ?? [:]
-        var rules = routing["rules"] as? [ObjectMap] ?? []
-        let tags = (src["inbounds"] as? [ObjectMap] ?? []).compactMap { $0["tag"] as? String }
-        for i in rules.indices {
-            if let original = rules[i]["inboundTag"] as? [String] {
-                rules[i]["inboundTag"] = Array(Set(original.map { tags.contains($0) ? "packet" : $0 }))
-            }
-        }
-        routing["rules"] = rules
-        if rules.isEmpty && !profile.summary.hasBalancer && profile.summary.endpointCount == 1 && primary["proxySettings"] == nil && src["dns"] == nil && outs.dropFirst().allSatisfy({ ["freedom","blackhole"].contains($0["protocol"] as? String ?? "") }) {
-            outs = [primary]
-        }
-        let inbound: ObjectMap = ["protocol":"tun","tag":"packet","settings":["name":"packetFlow","mtu":1400] as ObjectMap]
-        var doc: ObjectMap = ["inbounds":[inbound],"outbounds":outs,"log":["loglevel":"none"],"routing":routing]
-        for key in ["observatory","burstObservatory","dns","policy","stats","fakedns"] { doc[key] = src[key] }
-        if let resources = profile.resources {
-            try expand(&doc,resources:resources,keepBundled:true)
-        }
+        let doc = try direct(src,name:profile.summary.name)
         guard safe(doc) else { throw SubscriptionError.unsupported }
         let stream = primary["streamSettings"] as? ObjectMap
-        let net = profile.summary.hasBalancer ? "Auto" : (stream?["network"] as? String ?? "tcp").uppercased()
-        return Server(id:profile.summary.id,name:profile.summary.name,kind:kind.uppercased()+" · "+net,config:try JSONSerialization.data(withJSONObject:doc))
+        let net = (stream?["network"] as? String ?? "tcp").uppercased()
+        return Server(id:profile.summary.id,name:profile.summary.name,kind:kind.uppercased()+" · "+net,config:try JSONSerialization.data(withJSONObject:doc,options:.sortedKeys))
     }
-    // Keep repeated bundled lists out of Keychain and expand just the selected location.
-    static func expand(_ doc: inout ObjectMap, resources: ObjectMap, keepBundled: Bool) throws {
-        var budget = 300000
-        func expanded(_ values: [String], _ kind: String) throws -> [String] {
-            var rows = [String]()
-            for value in values {
-                guard !value.hasPrefix("ext:") else { throw SubscriptionError.unsupported }
-                if value.hasPrefix("geoip:") || value.hasPrefix("geosite:") {
-                    let code = String(value.drop(while:{$0 != ":"}).dropFirst())
-                    let custom = (resources[kind] as? ObjectMap)?[code] as? [String]
-                    if keepBundled && custom == nil { rows.append(value); continue }
-                    guard let items = custom ?? fallback[kind]?[code], items.count <= budget else { throw SubscriptionError.unsupported }
-                    budget -= items.count
-                    rows += items
-                } else { rows.append(value) }
-            }
-            return rows
-        }
-        if var routing = doc["routing"] as? ObjectMap, var rules = routing["rules"] as? [ObjectMap] {
-            for i in rules.indices {
-                for key in ["domain","ip","source","sourceIP"] {
-                    if let entries = rules[i][key] as? [String] { rules[i][key] = try expanded(entries,key == "domain" ? "domain" : "ip") }
-                }
-            }
-            routing["rules"] = rules
-            doc["routing"] = routing
-        }
-        if var dns = doc["dns"] as? ObjectMap, var servers = dns["servers"] as? [Any] {
-            for i in servers.indices {
-                guard var item = servers[i] as? ObjectMap else { continue }
-                if let names = item["domains"] as? [String] { item["domains"] = try expanded(names,"domain") }
-                if let ips = item["expectIPs"] as? [String] { item["expectIPs"] = try expanded(ips,"ip") }
-                servers[i] = item
-            }
-            dns["servers"] = servers
-            doc["dns"] = dns
-        }
-    }
-    static let fallback: [String:[String:[String]]] = {
-        guard let url = Bundle.main.url(forResource:"Routing",withExtension:"json"), let data = try? Data(contentsOf:url),
-              let obj = try? JSONSerialization.jsonObject(with:data) as? ObjectMap else { return [:] }
-        return obj.compactMapValues { $0 as? [String:[String]] }
-    }()
     static func convert(_ n: ObjectMap) throws -> ImportedProfile {
         let proto = n["type"] as? String ?? ""
         guard let host = (n["server"] ?? n["add"]) as? String, let port = Int(String(describing:n["server_port"] ?? n["port"] ?? "")), (1...65535).contains(port),
@@ -280,45 +223,10 @@ extension Server {
             default: throw SubscriptionError.unsupported
             }
         }
-        guard peer && priv && endpoint && pub && allowed, !addresses.isEmpty, (1280...1500).contains(mtu) else { throw SubscriptionError.invalid }
+        guard lines.contains("allowed_ip=0.0.0.0/0"), peer && priv && endpoint && pub && allowed, !addresses.isEmpty, (1280...1500).contains(mtu) else { throw SubscriptionError.invalid }
         let doc: ObjectMap = ["uapi":lines.joined(separator:"\n")+"\n","mtu":mtu,"addresses":addresses,"dns":dns]
         let hash = SHA256.hash(data:Data(p.ini.utf8)).map { String(format:"%02x",$0) }.joined()
         let title = p.name == "AmneziaWG" ? p.host : p.name
-        return Server(id:"wg:"+hash,name:title,kind:special ? "AmneziaWG" : "WireGuard",config:try JSONSerialization.data(withJSONObject:doc))
-    }
-
-    func routed(mode: Int, domains: String, sniff: Bool, smartSet: RoutingSet? = nil, options: RoutingOptions = RoutingOptions()) throws -> Data {
-        if wire { return config }
-        guard (0...4).contains(mode), var doc = try JSONSerialization.jsonObject(with:config) as? ObjectMap, Self.safe(doc),
-              var inputs = doc["inbounds"] as? [ObjectMap], !inputs.isEmpty,
-              var outs = doc["outbounds"] as? [ObjectMap], !outs.isEmpty else { throw SubscriptionError.invalid }
-        if mode == 4 {
-            guard sniff else { throw SubscriptionError.invalid }
-            let rules = try smartSet ?? RoutingSet.load()
-            try Self.applySmart(&doc,set:rules,options:options)
-            return try JSONSerialization.data(withJSONObject:doc)
-        }
-        let names = (mode == 1 || mode == 2) ? try Self.userDomains(domains) : []
-        if mode == 1 || mode == 2 {
-            guard sniff, !names.isEmpty else { throw SubscriptionError.invalid }
-        }
-        inputs[0]["sniffing"] = ["enabled":sniff,"destOverride":["http","tls","quic"],"routeOnly":true] as ObjectMap
-        doc["inbounds"] = inputs
-        if mode != 3 {
-            guard let idx = outs.firstIndex(where:{ !["blackhole","loopback","dns","freedom"].contains($0["protocol"] as? String ?? "") }) else { throw SubscriptionError.invalid }
-            let proxy = outs[idx]["tag"] as? String ?? "idrug-selected"
-            outs[idx]["tag"] = proxy
-            let direct = "local-" + UUID().uuidString
-            outs.append(["protocol":"freedom","tag":direct])
-            var rules = [ObjectMap]()
-            if mode == 1 || mode == 2 {
-                rules.append(["type":"field","domain":names,"outboundTag":mode == 1 ? proxy : direct])
-            }
-            rules.append(["type":"field","network":"tcp,udp","outboundTag":mode == 1 ? direct : proxy])
-            doc["routing"] = ["rules":rules]
-            doc["outbounds"] = outs
-        }
-        try Self.expand(&doc,resources:[:],keepBundled:false)
-        return try JSONSerialization.data(withJSONObject:doc)
+        return Server(id:"wg:"+hash,name:title,kind:special ? "AmneziaWG" : "WireGuard",config:try JSONSerialization.data(withJSONObject:doc,options:.sortedKeys))
     }
 }

@@ -11,15 +11,13 @@ struct LibraryState: Codable {
     var partnerHWID: Bool?
     var usage: Usage?
     var removedLocally: Bool?
+    var directOnly: Bool? = true
 }
 
 @MainActor final class Client: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
     @Published var library = LibraryState()
     @Published var status = NEVPNStatus.invalid
     @Published var warning: String?
-    @Published var updatingRules = false
-    @Published var rulesIssue: String?
-    private var nextRulesCheck = Date.distantPast
     @Published var busy = false
     @Published var bytes = [UInt64]()
     @Published var account = ""
@@ -37,7 +35,6 @@ struct LibraryState: Codable {
     private var loginFlow: Loopback?
     @Published var expiry = ""
     @Published var prices = [UInt32:Int]()
-    @Published var messages = [ChatMessage]()
     @Published var signedIn = Vault.token != nil
     @Published var started: Date?
     private var manager: NETunnelProviderManager?
@@ -57,8 +54,21 @@ struct LibraryState: Codable {
 
     override init() {
         super.init()
+        for key in ["route","sniff","domains","smartBlocked","smartProxy","smartDirect","smartDNS","smartQUIC","smartVersion","smartETag","smartHash","smartDate"] {
+            UserDefaults.standard.removeObject(forKey:key)
+        }
+        try? FileManager.default.removeItem(at:URL.cachesDirectory.appendingPathComponent("iDrug-rules-v1.json"))
         if let data = Vault.read("library") {
-            do { library = try JSONDecoder().decode(LibraryState.self,from:data) }
+            do {
+                var old = try JSONDecoder().decode(LibraryState.self,from:data)
+                if old.directOnly != true {
+                    old.servers = old.servers.compactMap { try? $0.directCopy() }
+                    if !old.servers.contains(where:{ $0.id == old.selected }) { old.selected = old.servers.first?.id ?? "" }
+                    old.directOnly = true
+                    library = old
+                    try commit(old)
+                } else { library = old }
+            }
             catch { warning = "Не удалось прочитать профили" }
         }
         NotificationCenter.default.addObserver(self,selector:#selector(changed),name:.NEVPNStatusDidChange,object:nil)
@@ -67,16 +77,18 @@ struct LibraryState: Codable {
         Task { @MainActor in self.sync() }
     }
     func sync() {
-        status = manager?.connection.status ?? .invalid
-        started = manager?.connection.connectedDate
-        if inactive { bytes = [] }
+        let next = manager?.connection.status ?? .invalid
+        if status != next { status = next }
+        let date = manager?.connection.connectedDate
+        if started != date { started = date }
+        if inactive && !bytes.isEmpty { bytes = [] }
     }
     func poll() {
         sync()
         guard status == .connected, let session = manager?.connection as? NETunnelProviderSession else { return }
         try? session.sendProviderMessage(Data([1])) { [weak self] data in
             guard let data, let values = try? JSONDecoder().decode([UInt64].self,from:data), values.count == 2 else { return }
-            Task { @MainActor in self?.bytes = values }
+            Task { @MainActor in if self?.status == .connected && self?.bytes != values { self?.bytes = values } }
         }
     }
     func run(_ action: @escaping @MainActor () async throws -> Void) {
@@ -113,22 +125,7 @@ struct LibraryState: Codable {
         if let vpnIssue { throw ApiError.networkError(vpnIssue) }
         if !inactive { manager?.connection.stopVPNTunnel(); return }
         guard let current, IPv4Address(dns) != nil || IPv6Address(dns) != nil else { throw ApiError.invalidInput }
-        let prefs = UserDefaults.standard
-        let mode = prefs.object(forKey:"route") as? Int ?? 3
-        let sniff = prefs.object(forKey:"sniff") as? Bool ?? true
-        let names = prefs.string(forKey:"domains") ?? ""
-        let options = RoutingOptions(block:prefs.string(forKey:"smartBlocked") ?? "",proxy:prefs.string(forKey:"smartProxy") ?? "",
-            direct:prefs.string(forKey:"smartDirect") ?? "",intercept:prefs.object(forKey:"smartDNS") as? Bool ?? true,
-            blockQUIC:prefs.bool(forKey:"smartQUIC"),resolver:dns)
-        let payload: Data
-        do {
-            payload = try await Task.detached(priority:.userInitiated) {
-                try current.routed(mode:mode,domains:names,sniff:sniff,options:options)
-            }.value
-        } catch {
-            if mode == 4 { throw ApiError.networkError("Не удалось включить Smart. Проверьте домены, определение сайтов и обновите правила.") }
-            throw ApiError.networkError("Проверьте правила профиля, домены и определение сайтов.")
-        }
+        let payload = current.config
         guard inactive, current.id == library.selected else { throw ApiError.stale }
         let m = manager ?? NETunnelProviderManager()
         let p = NETunnelProviderProtocol()
@@ -142,7 +139,8 @@ struct LibraryState: Codable {
         try await m.saveToPreferences()
         try await m.loadFromPreferences()
         manager = m
-        try m.connection.startVPNTunnel(options:["profile":payload as NSData,"dns":dns as NSString])
+        guard inactive, current.id == library.selected else { throw ApiError.stale }
+        try m.connection.startVPNTunnel(options:["profile":payload as NSData,"wire":NSNumber(value:current.wire),"dns":dns as NSString])
         sync()
     }
     func commit(_ value: LibraryState) throws {
@@ -169,33 +167,12 @@ struct LibraryState: Codable {
         try await refresh(jwt,restore:true)
         if library.servers.isEmpty { throw ApiError.networkError("В аккаунте нет доступной ссылки подписки.") }
     }
-    func updateSmartRules(force: Bool = false) {
-        let prefs = UserDefaults.standard
-        guard !updatingRules else { return }
-        if !force {
-            guard Date() >= nextRulesCheck, prefs.integer(forKey:"route") == 4, current?.wire != true else { return }
-            nextRulesCheck = Date().addingTimeInterval(900)
-            if let date = prefs.object(forKey:"smartDate") as? Date, Date().timeIntervalSince(date) < 21600,
-               FileManager.default.fileExists(atPath:RoutingSet.cacheURL.path) { return }
-        }
-        updatingRules = true
-        Task {
-            defer { updatingRules = false }
-            do {
-                try await ApiClient.shared.syncRoutingRules()
-                rulesIssue = nil
-            } catch {
-                rulesIssue = "Обновление не удалось. При подключении используются сохранённые или встроенные правила."
-            }
-        }
-    }
     func install(_ raw: String, official: Bool = false, partnerHWID: Bool = false) async throws {
         guard inactive else { throw ApiError.invalidInput }
         let text = raw.trimmingCharacters(in:.whitespacesAndNewlines)
         let url = text.lowercased().hasPrefix("https://") ? URL(string:text) : nil
         let data: Data
         var usage: Usage?
-    var removedLocally: Bool?
         if let url { (data,usage) = try await ApiClient.shared.fetchSubscriptionBytes(url:url,partnerHWID:partnerHWID) }
         else { data = Data(text.utf8) }
         let (items,rejected) = try await Task.detached { try Server.parse(data) }.value
@@ -270,6 +247,12 @@ struct LibraryState: Codable {
         prefs.set(Date(),forKey:"lastRefresh")
         run { try await self.reload() }
     }
+    func pullToRefresh() async {
+        guard inactive, !busy, library.source != nil else { return }
+        busy = true
+        defer { busy = false }
+        do { try await reload() } catch { warning = error.localizedDescription }
+    }
     func reload() async throws {
         if let url = library.source {
             try await install(url.absoluteString,official:library.official,partnerHWID:library.partnerHWID == true)
@@ -327,23 +310,7 @@ struct LibraryState: Codable {
         signedIn = false
         prices = [:]
         devices = []
-        messages = []
         account = ""
         expiry = ""
-    }
-    func support(_ message: String? = nil, category: String = "connection") async throws {
-        let api = ApiClient.shared
-        let token = Vault.token
-        var guest = Vault.read("guest").flatMap { String(data:$0,encoding:.utf8) }
-        if token == nil && guest == nil {
-            let value = try await api.getSupportGuestSession()
-            try Vault.save("guest",Data(value.utf8))
-            guest = value
-        }
-        if let message {
-            messages = try await api.sendSupportMessage(message:message,category:category,token:token,guestToken:token == nil ? guest : nil).messages
-        } else {
-            messages = try await api.getSupportConversation(token:token,guestToken:token == nil ? guest : nil)?.messages ?? []
-        }
     }
 }

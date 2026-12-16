@@ -39,3 +39,15 @@ final class ContractsTests: XCTestCase {
         XCTAssertNil(SubscriptionIdentity.problem(headers:["active"],data:Data()))
     }
 }
+
+final class SupportResponseTests: XCTestCase {
+    func testReplyShapes() throws {
+        let reply: ObjectMap = ["id":4,"messages":[["id":"3","body":"Ответ"],["id":"2","body":"Тест"],["id":"2","body":"Тест"]]]
+        for obj: ObjectMap in [reply,["conversation":reply],["ticket":reply]] {
+            let ticket = try XCTUnwrap(SupportPayload.ticket(obj))
+            XCTAssertEqual(ticket.id,4)
+            XCTAssertEqual(ticket.messages.map(\.id),[2,3])
+        }
+        XCTAssertNil(SupportPayload.ticket(["conversation":NSNull()]))
+    }
+}

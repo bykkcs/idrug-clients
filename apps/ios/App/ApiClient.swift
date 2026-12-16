@@ -75,7 +75,7 @@ public final class ApiClient {
             completionHandler: @escaping @Sendable (URLRequest?) -> Void
         ) {
             guard let original = task.originalRequest?.url, let next = request.url,
-                  next.scheme == "https", original.host == next.host, original.port == next.port
+                  !original.path.hasPrefix("/api/v1/support/"), next.scheme == "https", original.host == next.host, original.port == next.port
             else { completionHandler(nil); return }
             completionHandler(request)
         }
@@ -132,6 +132,12 @@ public final class ApiClient {
         let headers = try defaultHeaders(token: token, guestToken: guestToken)
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
+        }
+        if path.hasPrefix("/api/v1/support/") {
+            req.setValue("ios",forHTTPHeaderField:"X-iDrug-Client")
+            req.setValue("ios",forHTTPHeaderField:"X-iDrug-Channel")
+            req.setValue("iDrug Connections",forHTTPHeaderField:"X-iDrug-Client-Name")
+            req.setValue("1.0.0",forHTTPHeaderField:"X-App-Version")
         }
         if body != nil {
             req.setValue(contentType, forHTTPHeaderField: "Content-Type")
@@ -260,41 +266,11 @@ public final class ApiClient {
         return (data,response)
     }
 
-    func syncRoutingRules() async throws {
-        let prefs = UserDefaults.standard
-        var req = URLRequest(url:URL(string:baseURL+"/api/v1/routing/rules")!)
-        req.setValue("iDrugConnections/1.0.0 (iOS)",forHTTPHeaderField:"User-Agent")
-        if let etag = prefs.string(forKey:"smartETag"), FileManager.default.fileExists(atPath:RoutingSet.cacheURL.path) {
-            req.setValue(etag,forHTTPHeaderField:"If-None-Match")
-        }
-        let (data,response) = try await Self.bounded(session,req,limit:RoutingSet.maxBytes)
-        guard let http = response as? HTTPURLResponse else { throw ApiError.invalidResponse }
-        if http.statusCode == 304 {
-            guard let digest = prefs.string(forKey:"smartHash"),
-                  let cached = try? Data(contentsOf:RoutingSet.cacheURL),
-                  SHA256.hash(data:cached).map({String(format:"%02x",$0)}).joined() == digest
-            else { prefs.removeObject(forKey:"smartETag"); throw ApiError.invalidResponse }
-            prefs.set(Date(),forKey:"smartDate")
-            return
-        }
-        guard http.statusCode == 200, let hash = http.value(forHTTPHeaderField:"X-iDrug-Routing-SHA256")?.lowercased()
-        else { throw ApiError.invalidResponse }
-        let version = try await Task.detached {
-            let set = try RoutingSet.checked(data,digest:hash)
-            try data.write(to:RoutingSet.cacheURL,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
-            return set.version
-        }.value
-        prefs.set(hash,forKey:"smartHash")
-        prefs.set(version,forKey:"smartVersion")
-        prefs.set(http.value(forHTTPHeaderField:"ETag"),forKey:"smartETag")
-        prefs.set(Date(),forKey:"smartDate")
-    }
-
     // MARK: - Support
 
-    public func getSupportGuestSession() async throws -> String {
+    public func getSupportGuestSession(previous: String?) async throws -> String {
         let body = try JSONSerialization.data(withJSONObject: [:])
-        let data = try await request(path: "/api/v1/support/guest-session", method: "POST", body: body)
+        let data = try await request(path: "/api/v1/support/guest-session", method: "POST", body: body, guestToken:previous)
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let token = json["token"] as? String, !token.isEmpty else {
             throw ApiError.invalidResponse
@@ -302,45 +278,41 @@ public final class ApiClient {
         return token
     }
 
-    public func getSupportConversation(token: String?, guestToken: String?) async throws -> SupportTicket? {
-        let data = try await request(path: "/api/v1/support/conversation", token: token, guestToken: guestToken)
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return parseTicket(json["conversation"] as? [String: Any])
+    private func supportJSON(_ path: String, _ token: String?, _ guest: String?, body: [String:String]? = nil) async throws -> ObjectMap {
+        let payload = try body.map { try JSONSerialization.data(withJSONObject:$0) }
+        let data = try await request(path:"/api/v1/support/"+path,method:body == nil ? "GET" : "POST",body:payload,token:token,guestToken:guest)
+        if data.isEmpty && body != nil { return [:] }
+        guard let json = try? JSONSerialization.jsonObject(with:data) as? ObjectMap else { throw ApiError.invalidResponse }
+        return json
     }
 
-    public func sendSupportMessage(message: String, category: String, token: String?, guestToken: String?) async throws -> SupportTicket {
-        let body = try JSONSerialization.data(withJSONObject: ["message": message, "category": category])
-        let data = try await request(path: "/api/v1/support/messages", method: "POST", body: body, token: token, guestToken: guestToken)
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let ticket = parseTicket(json["conversation"] as? [String: Any]) else {
-            throw ApiError.invalidResponse
+    func conversation(_ token: String?, _ guest: String?) async throws -> SupportTicket? {
+        do {
+            let obj = try await supportJSON("conversation",token,guest)
+            if obj["conversation"] is NSNull { return nil }
+            return SupportPayload.ticket(obj)
+        } catch ApiError.serverError(404) {
+            let obj = try await supportJSON("tickets",token,guest)
+            let rows = obj["tickets"] as? [ObjectMap] ?? []
+            guard let active = rows.compactMap(SupportPayload.ticket).first(where:{$0.status == "open"}) else { return nil }
+            let full = try await supportJSON("tickets/\(active.id)?after_id=0",token,guest)
+            return SupportPayload.ticket(full) ?? active
         }
-        return ticket
     }
 
-    public func closeSupportConversation(token: String?, guestToken: String?) async throws {
-        let body = try JSONSerialization.data(withJSONObject: [:])
-        _ = try await request(path: "/api/v1/support/conversation/close", method: "POST", body: body, token: token, guestToken: guestToken)
-    }
-
-    private func parseTicket(_ dict: [String: Any]?) -> SupportTicket? {
-        guard let dict = dict,
-              let id = (dict["id"] as? NSNumber)?.uint64Value else { return nil }
-        let status = dict["status"] as? String ?? ""
-        let category = dict["category"] as? String ?? ""
-        var messages: [ChatMessage] = []
-        if let msgArr = dict["messages"] as? [[String: Any]] {
-            for m in msgArr {
-                if let mid = (m["id"] as? NSNumber)?.uint64Value {
-                    let sender = m["sender"] as? String ?? ""
-                    let body = m["body"] as? String ?? ""
-                    let created = m["created_at"] as? String ?? ""
-                    messages.append(ChatMessage(id: mid, sender: sender, body: body, createdAt: created))
-                }
-            }
+    func send(_ text: String, category: String, token: String?, guest: String?, current: UInt64?) async throws -> SupportTicket? {
+        let message = text.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard (1...4000).contains(message.unicodeScalars.count) else { throw ApiError.invalidInput }
+        let body = ["message":message,"category":category]
+        let reply: ObjectMap
+        do {
+            reply = try await supportJSON("messages",token,guest,body:body)
+        } catch ApiError.serverError(404) {
+            if let current { reply = try await supportJSON("tickets/\(current)/messages",token,guest,body:["message":message]) }
+            else { reply = try await supportJSON("tickets",token,guest,body:body) }
         }
-        return SupportTicket(id: id, status: status, category: category, messages: messages)
+        // A successful POST is never repeated because of a missing history.
+        guard let result = SupportPayload.ticket(reply), !result.messages.isEmpty else { return nil }
+        return result
     }
 }

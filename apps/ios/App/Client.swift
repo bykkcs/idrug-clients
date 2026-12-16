@@ -10,12 +10,16 @@ struct LibraryState: Codable {
     var official = false
     var partnerHWID: Bool?
     var usage: Usage?
+    var removedLocally: Bool?
 }
 
 @MainActor final class Client: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
     @Published var library = LibraryState()
     @Published var status = NEVPNStatus.invalid
     @Published var warning: String?
+    @Published var updatingRules = false
+    @Published var rulesIssue: String?
+    private var nextRulesCheck = Date.distantPast
     @Published var busy = false
     @Published var bytes = [UInt64]()
     @Published var account = ""
@@ -110,10 +114,22 @@ struct LibraryState: Codable {
         if !inactive { manager?.connection.stopVPNTunnel(); return }
         guard let current, IPv4Address(dns) != nil || IPv6Address(dns) != nil else { throw ApiError.invalidInput }
         let prefs = UserDefaults.standard
+        let mode = prefs.object(forKey:"route") as? Int ?? 3
+        let sniff = prefs.object(forKey:"sniff") as? Bool ?? true
+        let names = prefs.string(forKey:"domains") ?? ""
+        let options = RoutingOptions(block:prefs.string(forKey:"smartBlocked") ?? "",proxy:prefs.string(forKey:"smartProxy") ?? "",
+            direct:prefs.string(forKey:"smartDirect") ?? "",intercept:prefs.object(forKey:"smartDNS") as? Bool ?? true,
+            blockQUIC:prefs.bool(forKey:"smartQUIC"),resolver:dns)
         let payload: Data
         do {
-            payload = try current.routed(mode:prefs.object(forKey:"route") as? Int ?? 3,domains:prefs.string(forKey:"domains") ?? "",sniff:prefs.object(forKey:"sniff") as? Bool ?? true)
-        } catch { throw ApiError.networkError("Проверьте список доменов и включите определение сайтов в правилах трафика.") }
+            payload = try await Task.detached(priority:.userInitiated) {
+                try current.routed(mode:mode,domains:names,sniff:sniff,options:options)
+            }.value
+        } catch {
+            if mode == 4 { throw ApiError.networkError("Не удалось включить Smart. Проверьте домены, определение сайтов и обновите правила.") }
+            throw ApiError.networkError("Проверьте правила профиля, домены и определение сайтов.")
+        }
+        guard inactive, current.id == library.selected else { throw ApiError.stale }
         let m = manager ?? NETunnelProviderManager()
         let p = NETunnelProviderProtocol()
         p.providerBundleIdentifier = provider
@@ -138,16 +154,54 @@ struct LibraryState: Codable {
         change(&next)
         do { try commit(next) } catch { warning = "Ошибка Keychain" }
     }
+    func removeAllLocations() async throws {
+        guard inactive else { throw ApiError.networkError("Сначала отключите VPN.") }
+        // Persist only a tombstone. A subsequent account refresh must not reimport the URL.
+        var empty = LibraryState()
+        empty.removedLocally = true
+        try commit(empty)
+        UserDefaults.standard.removeObject(forKey:"lastRefresh")
+        bytes = []
+        started = nil
+    }
+    func restoreSubscription() async throws {
+        guard let jwt = Vault.token, inactive, library.servers.isEmpty else { throw ApiError.invalidInput }
+        try await refresh(jwt,restore:true)
+        if library.servers.isEmpty { throw ApiError.networkError("В аккаунте нет доступной ссылки подписки.") }
+    }
+    func updateSmartRules(force: Bool = false) {
+        let prefs = UserDefaults.standard
+        guard !updatingRules else { return }
+        if !force {
+            guard Date() >= nextRulesCheck, prefs.integer(forKey:"route") == 4, current?.wire != true else { return }
+            nextRulesCheck = Date().addingTimeInterval(900)
+            if let date = prefs.object(forKey:"smartDate") as? Date, Date().timeIntervalSince(date) < 21600,
+               FileManager.default.fileExists(atPath:RoutingSet.cacheURL.path) { return }
+        }
+        updatingRules = true
+        Task {
+            defer { updatingRules = false }
+            do {
+                try await ApiClient.shared.syncRoutingRules()
+                rulesIssue = nil
+            } catch {
+                rulesIssue = "Обновление не удалось. При подключении используются сохранённые или встроенные правила."
+            }
+        }
+    }
     func install(_ raw: String, official: Bool = false, partnerHWID: Bool = false) async throws {
         guard inactive else { throw ApiError.invalidInput }
         let text = raw.trimmingCharacters(in:.whitespacesAndNewlines)
         let url = text.lowercased().hasPrefix("https://") ? URL(string:text) : nil
         let data: Data
         var usage: Usage?
+    var removedLocally: Bool?
         if let url { (data,usage) = try await ApiClient.shared.fetchSubscriptionBytes(url:url,partnerHWID:partnerHWID) }
         else { data = Data(text.utf8) }
         let (items,rejected) = try await Task.detached { try Server.parse(data) }.value
+        guard inactive else { throw ApiError.stale }
         var next = library
+        next.removedLocally = nil
         if official || next.official || (url != nil && next.source == url) { next.servers = [] }
         let stars = Set(library.servers.filter(\.favorite).map(\.id))
         for var item in items {
@@ -222,7 +276,7 @@ struct LibraryState: Codable {
         } else if let jwt = Vault.token { try await refresh(jwt) }
     }
 
-    func refresh(_ jwt: String) async throws {
+    func refresh(_ jwt: String, restore: Bool = false) async throws {
         let root = try await ApiClient.shared.getProfile(token:jwt)
         try Vault.save("jwt",Data(jwt.utf8))
         signedIn = true
@@ -244,7 +298,8 @@ struct LibraryState: Codable {
         expiry = subscription?["expires_at"] as? String ?? ""
         var partialError: Error?
         do { try await loadDevices(jwt) } catch { partialError = error }
-        if inactive, let link = subscription?["subscription_url"] as? String, link.hasPrefix("https://"),
+        let shouldUpdate = UserDefaults.standard.object(forKey:"autoUpdate") as? Bool ?? true
+        if inactive, (restore || (library.removedLocally != true && (library.servers.isEmpty || shouldUpdate))), let link = subscription?["subscription_url"] as? String, link.hasPrefix("https://"),
            library.official || library.servers.isEmpty { try await install(link,official:true) }
         if let partialError { throw partialError }
     }

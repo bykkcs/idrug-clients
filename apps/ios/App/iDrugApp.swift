@@ -10,14 +10,10 @@ extension Color {
 }
 extension View {
     @ViewBuilder func glassButton() -> some View {
-        if #available(iOS 26, *) { glassEffect(.clear.tint(Color(0x169B5D).opacity(0.23)).interactive(),in:Circle()) }
+        if #available(iOS 26, *) { glassEffect(.regular.tint(Color(0x169B5D).opacity(0.13)).interactive(),in:Circle()) }
         else { background(.ultraThinMaterial,in:Circle()) }
     }
-    @ViewBuilder func glassDock(_ dark: Bool) -> some View {
-        if #available(iOS 26, *) {
-            glassEffect(.clear.tint(Color(dark ? 0x174F37 : 0xB3FFD2).opacity(0.23)),in:Capsule())
-        } else { background(.ultraThinMaterial,in:Capsule()) }
-    }
+
 }
 struct LoginBrowser: UIViewControllerRepresentable {
     let url: URL
@@ -84,6 +80,14 @@ struct Root: View {
     @State var reset = false
     @State var latency = [String:Int]()
     @State var testing = false
+    @State var latencyTask: Task<Void,Never>?
+    @AppStorage("smartDNS") var smartDNS = true
+    @AppStorage("smartQUIC") var smartQUIC = false
+    @AppStorage("smartBlocked") var smartBlocked = ""
+    @AppStorage("smartProxy") var smartProxy = ""
+    @AppStorage("smartDirect") var smartDirect = ""
+    @AppStorage("smartVersion") var smartVersion = ""
+    var motion: Animation? { reduceMotion ? nil : .smooth(duration:0.28) }
     var dark: Bool { scheme == .dark }
     var accent: Color { Color(dark ? 0x79F0AD : 0x006D3B) }
     var surface: Color { Color(dark ? 0x090E0C : 0xF3FAF5) }
@@ -91,17 +95,24 @@ struct Root: View {
     var raised: Color { Color(dark ? 0x213329 : 0xD4ECDD) }
     var selected: Color { Color(dark ? 0x234F39 : 0xB7F1CC) }
 
-    var body: some View {
-        ZStack {
-            surface.ignoresSafeArea()
-            RadialGradient(colors:[accent.opacity(0.07),.clear],center:.topTrailing,startRadius:0,endRadius:410).ignoresSafeArea().allowsHitTesting(false)
-            switch tab {
-            case .connection: home
-            case .account: NavigationStack { account }
-            case .apps: NavigationStack { apps }
-            }
+    var tabs: some View {
+        TabView(selection:$tab) {
+            NavigationStack { home }
+                .tabItem { Label("VPN",systemImage:"shield.lefthalf.filled") }.tag(SectionTab.connection)
+            NavigationStack { apps }
+                .tabItem { Label("Приложения",systemImage:"square.grid.3x3.fill") }.tag(SectionTab.apps)
+            NavigationStack { account }
+                .tabItem { Label("Профиль",systemImage:"person.crop.circle") }.tag(SectionTab.account)
         }
-        .safeAreaInset(edge:.bottom, spacing:0) { dock }
+    }
+    @ViewBuilder var navigation: some View {
+        if #available(iOS 26, *), !reduceMotion {
+            tabs.tabBarMinimizeBehavior(.onScrollDown)
+        } else { tabs }
+    }
+    var body: some View {
+        navigation
+        .sensoryFeedback(.selection,trigger:tab)
         .overlay(alignment:.topTrailing) { if client.busy { ProgressView().padding(16).allowsHitTesting(false) } }
         .tint(accent)
         .task {
@@ -112,7 +123,7 @@ struct Root: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for:.seconds(2))
                 client.poll()
-                if UIApplication.shared.applicationState == .active { client.autoRefresh() }
+                if UIApplication.shared.applicationState == .active { client.autoRefresh(); client.updateSmartRules() }
             }
         }
         .sheet(isPresented:$importing) { importer }
@@ -125,41 +136,39 @@ struct Root: View {
         } message: { Text(client.warning ?? "") }
         .confirmationDialog("Удалить локацию?",isPresented:Binding(get:{deleting != nil},set:{if !$0 { deleting = nil }}),presenting:deleting) { item in
             Button("Удалить",role:.destructive) {
-                client.edit { lib in
-                    lib.servers.removeAll { $0.id == item.id }
-                    if lib.selected == item.id { lib.selected = lib.servers.first?.id ?? "" }
-                    if lib.servers.isEmpty { lib = LibraryState() }
+                if client.library.servers.count == 1 { reset = true }
+                else if client.inactive && !client.busy {
+                    client.edit { lib in
+                        lib.servers.removeAll { $0.id == item.id }
+                        if lib.selected == item.id { lib.selected = lib.servers.first?.id ?? "" }
+                    }
+                    latency.removeValue(forKey:item.id)
                 }
             }
+        }
+        .confirmationDialog("Удалить подписку и все серверы с iPhone?",isPresented:$reset,titleVisibility:.visible) {
+            Button("Удалить с iPhone",role:.destructive) {
+                latencyTask?.cancel()
+                client.run {
+                    try await client.removeAllLocations()
+                    latency.removeAll()
+                    search = ""
+                    searching = false
+                    stars = false
+                    raw = ""
+                    partnerHWID = false
+                    expanded = true
+                }
+            }
+            Button("Отмена",role:.cancel) {}
+        } message: {
+            Text("Будут удалены ссылка, конфигурации, избранное и статистика подписки. Аккаунт и оплаченный срок сохранятся. Подписку можно загрузить заново вручную.")
         }
     }
-    var dock: some View {
-        HStack(spacing:0) {
-            ForEach(SectionTab.allCases,id:\.self) { item in
-                let active = tab == item
-                Button {
-                    withAnimation(reduceMotion ? nil : .spring(duration:0.31)) { tab = item }
-                } label: {
-                    VStack(spacing:3) {
-                        Image(systemName:item.glyph).font(.system(size:20,weight:.medium))
-                        Text(item.rawValue).font(.system(size:11,weight:.medium)).lineLimit(1).minimumScaleFactor(0.75)
-                    }
-                    .foregroundStyle(active ? accent : Color.primary.opacity(0.86))
-                    .frame(maxWidth:.infinity,minHeight:54)
-                    .background(active ? accent.opacity(0.15) : Color.clear,in:Capsule())
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(item.rawValue)
-                .accessibilityIdentifier("tab.\(String(describing:item))")
-                .accessibilityAddTraits(active ? .isSelected : [])
-            }
-        }
-        .padding(5)
-        .glassDock(dark)
-        .padding(.horizontal,16).padding(.bottom,5).padding(.top,8)
-        .background(LinearGradient(colors:[.clear,surface.opacity(0.38)],startPoint:.top,endPoint:.bottom).ignoresSafeArea())
-        .sensoryFeedback(.selection,trigger:tab)
+    var clearLocations: some View {
+        Button(role:.destructive) { reset = true } label: {
+            Label("Удалить подписку и все серверы",systemImage:"trash")
+        }.disabled(client.busy || !client.inactive || client.library.servers.isEmpty)
     }
     var importer: some View {
         NavigationStack {
@@ -244,14 +253,18 @@ struct Root: View {
                     Button("Проверить заново") { client.run { await client.restoreVPN() } }
                 }
             }
-            ShareLink(item:"iDRUG iOS 0.3.0 · Xray 26.10.21 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)") {
+            ShareLink(item:"iDRUG iOS 1.0.0 Beta 1 · Xray 26.10.21 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)") {
                 Label("Поделиться диагностикой",systemImage:"square.and.arrow.up")
             }
-            Button("Удалить все профили",role:.destructive) { reset = true }.disabled(!client.inactive || client.busy)
+            Section("Данные на iPhone") {
+                clearLocations
+                if !client.inactive { Text("Для удаления отключите VPN.").font(.footnote) }
+            }
+            Section("О приложении") {
+                LabeledContent("iDrug Connections",value:"1.0.0 Beta 1")
+                Text("Имени Бляденко Дениса").foregroundStyle(.secondary)
+            }
         }.scrollContentBackground(.hidden).background(surface).navigationTitle("Настройки")
-        .confirmationDialog("Удалить профили?",isPresented:$reset) {
-            Button("Удалить все",role:.destructive) { client.edit { $0 = LibraryState() } }
-        }
     }
     var support: some View {
         List {

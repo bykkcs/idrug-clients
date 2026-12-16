@@ -43,7 +43,7 @@ extension Client {
                 let session = try await Auth.auth().signIn(with:credential)
                 let firebase = try await session.user.getIDToken(forcingRefresh:true)
                 let body: [String:Any] = ["idToken":firebase,"redirect":"ios","platform":"ios",
-                    "packageName":config.bundleID,"versionCode":Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 4]
+                    "packageName":config.bundleID,"versionCode":Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 5]
                 let data = try await ApiClient.shared.request(path:"/auth/firebase",method:"POST",body:JSONSerialization.data(withJSONObject:body))
                 guard let jwt = SessionExchange.token(data) else { throw ApiError.invalidResponse }
                 try await self.refresh(jwt)

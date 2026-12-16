@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public enum ApiError: LocalizedError {
     case loginRequired
@@ -44,7 +45,7 @@ public final class ApiClient {
         let osVerStr = "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
 
         var headers: [String: String] = [
-            "User-Agent": "iDrugConnections/0.3.0 (iOS; \(model))",
+            "User-Agent": "iDrugConnections/1.0.0 (iOS; \(model))",
             "X-Hwid": deviceId,
             "X-iDRUG-Device-ID": deviceId,
             "X-Device-Id": deviceId,
@@ -88,7 +89,7 @@ public final class ApiClient {
         let mode = UserDefaults.standard.object(forKey:"hwid") as? Int ?? 1
         let identity = try Vault.identity()
         var fields = SubscriptionIdentity.headers(url:url,installation:identity,os:version,partnerHWID:partnerHWID)
-        if mode == 0 { fields = ["User-Agent":"iDrugConnections/0.3.0 (iOS; private)"] }
+        if mode == 0 { fields = ["User-Agent":"iDrugConnections/1.0.0 (iOS; private)"] }
         else if mode == 2 && fields["X-Hwid"] != nil {
             fields["X-Hwid"] = SubscriptionIdentity.scopedID(url,identity)
             fields["X-Device-Model"] = "iOS"
@@ -105,7 +106,7 @@ public final class ApiClient {
         config.httpShouldSetCookies = false
         let subSession = URLSession(configuration:config,delegate:SafeSubscriptionRedirectDelegate(),delegateQueue:nil)
         defer { subSession.invalidateAndCancel() }
-        let (data, response) = try await subSession.data(for:request)
+        let (data, response) = try await Self.bounded(subSession,request,limit:SubscriptionParser.maxImportBytes)
         guard let http = response as? HTTPURLResponse else { throw ApiError.invalidResponse }
         let headers = ["X-iDrug-Error-Code","X-iDrug-Sub-Status","X-iDrug-Message"].compactMap { http.value(forHTTPHeaderField:$0) }
         if let message = SubscriptionIdentity.problem(headers:headers,data:data) { throw ApiError.networkError(message) }
@@ -138,7 +139,7 @@ public final class ApiClient {
         }
 
         do {
-            let (data, response) = try await session.data(for: req)
+            let (data, response) = try await Self.bounded(session,req,limit:4*1024*1024)
             guard let http = response as? HTTPURLResponse else {
                 throw ApiError.invalidResponse
             }
@@ -191,7 +192,8 @@ public final class ApiClient {
     }
 
     public func removeFamily(id: String, token: String) async throws {
-        guard let enc = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return }
+        guard !id.isEmpty, id.allSatisfy({ $0.isLetter || $0.isNumber || "-_".contains($0) }) else { throw ApiError.invalidInput }
+        let enc = id
         _ = try await request(path: "/api/v1/family/members/\(enc)", method: "DELETE", token: token)
     }
 
@@ -243,17 +245,49 @@ public final class ApiClient {
         return url
     }
 
-    public func getRoutingRules() async throws -> SmartRules {
-        let data = try await request(path: "/api/v1/routing/rules")
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let proxyCurrent = json["proxyCurrent"] as? [String: Any] else {
-            throw ApiError.invalidResponse
+    nonisolated private static func bounded(_ client: URLSession, _ req: URLRequest, limit: Int) async throws -> (Data,URLResponse) {
+        let (stream,response) = try await client.bytes(for:req)
+        guard response.expectedContentLength <= Int64(limit) else {
+            stream.task.cancel()
+            throw SubscriptionError.tooLarge
         }
-        let suffixes = (proxyCurrent["domainSuffixes"] as? [String]) ?? []
-        let keywords = (proxyCurrent["domainKeywords"] as? [String]) ?? []
-        let ipv4 = (proxyCurrent["ipv4Cidrs"] as? [String]) ?? []
-        let ipv6 = (proxyCurrent["ipv6Cidrs"] as? [String]) ?? []
-        return SmartRules(domainSuffixes: suffixes, domainKeywords: keywords, ipv4Cidrs: ipv4, ipv6Cidrs: ipv6)
+        var data = Data()
+        data.reserveCapacity(Int(max(0,response.expectedContentLength)))
+        for try await byte in stream {
+            if data.count >= limit { stream.task.cancel(); throw SubscriptionError.tooLarge }
+            data.append(byte)
+        }
+        return (data,response)
+    }
+
+    func syncRoutingRules() async throws {
+        let prefs = UserDefaults.standard
+        var req = URLRequest(url:URL(string:baseURL+"/api/v1/routing/rules")!)
+        req.setValue("iDrugConnections/1.0.0 (iOS)",forHTTPHeaderField:"User-Agent")
+        if let etag = prefs.string(forKey:"smartETag"), FileManager.default.fileExists(atPath:RoutingSet.cacheURL.path) {
+            req.setValue(etag,forHTTPHeaderField:"If-None-Match")
+        }
+        let (data,response) = try await Self.bounded(session,req,limit:RoutingSet.maxBytes)
+        guard let http = response as? HTTPURLResponse else { throw ApiError.invalidResponse }
+        if http.statusCode == 304 {
+            guard let digest = prefs.string(forKey:"smartHash"),
+                  let cached = try? Data(contentsOf:RoutingSet.cacheURL),
+                  SHA256.hash(data:cached).map({String(format:"%02x",$0)}).joined() == digest
+            else { prefs.removeObject(forKey:"smartETag"); throw ApiError.invalidResponse }
+            prefs.set(Date(),forKey:"smartDate")
+            return
+        }
+        guard http.statusCode == 200, let hash = http.value(forHTTPHeaderField:"X-iDrug-Routing-SHA256")?.lowercased()
+        else { throw ApiError.invalidResponse }
+        let version = try await Task.detached {
+            let set = try RoutingSet.checked(data,digest:hash)
+            try data.write(to:RoutingSet.cacheURL,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+            return set.version
+        }.value
+        prefs.set(hash,forKey:"smartHash")
+        prefs.set(version,forKey:"smartVersion")
+        prefs.set(http.value(forHTTPHeaderField:"ETag"),forKey:"smartETag")
+        prefs.set(Date(),forKey:"smartDate")
     }
 
     // MARK: - Support

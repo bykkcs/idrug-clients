@@ -110,3 +110,37 @@ final class AndroidFixtures: XCTestCase {
         }
     }
 }
+
+final class SmartTests: XCTestCase {
+    let source = #"{"outbounds":[{"protocol":"vless","tag":"a"},{"protocol":"vless","tag":"b"}],"routing":{"balancers":[{"tag":"auto","selector":["a","b"]}],"rules":[{"network":"tcp,udp","balancerTag":"auto","type":"field"}]}}"#
+    let set = RoutingSet(version:"test",vpn:SmartRules(domainSuffixes:["example.org"],domainKeywords:["demo"],ipv4Cidrs:["192.0.2.0/24"]),direct:SmartRules(domainSuffixes:["example.net"]))
+    func testPrecedenceAndBalancer() throws {
+        let server = try XCTUnwrap(Server.parse(Data(source.utf8)).0.first)
+        let opts = RoutingOptions(block:"block.example",proxy:"force.example",direct:"local.example",blockQUIC:true)
+        let config = try server.routed(mode:4,domains:"",sniff:true,smartSet:set,options:opts)
+        let doc = try XCTUnwrap(JSONSerialization.jsonObject(with:config) as? ObjectMap)
+        let routing = try XCTUnwrap(doc["routing"] as? ObjectMap)
+        let rules = try XCTUnwrap(routing["rules"] as? [ObjectMap])
+        XCTAssertEqual(rules.first?["port"] as? String,"53")
+        XCTAssertEqual(rules.last?["network"] as? String,"tcp,udp")
+        XCTAssertTrue((rules.last?["outboundTag"] as? String)?.hasSuffix("-direct") == true)
+        let domain = rules.filter { $0["domain"] != nil }
+        XCTAssertEqual(domain.count,5)
+        XCTAssertEqual(domain.first?["domain"] as? [String],["domain:block.example"])
+        XCTAssertTrue(domain.contains { ($0["domain"] as? [String])?.contains("domain:example.org") == true && $0["balancerTag"] as? String == "auto" })
+        XCTAssertNotNil(doc["fakeDns"])
+        XCTAssertThrowsError(try server.routed(mode:4,domains:"",sniff:false,smartSet:set))
+        XCTAssertThrowsError(try server.routed(mode:4,domains:"",sniff:true,smartSet:RoutingSet(version:"empty",vpn:SmartRules())))
+    }
+    func testInvalidInputs() throws {
+        XCTAssertFalse(RoutingSet.ip("192.0.2.0/36",false))
+        XCTAssertTrue(RoutingSet.ip("2001:db8::/32",true))
+        XCTAssertThrowsError(try RoutingSet.checked(Data("{}".utf8),digest:"bad"))
+        XCTAssertThrowsError(try Server.userDomains("bad..example"))
+        XCTAssertThrowsError(try Server.userDomains("https://example.org"))
+        for key in ["masterKeyLog","certificateFile","webhook","script"] {
+            let raw = source.replacingOccurrences(of:"\"tag\":\"a\"",with:"\"tag\":\"a\",\"\(key)\":\"file\"")
+            XCTAssertThrowsError(try Server.parse(Data(raw.utf8)))
+        }
+    }
+}

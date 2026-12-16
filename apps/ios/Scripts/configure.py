@@ -11,7 +11,7 @@ root = 'Payload/iDrug.app/'
 with zipfile.ZipFile(source) as ipa:
     meta = plistlib.loads(ipa.read(root+'Info.plist'))
     assert meta['CFBundleIdentifier'] == options['BUNDLE_ID'] == 'pw.idrug.connections'
-    assert meta['CFBundleShortVersionString'] == '0.3.0'
+    assert meta['CFBundleShortVersionString'] == '1.0.0'
     assert plistlib.loads(ipa.read(root+'PlugIns/PacketTunnel.appex/Info.plist'))['CFBundleIdentifier'] == options['BUNDLE_ID']+'.PacketTunnel'
     assert root+'_CodeSignature/CodeResources' not in ipa.namelist()
     assert root+config.name not in ipa.namelist()

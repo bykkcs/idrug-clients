@@ -3,18 +3,14 @@ import SwiftUI
 extension View {
     @ViewBuilder func glassPanel(_ tint: Color, _ radius: CGFloat = 22, selected: Bool = false) -> some View {
         let shape = RoundedRectangle(cornerRadius:radius,style:.continuous)
-        if #available(iOS 26, *) {
-            self.background(tint.opacity(selected ? 0.62 : 0.36),in:shape)
-                .glassEffect(.clear.tint(tint.opacity(selected ? 0.5 : 0.19)),in:shape)
-        } else {
-            self.background(tint.opacity(selected ? 0.84 : 0.46),in:shape).background(.ultraThinMaterial,in:shape)
-        }
+        self.background(tint,in:shape)
+            .overlay(shape.strokeBorder(Color.primary.opacity(selected ? 0.18 : 0.045),lineWidth:1).allowsHitTesting(false))
     }
     @ViewBuilder func glassControl(_ tint: Color, _ radius: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius:radius,style:.continuous)
         if #available(iOS 26, *) {
-            self.background(tint.opacity(0.35),in:shape).glassEffect(.clear.tint(tint.opacity(0.52)).interactive(),in:shape)
-        } else { self.background(tint,in:shape) }
+            self.glassEffect(.regular.tint(tint.opacity(0.23)).interactive(),in:shape)
+        } else { self.background(tint.opacity(0.23),in:shape).background(.thinMaterial,in:shape) }
     }
 }
 
@@ -24,19 +20,23 @@ extension Root {
             VStack(alignment:.leading,spacing:18) {
                 Text("Эти правила применяются при следующем подключении.").font(.subheadline).foregroundStyle(.secondary)
                 Text("Маршрутизация сайтов").font(.headline).foregroundStyle(accent)
-                line("point.3.connected.trianglepath.dotted","Правила подключения",client.current?.wire == true ? "WireGuard использует AllowedIPs из файла." : route == 3 ? "Используются правила из профиля." : "Правила по доменам для первого прокси профиля.")
+                line("point.3.connected.trianglepath.dotted","Правила подключения",client.current?.wire == true ? "WireGuard использует AllowedIPs из файла." : route == 3 ? "Используются правила из профиля." : route == 4 ? "Smart выбирает маршрут по домену и IP." : "Применяются выбранные правила Xray.")
                 Text("Режим маршрутизации").font(.headline).foregroundStyle(accent)
                 VStack(spacing:3) {
-                    ForEach(0..<4,id:\.self) { i in
-                        Button { route = i } label: {
+                    ForEach([4,0,1,2,3],id:\.self) { i in
+                        Button {
+                            withAnimation(motion) { route = i }
+                            if i == 4 { sniff = true; client.updateSmartRules() }
+                        } label: {
                             HStack(spacing:13) {
                                 Image(systemName:route == i ? "largecircle.fill.circle" : "circle").font(.title3).foregroundStyle(route == i ? accent : .secondary)
-                                Text(["Все сайты","Только выбранные","Все, кроме выбранных","Из подписки"][i])
+                                Text(["Все сайты","Только выбранные","Все, кроме выбранных","Из подписки","Smart"][i])
                                 Spacer()
                             }.padding(16).contentShape(Rectangle()).background(route == i ? accent.opacity(0.16) : .clear)
                         }.buttonStyle(.plain)
                     }
                 }.glassPanel(panel).clipShape(RoundedRectangle(cornerRadius:22)).disabled(client.current?.wire == true)
+                if route == 4 && client.current?.wire != true { smartControls.transition(.opacity) }
                 Text("На этом iPhone разделение работает по доменам. Выбор установленных приложений требует управления устройством через MDM.").font(.footnote).foregroundStyle(.secondary)
                 NavigationLink { trafficRules } label: {
                     line("checklist","Правила трафика","DNS и домены · \(domainCount) записей").overlay(alignment:.trailing) { Image(systemName:"chevron.right").padding() }
@@ -60,7 +60,7 @@ extension Root {
                     Text("Основные").tag(0)
                     Text("Правила").tag(1)
                 }.pickerStyle(.segmented)
-                if ruleTab == 1 { domainEditor }
+                if ruleTab == 1 { if route == 4 { smartControls } else { domainEditor } }
                 else {
                     Text("DNS-провайдер").font(.headline).foregroundStyle(accent)
                     line("server.rack","DNS в туннеле","Адрес используется для системных запросов. У WireGuard приоритет имеет DNS профиля.")
@@ -86,7 +86,7 @@ extension Root {
                             Text("Определение сайтов")
                             Text("Xray читает имя сайта из HTTP, TLS и QUIC для выбора маршрута.").font(.footnote).foregroundStyle(.secondary)
                         }
-                    }.padding().glassPanel(panel)
+                    }.padding().glassPanel(panel).disabled(route == 4)
                 }
             }.padding(16)
         }.navigationTitle("Правила трафика").background(surface)

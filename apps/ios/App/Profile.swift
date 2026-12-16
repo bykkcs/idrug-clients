@@ -107,7 +107,7 @@ struct Server: Identifiable, Codable, Sendable {
         if let m = value as? ObjectMap {
             for (key,v) in m {
                 let k = key.lowercased()
-                if ["keyfile","certificatefile","masterkeylog","script","interface","sockoptfile","logfile","finalrules"].contains(k) || (k == "allowinsecure" && v as? Bool == true) || !safe(v) { return false }
+                if ["keyfile","certificatefile","masterkeylog","script","interface","sockoptfile","logfile","finalrules","webhook","unixsocket","echconfiglistfile"].contains(k) || (k == "allowinsecure" && (v as? Bool) != false) || !safe(v) { return false }
             }
         } else if let a = value as? [Any] { return a.allSatisfy(safe) }
         return true
@@ -117,7 +117,8 @@ struct Server: Identifiable, Codable, Sendable {
         let src = profile.document
         guard var outs = src["outbounds"] as? [ObjectMap], outs.count <= 64,
               let primary = outs.first(where:{!["freedom","blackhole","dns","loopback"].contains($0["protocol"] as? String ?? "")}),
-              let kind = primary["protocol"] as? String, safe(outs) else { throw SubscriptionError.unsupported }
+              let kind = primary["protocol"] as? String, safe(outs),
+              outs.allSatisfy({ ["vless","vmess","shadowsocks","trojan","socks","http","wireguard","freedom","blackhole","dns","loopback","hysteria","hysteria2","tuic"].contains($0["protocol"] as? String ?? "") }) else { throw SubscriptionError.unsupported }
         var routing = src["routing"] as? ObjectMap ?? [:]
         var rules = routing["rules"] as? [ObjectMap] ?? []
         let tags = (src["inbounds"] as? [ObjectMap] ?? []).compactMap { $0["tag"] as? String }
@@ -286,15 +287,20 @@ extension Server {
         return Server(id:"wg:"+hash,name:title,kind:special ? "AmneziaWG" : "WireGuard",config:try JSONSerialization.data(withJSONObject:doc))
     }
 
-    func routed(mode: Int, domains: String, sniff: Bool) throws -> Data {
-        guard !wire, var doc = try JSONSerialization.jsonObject(with:config) as? ObjectMap,
+    func routed(mode: Int, domains: String, sniff: Bool, smartSet: RoutingSet? = nil, options: RoutingOptions = RoutingOptions()) throws -> Data {
+        if wire { return config }
+        guard (0...4).contains(mode), var doc = try JSONSerialization.jsonObject(with:config) as? ObjectMap, Self.safe(doc),
               var inputs = doc["inbounds"] as? [ObjectMap], !inputs.isEmpty,
-              var outs = doc["outbounds"] as? [ObjectMap], !outs.isEmpty else { return config }
-        let names = domains.lowercased().split { $0.isWhitespace || $0 == "," }.map(String.init)
+              var outs = doc["outbounds"] as? [ObjectMap], !outs.isEmpty else { throw SubscriptionError.invalid }
+        if mode == 4 {
+            guard sniff else { throw SubscriptionError.invalid }
+            let rules = try smartSet ?? RoutingSet.load()
+            try Self.applySmart(&doc,set:rules,options:options)
+            return try JSONSerialization.data(withJSONObject:doc)
+        }
+        let names = (mode == 1 || mode == 2) ? try Self.userDomains(domains) : []
         if mode == 1 || mode == 2 {
-            guard sniff, !names.isEmpty, names.count <= 1000, names.allSatisfy({ name in
-                name.count <= 253 && name.contains(".") && name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "." }
-            }) else { throw SubscriptionError.invalid }
+            guard sniff, !names.isEmpty else { throw SubscriptionError.invalid }
         }
         inputs[0]["sniffing"] = ["enabled":sniff,"destOverride":["http","tls","quic"],"routeOnly":true] as ObjectMap
         doc["inbounds"] = inputs
@@ -306,7 +312,7 @@ extension Server {
             outs.append(["protocol":"freedom","tag":direct])
             var rules = [ObjectMap]()
             if mode == 1 || mode == 2 {
-                rules.append(["type":"field","domain":names.map { "domain:"+$0 },"outboundTag":mode == 1 ? proxy : direct])
+                rules.append(["type":"field","domain":names,"outboundTag":mode == 1 ? proxy : direct])
             }
             rules.append(["type":"field","network":"tcp,udp","outboundTag":mode == 1 ? direct : proxy])
             doc["routing"] = ["rules":rules]

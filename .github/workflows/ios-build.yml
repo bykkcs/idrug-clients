@@ -56,6 +56,11 @@ jobs:
             apps/ios/build/iphone*
             apps/ios/build/module.json
           key: ${{ steps.native.outputs.cache-primary-key }}
+      - name: Restore SwiftPM checkouts and binaries
+        uses: actions/cache@v4
+        with:
+          path: apps/ios/build/Derived/SourcePackages
+          key: swiftpm-xcode263-${{ hashFiles('apps/ios/project.yml') }}
       - run: bash build.sh device
         timeout-minutes: 25
       - run: bash build.sh package

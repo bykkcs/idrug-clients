@@ -6,13 +6,13 @@ on:
     paths: ['apps/ios/**', '.github/workflows/ios-build.yml']
 permissions:
   contents: read
-concurrency:
-  group: ios-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
   build:
     if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[defer ios]')
-    runs-on: macos-latest
+    concurrency:
+      group: ios-device-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: macos-15
     timeout-minutes: 50
     defaults:
       run:
@@ -28,6 +28,7 @@ jobs:
           sudo xcode-select -s /Applications/Xcode_26.3.app
           xcodebuild -version
           brew install xcodegen
+          xcodegen --version
       - uses: actions/cache@v4
         with:
           path: |

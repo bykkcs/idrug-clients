@@ -2,7 +2,7 @@ name: iOS device build
 on:
   workflow_dispatch:
   push:
-    branches: [feature/ios-client]
+    branches: [build/ios-54eb38b-ipa]
     paths:
       - 'apps/ios/**'
       - 'apps/android/scripts/xray-patches/**'

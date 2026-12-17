@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
 	"net"
 	"os"
@@ -89,18 +87,21 @@ type preparedWire struct {
 func resolveEndpoint(ctx context.Context, raw string) (string, error) {
 	host, portStr, err := net.SplitHostPort(raw)
 	if err != nil {
-		return "", err
+		return "", diagError("invalid endpoint format")
 	}
 	portNum, err := strconv.Atoi(portStr)
 	if err != nil || portNum < 1 || portNum > 65535 {
-		return "", io.ErrUnexpectedEOF
+		return "", diagError("invalid endpoint port")
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		return net.JoinHostPort(ip.String(), portStr), nil
 	}
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil || len(ips) == 0 {
-		return "", io.ErrUnexpectedEOF
+	if err != nil {
+		return "", diagError("wire endpoint resolve: " + safeDiagError(err))
+	}
+	if len(ips) == 0 {
+		return "", diagError("wire endpoint resolve: no addresses")
 	}
 	chosen := ips[0].IP
 	for _, candidate := range ips {
@@ -116,13 +117,13 @@ func resolveEndpoint(ctx context.Context, raw string) (string, error) {
 func prepareWire(raw []byte) (*preparedWire, error) {
 	var c wireConfig
 	if err := json.Unmarshal(raw, &c); err != nil {
-		return nil, fmt.Errorf("wire json parse: %w", err)
+		return nil, diagError("wire json parse: " + safeDiagError(err))
 	}
 	if c.UAPI == "" {
-		return nil, errors.New("wire uapi is empty")
+		return nil, diagError("wire uapi is empty")
 	}
 	if c.MTU < 1280 || c.MTU > 1500 {
-		return nil, fmt.Errorf("wire mtu out of range: %d", c.MTU)
+		return nil, diagError("wire mtu out of range")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	resolveMu.Lock()
@@ -148,7 +149,7 @@ func prepareWire(raw []byte) (*preparedWire, error) {
 			trimmed := strings.TrimSpace(name)
 			resolved, err := resolveEndpoint(ctx, trimmed)
 			if err != nil {
-				return nil, fmt.Errorf("wire endpoint resolve %s: %w", trimmed, err)
+				return nil, err
 			}
 			lines[i] = "endpoint=" + resolved
 			if currentPub != "" && net.ParseIP(strings.Split(trimmed, ":")[0]) == nil {
@@ -175,7 +176,7 @@ func cancelPendingResolve() {
 func startPreparedWire(pw *preparedWire) error {
 	port, err := tun.NewTun(nil)
 	if err != nil {
-		return fmt.Errorf("wire tun create: %w", err)
+		return diagError("wire tun create: " + safeDiagError(err))
 	}
 	p := &applePort{
 		PacketPort: port.(*tun.PacketPort),
@@ -184,18 +185,18 @@ func startPreparedWire(pw *preparedWire) error {
 	}
 	logger := &device.Logger{
 		Verbosef: device.DiscardLogf,
-		Errorf: func(format string, args ...any) {
-			appendDiag("AWG: " + fmt.Sprintf(format, args...))
+		Errorf: func(string, ...any) {
+			appendDiag("AWG device error")
 		},
 	}
 	d := device.NewDevice(p, conn.NewDefaultBind(), logger)
 	if err := d.IpcSet(pw.uapi); err != nil {
 		d.Close()
-		return fmt.Errorf("wire ipcSet: %w", err)
+		return diagError("wire ipcSet: " + safeDiagError(err))
 	}
 	if err := d.Up(); err != nil {
 		d.Close()
-		return fmt.Errorf("wire up: %w", err)
+		return diagError("wire up: " + safeDiagError(err))
 	}
 	p.events <- wg.EventUp
 	wire = d

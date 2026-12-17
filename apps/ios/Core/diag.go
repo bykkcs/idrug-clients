@@ -1,6 +1,12 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,19 +29,69 @@ var (
 	diagCount int
 )
 
+// Only fixed descriptions from this package may use this type.
+type diagError string
+
+func (e diagError) Error() string { return string(e) }
+
+// Never forward third-party error text. It can contain credentials and endpoints.
+func safeDiagError(err error) string {
+	if e, ok := err.(diagError); ok {
+		return string(e)
+	}
+	var dns *net.DNSError
+	var syntax *json.SyntaxError
+	var mismatch *json.UnmarshalTypeError
+	var netErr net.Error
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
+		return "truncated input"
+	case errors.As(err, &syntax):
+		return "invalid JSON at byte " + strconv.FormatInt(syntax.Offset, 10)
+	case errors.As(err, &mismatch):
+		return "JSON type mismatch at byte " + strconv.FormatInt(mismatch.Offset, 10)
+	case errors.As(err, &dns):
+		if dns.IsNotFound {
+			return "DNS name not found"
+		}
+		if dns.Timeout() {
+			return "DNS timeout"
+		}
+		return "DNS failure"
+	case errors.As(err, &netErr):
+		if netErr.Timeout() {
+			return "network timeout"
+		}
+		return "network failure"
+	default:
+		return "core error"
+	}
+}
+
+var diagReplacer = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ")
+
 func sanitizeDiag(s string, maxLen int) string {
-	s = strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(s))
+	if maxLen <= 0 {
+		return ""
+	}
+	s = strings.TrimSpace(s)
 	if len(s) <= maxLen {
-		return s
+		return diagReplacer.Replace(s)
 	}
 	if maxLen <= 3 {
-		return s[:maxLen]
+		return "..."[:maxLen]
 	}
 	cut := maxLen - 3
 	for cut > 0 && (s[cut]&0xC0) == 0x80 {
 		cut--
 	}
-	return s[:cut] + "..."
+	return diagReplacer.Replace(s[:cut]) + "..."
 }
 
 func clearLastError() {
@@ -44,12 +100,10 @@ func clearLastError() {
 	diagMu.Unlock()
 }
 
-func setLastError(err error) {
-	if err == nil {
-		clearLastError()
-		return
-	}
-	setLastErrorText(err.Error())
+func recordDiagError(stage string, err error) {
+	msg := stage + safeDiagError(err)
+	setLastErrorText(msg)
+	appendDiag(msg)
 }
 
 func setLastErrorText(msg string) {
@@ -88,6 +142,7 @@ func recentDiagText() string {
 		return ""
 	}
 	var b strings.Builder
+	b.Grow(diagCount * (diagLineLimit + 14))
 	start := (diagHead - diagCount + diagRingCap) % diagRingCap
 	for i := 0; i < diagCount; i++ {
 		if i > 0 {
@@ -116,10 +171,14 @@ func (diagLogHandler) Handle(msg clog.Message) {
 	}
 	switch m := msg.(type) {
 	case *clog.GeneralMessage:
-		if m.Severity > clog.Severity_Warning {
+		if m == nil || m.Severity > clog.Severity_Warning {
 			return
 		}
-		appendDiag(m.String())
+		if m.Severity == clog.Severity_Warning {
+			appendDiag("xray warning")
+		} else {
+			appendDiag("xray error")
+		}
 	default:
 		// Ignore high-volume access/DNS request messages inside 50 MiB iOS NE.
 	}

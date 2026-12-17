@@ -38,8 +38,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private func trace(_ stage: TunnelJournal.Stage, code: Int? = nil, note: String? = nil) {
         let id = attempt.withLock { $0 }
         let memory = DrugFootprint()
-        let suffix = note.map { " \($0)" } ?? ""
-        logger.notice("#\(id) \(stage.rawValue, privacy: .public) bytes=\(memory) code=\(code ?? 0)\(suffix, privacy: .public)")
+        logger.notice("#\(id) \(stage.rawValue, privacy: .public) bytes=\(memory) code=\(code ?? 0)")
         do { try journal.append(stage, attempt: id, memory: memory, code: code, note: note) }
         catch { logger.error("PacketTunnel journal write failed") }
     }
@@ -107,7 +106,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return
         } catch {
             let ns = error as NSError
-            fail(.readFailed, domain: "iDrug.Smart", code: 12, detail: "Ошибка чтения Smart-пакета: \(ns.domain)(\(ns.code)) \(error.localizedDescription)", done: done)
+            fail(.readFailed, domain: "iDrug.Smart", code: 12, detail: "Ошибка чтения Smart-пакета (код \(ns.code))", done: done)
             return
         }
         trace(.loaded, note: "\(launch.isWire ? "wire" : "xray") \(launch.data.count / 1024)KiB")
@@ -142,9 +141,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             // Drop uncompressed protobuf/JSON buffer immediately so it does not stay live alongside Xray.
             launchData = nil
             guard result == 0 else {
-                let detail = self.coreLastError()
+                let engine = isWire ? "WireGuard" : "Xray"
+                let detail = result == -1 ? "Запуск отменён или туннель уже активен" : "Не удалось запустить \(engine)"
+                let reason = self.coreLastError()
+                let context = reason.isEmpty ? detail : detail + " · " + reason
                 self.fail(.coreFailed, domain: "iDrug.Core", code: Int(result),
-                          detail: detail.isEmpty ? "DrugStart вернул код \(result)" : detail, done: done)
+                          detail: "\(context) (DrugStart \(result))", done: done)
                 return
             }
 
@@ -226,8 +228,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     if let error {
                         let ns = error as NSError
                         self.shutdown()
-                        self.fail(.settingsFailed, domain: ns.domain, code: ns.code,
-                                  detail: "setTunnelNetworkSettings: \(ns.localizedDescription)", done: done)
+                        self.fail(.settingsFailed, domain: "iDrug.NetworkSettings", code: ns.code,
+                                  detail: "Ошибка применения параметров сети (код \(ns.code))", done: done)
                         return
                     }
                     self.startPathMonitor(id: id)
@@ -344,10 +346,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         control.async {
             let shouldCancel = self.state.withLock { $0.generation == id && $0.running }
             if shouldCancel {
-                let errText = self.coreLastError()
                 self.shutdown()
-                self.trace(.outputStopped, note: errText.isEmpty ? "DrugReadBatch ended" : errText)
-                let msg = errText.isEmpty ? "Поток пакетов PacketTunnel завершился" : errText
+                self.trace(.outputStopped, code: -3, note: "DrugReadBatch ended")
+                let msg = "Поток пакетов PacketTunnel завершился"
                 self.cancelTunnelWithError(NSError(domain: "iDrug.Core", code: -3, userInfo: [NSLocalizedDescriptionKey: "[outputStopped] \(msg)"]))
             }
         }
@@ -367,8 +368,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             control.async {
                 do {
                     if messageData == Data([3]) {
-                        try self.journal.clear()
                         DrugClearLogs()
+                        try self.journal.clear()
                     }
                     var lines = self.journal.lines()
                     let coreLogs = self.coreRecentLogs()

@@ -552,7 +552,10 @@ struct TunnelLogView: View {
         List {
             Section {
                 Button {
-                    UIPasteboard.general.string = client.diagnosticsReport
+                    UIPasteboard.general.setItems(
+                        [[UTType.utf8PlainText.identifier: client.diagnosticsReport]],
+                        options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]
+                    )
                     copied = true
                     Task { @MainActor in
                         try? await Task.sleep(for: .seconds(2))
@@ -560,12 +563,12 @@ struct TunnelLogView: View {
                     }
                 } label: {
                     Label(
-                        copied ? "Скопировано в буфер" : "Скопировать весь отчёт",
+                        copied ? "Скопировано на 2 минуты" : "Скопировать весь отчёт",
                         systemImage: copied ? "checkmark.circle.fill" : "doc.on.doc"
                     )
                 }
                 ShareLink(item: client.diagnosticsReport) {
-                    Label("Поделиться файлом / текстом", systemImage: "square.and.arrow.up")
+                    Label("Поделиться текстом отчёта", systemImage: "square.and.arrow.up")
                 }
                 Button {
                     client.refreshTunnelJournal()
@@ -576,7 +579,7 @@ struct TunnelLogView: View {
                     Label("Обновить логи ядра", systemImage: "arrow.clockwise")
                 }
             } footer: {
-                Text("Отчёт содержит только этапы запуска, ошибки ядра и память. Ключи, пароли и токены в журнал не попадают.")
+                Text("Отчёт содержит сведения о подключении, ошибки ядра и замеры памяти. Перед отправкой проверьте содержимое. Копия в буфере доступна только на этом устройстве в течение 2 минут.")
             }
 
             if client.journal.isEmpty && client.tunnelEvents.isEmpty {

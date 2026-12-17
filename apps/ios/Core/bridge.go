@@ -7,7 +7,6 @@ import "C"
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"runtime"
 	"runtime/debug"
@@ -90,8 +89,7 @@ func DrugCompilePackage(cfg unsafe.Pointer, cn C.int, res unsafe.Pointer, rn C.i
 		unsafe.Slice((*byte)(res), int(rn)),
 	)
 	if err != nil {
-		setLastError(err)
-		appendDiag("compilePackage failed: " + err.Error())
+		recordDiagError("compilePackage failed: ", err)
 		return nil
 	}
 	if len(payload) == 0 || len(payload) > 16<<20 {
@@ -112,8 +110,7 @@ func DrugCompile(data unsafe.Pointer, n C.int, size *C.int) unsafe.Pointer {
 	defer debug.FreeOSMemory()
 	payload, err := mobilejson.Compile(unsafe.Slice((*byte)(data), int(n)))
 	if err != nil {
-		setLastError(err)
-		appendDiag("compile failed: " + err.Error())
+		recordDiagError("compile failed: ", err)
 		return nil
 	}
 	if len(payload) == 0 || len(payload) > 32<<20 {
@@ -139,7 +136,7 @@ func payloadFormatTag(raw []byte) string {
 func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 	clearLastError()
 	if n <= 0 || data == nil {
-		setLastError(errors.New("empty launch payload"))
+		setLastErrorText("empty launch payload")
 		appendDiag("start failed: empty launch payload")
 		return -1
 	}
@@ -157,10 +154,9 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 		pw, err = prepareWire(raw)
 		if err != nil || pw == nil {
 			if err == nil {
-				err = errors.New("wire config preparation failed")
+				err = diagError("wire config preparation failed")
 			}
-			setLastError(err)
-			appendDiag("wire prepare failed: " + err.Error())
+			recordDiagError("wire prepare failed: ", err)
 			return -2
 		}
 	}
@@ -168,7 +164,7 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 	mu.Lock()
 	defer mu.Unlock()
 	if startGen.Load() != gen || instance != nil || wire != nil {
-		setLastError(errors.New("tunnel already active or start cancelled"))
+		setLastErrorText("tunnel already active or start cancelled")
 		appendDiag("start aborted: already active or superseded")
 		return -1
 	}
@@ -178,8 +174,7 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 		err := startPreparedWire(pw)
 		raw = nil
 		if err != nil {
-			setLastError(err)
-			appendDiag("wire start failed: " + err.Error())
+			recordDiagError("wire start failed: ", err)
 			return -2
 		}
 		appendDiag(fmt.Sprintf("wire started (mtu=%d)", pw.mtu))
@@ -190,10 +185,9 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 	raw = nil
 	if err != nil || tun.Active.Load() == nil {
 		if err == nil {
-			err = errors.New("tun inbound did not activate")
+			err = diagError("tun inbound did not activate")
 		}
-		setLastError(err)
-		appendDiag(fmt.Sprintf("xray start failed (%s %dKiB): %v", kind, rawLen/1024, err))
+		recordDiagError(fmt.Sprintf("xray start failed (%s %dKiB): ", kind, rawLen/1024), err)
 		idrugpath.Physical.Set(false)
 		if p := tun.Active.Load(); p != nil {
 			_ = p.Close()
@@ -406,7 +400,7 @@ func DrugGeoTables(ip unsafe.Pointer, ni C.int, site unsafe.Pointer, ns C.int, s
 	defer debug.FreeOSMemory()
 	data, err := mobilejson.GeoTables(unsafe.Slice((*byte)(ip), int(ni)), unsafe.Slice((*byte)(site), int(ns)))
 	if err != nil {
-		setLastError(err)
+		recordDiagError("geo tables failed: ", err)
 		return nil
 	}
 	if len(data) > 12<<20 {

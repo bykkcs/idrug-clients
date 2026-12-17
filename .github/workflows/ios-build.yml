@@ -2,7 +2,7 @@ name: iOS device build
 on:
   workflow_dispatch:
   push:
-    branches: [feature/ios-client]
+    branches: [feature/ios-client, swarm/ios-logging-54eb38b]
     paths:
       - 'apps/ios/**'
       - 'apps/android/scripts/xray-patches/**'
@@ -24,7 +24,7 @@ jobs:
         working-directory: apps/ios
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - run: swiftc -frontend -parse {App,PacketTunnel,Tests,UITests}/*.swift
+      - run: swiftc -frontend -parse {App,PacketTunnel,Shared,LiveVPN,Tests,UITests}/*.swift
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27.3'
@@ -61,6 +61,15 @@ jobs:
             apps/ios/build/iphone*
             apps/ios/build/module.json
           key: ${{ steps.native.outputs.cache-primary-key }}
+      - name: Verify native diagnostics exports
+        run: |
+          xcrun nm -gU build/iphoneos/libDrug.a > "$RUNNER_TEMP/idrug-symbols.txt"
+          for symbol in DrugLastError DrugRecentLogs DrugClearLogs; do
+            grep -Eq "[[:space:]]_${symbol}$" "$RUNNER_TEMP/idrug-symbols.txt" || {
+              echo "::error::Missing native export: $symbol"
+              exit 1
+            }
+          done
       - name: Restore SwiftPM checkouts and binaries
         uses: actions/cache@v4
         with:

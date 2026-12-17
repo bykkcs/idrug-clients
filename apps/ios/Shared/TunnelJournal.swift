@@ -11,6 +11,7 @@ struct TunnelJournal: Sendable {
     let file: URL
     private static let lock = NSLock()
     static let capacity = 60
+    static let byteLimit = 32_768
 
     #if os(iOS)
     static var local: Self {
@@ -19,15 +20,21 @@ struct TunnelJournal: Sendable {
     #endif
 
     func lines() -> [String] {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        return readLocked()
+    }
+
+    private func readLocked() -> [String] {
         guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              size <= 32768, let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+              size <= Self.byteLimit, let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
         return text.split(separator: "\n").suffix(Self.capacity).map(String.init)
     }
 
     func append(_ stage: Stage, attempt: Int, memory: UInt64, code: Int? = nil, note: String? = nil) throws {
         Self.lock.lock()
         defer { Self.lock.unlock() }
-        var events = lines()
+        var events = readLocked()
         let timestamp = Date().formatted(.iso8601.time(includingFractionalSeconds: true))
         let detail = code.map { " code=\($0)" } ?? ""
         let extra: String
@@ -38,8 +45,10 @@ struct TunnelJournal: Sendable {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if clean.isEmpty {
                 extra = ""
-            } else if clean.count > 240 {
-                extra = " · " + clean.prefix(237) + "..."
+            } else if clean.count > 240 || clean.utf8.count > 960 {
+                var prefix = clean.prefix(237)
+                while prefix.utf8.count > 957 { prefix = prefix.dropLast() }
+                extra = " · " + prefix + "..."
             } else {
                 extra = " · " + clean
             }
@@ -47,7 +56,14 @@ struct TunnelJournal: Sendable {
             extra = ""
         }
         events.append("\(timestamp) #\(attempt) \(stage.rawValue) \(memory / 1024) KiB\(detail)\(extra)")
-        let data = Data(events.suffix(Self.capacity).joined(separator: "\n").utf8)
+        // Bound the serialized bytes too. A single Character can span many UTF-8 bytes.
+        var retained = events.suffix(Self.capacity)
+        var bytes = retained.reduce(0) { $0 + $1.utf8.count + 1 } - 1
+        while bytes > Self.byteLimit, let oldest = retained.first {
+            bytes -= oldest.utf8.count + 1
+            retained = retained.dropFirst()
+        }
+        let data = Data(retained.joined(separator: "\n").utf8)
         #if os(iOS)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -57,6 +73,8 @@ struct TunnelJournal: Sendable {
     }
 
     func clear() throws {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
         if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
     }
 }

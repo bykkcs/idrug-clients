@@ -56,4 +56,29 @@ final class TunnelJournalTests: XCTestCase {
         try reopened.clear()
         XCTAssertTrue(journal.lines().isEmpty)
     }
+
+    func testMultibyteNotesStayReadableAndClearAcrossReopens() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let journal = TunnelJournal(file: file)
+        defer { try? journal.clear() }
+        let note = String(repeating: "🧭", count: 240)
+        for id in 1...TunnelJournal.capacity {
+            try journal.append(.coreFailed, attempt: id, memory: 1024, note: note)
+            let data = try Data(contentsOf: file)
+            XCTAssertLessThanOrEqual(data.count, 32 * 1024)
+            XCTAssertNotNil(String(data: data, encoding: .utf8))
+            let lines = TunnelJournal(file: file).lines()
+            XCTAssertTrue(lines.last?.contains("#\(id) coreFailed") == true)
+            if id > 1 {
+                XCTAssertTrue(lines.dropLast().last?.contains("#\(id - 1) coreFailed") == true)
+            }
+        }
+        let reopened = TunnelJournal(file: file)
+        try reopened.clear()
+        try reopened.clear()
+        XCTAssertTrue(journal.lines().isEmpty)
+        try journal.append(.start, attempt: 101, memory: 1024)
+        XCTAssertEqual(reopened.lines().count, 1)
+        XCTAssertTrue(reopened.lines().first?.contains("#101 start") == true)
+    }
 }

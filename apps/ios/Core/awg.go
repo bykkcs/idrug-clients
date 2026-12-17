@@ -1,0 +1,221 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
+	"github.com/amnezia-vpn/amneziawg-go/v3/device"
+	wg "github.com/amnezia-vpn/amneziawg-go/v3/tun"
+	"github.com/xtls/xray-core/proxy/tun"
+)
+
+type applePort struct {
+	*tun.PacketPort
+	events chan wg.Event
+	once   sync.Once
+	mtu    int
+}
+
+func (p *applePort) File() *os.File         { return nil }
+func (p *applePort) MTU() (int, error)      { return p.mtu, nil }
+func (p *applePort) Events() <-chan wg.Event { return p.events }
+func (p *applePort) BatchSize() int         { return 1 }
+
+func (p *applePort) Close() error {
+	p.once.Do(func() {
+		p.PacketPort.Close()
+		close(p.events)
+	})
+	return nil
+}
+
+func (p *applePort) Read(b [][]byte, s []int, off int) (int, error) {
+	if len(b) == 0 || len(s) == 0 || len(b[0]) < off {
+		return 0, io.ErrShortBuffer
+	}
+	data, err := p.ReadPacket(b[0][off:])
+	if err != nil {
+		return 0, err
+	}
+	s[0] = len(data)
+	return 1, nil
+}
+
+func (p *applePort) Write(b [][]byte, off int) (int, error) {
+	for i, v := range b {
+		if len(v) < off {
+			return i, io.ErrShortBuffer
+		}
+		if err := p.WritePacket(nil, v[off:]); err != nil && err != io.ErrShortWrite {
+			return i, err
+		}
+	}
+	return len(b), nil
+}
+
+type wireEndpoint struct {
+	pubHex string
+	host   string
+}
+
+var (
+	wire          *device.Device
+	wireEndpoints []wireEndpoint
+	resolveMu     sync.Mutex
+	resolveCancel context.CancelFunc
+)
+
+type wireConfig struct {
+	UAPI string
+	MTU  int
+}
+
+type preparedWire struct {
+	uapi      string
+	mtu       int
+	endpoints []wireEndpoint
+}
+
+func resolveEndpoint(ctx context.Context, raw string) (string, error) {
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil {
+		return "", err
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return "", io.ErrUnexpectedEOF
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return net.JoinHostPort(ip.String(), portStr), nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return "", io.ErrUnexpectedEOF
+	}
+	chosen := ips[0].IP
+	for _, candidate := range ips {
+		if candidate.IP.To4() != nil {
+			chosen = candidate.IP
+			break
+		}
+	}
+	return net.JoinHostPort(chosen.String(), portStr), nil
+}
+
+// prepareWire parses and resolves WireGuard endpoints outside mu.Lock so DrugStop never blocks on DNS.
+func prepareWire(raw []byte) (*preparedWire, int) {
+	var c wireConfig
+	if json.Unmarshal(raw, &c) != nil || c.UAPI == "" {
+		return nil, 0
+	}
+	if c.MTU < 1280 || c.MTU > 1500 {
+		return nil, -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	resolveMu.Lock()
+	if resolveCancel != nil {
+		resolveCancel()
+	}
+	resolveCancel = cancel
+	resolveMu.Unlock()
+	defer func() {
+		cancel()
+		resolveMu.Lock()
+		resolveCancel = nil
+		resolveMu.Unlock()
+	}()
+
+	lines := strings.Split(c.UAPI, "\n")
+	var currentPub string
+	var endpoints []wireEndpoint
+	for i, v := range lines {
+		if pub, ok := strings.CutPrefix(v, "public_key="); ok {
+			currentPub = strings.TrimSpace(pub)
+		} else if name, ok := strings.CutPrefix(v, "endpoint="); ok {
+			trimmed := strings.TrimSpace(name)
+			resolved, err := resolveEndpoint(ctx, trimmed)
+			if err != nil {
+				return nil, -1
+			}
+			lines[i] = "endpoint=" + resolved
+			if currentPub != "" && net.ParseIP(strings.Split(trimmed, ":")[0]) == nil {
+				endpoints = append(endpoints, wireEndpoint{pubHex: currentPub, host: trimmed})
+			}
+		}
+	}
+	return &preparedWire{
+		uapi:      strings.Join(lines, "\n"),
+		mtu:       c.MTU,
+		endpoints: endpoints,
+	}, 1
+}
+
+func cancelPendingResolve() {
+	resolveMu.Lock()
+	if resolveCancel != nil {
+		resolveCancel()
+		resolveCancel = nil
+	}
+	resolveMu.Unlock()
+}
+
+func startPreparedWire(pw *preparedWire) int {
+	port, err := tun.NewTun(nil)
+	if err != nil {
+		return -1
+	}
+	p := &applePort{
+		PacketPort: port.(*tun.PacketPort),
+		events:     make(chan wg.Event, 4),
+		mtu:        pw.mtu,
+	}
+	d := device.NewDevice(p, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+	if d.IpcSet(pw.uapi) != nil || d.Up() != nil {
+		d.Close()
+		return -1
+	}
+	p.events <- wg.EventUp
+	wire = d
+	wireEndpoints = pw.endpoints
+	return 1
+}
+
+func rebindWire() {
+	mu.Lock()
+	d := wire
+	eps := append([]wireEndpoint(nil), wireEndpoints...)
+	mu.Unlock()
+	if d == nil {
+		return
+	}
+	_ = d.BindUpdate()
+	if len(eps) == 0 {
+		return
+	}
+	go func(target *device.Device, items []wireEndpoint) {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		var updates []string
+		for _, ep := range items {
+			if resolved, err := resolveEndpoint(ctx, ep.host); err == nil {
+				updates = append(updates, "public_key="+ep.pubHex, "endpoint="+resolved)
+			}
+		}
+		if len(updates) == 0 {
+			return
+		}
+		mu.Lock()
+		if wire == target {
+			_ = target.IpcSet(strings.Join(updates, "\n") + "\n")
+		}
+		mu.Unlock()
+	}(d, eps)
+}

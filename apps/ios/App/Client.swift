@@ -1,0 +1,671 @@
+import AuthenticationServices
+import Network
+@preconcurrency import NetworkExtension
+import SwiftUI
+
+struct LibraryState: Codable {
+    var servers = [Server]()
+    var selected = ""
+    var source: URL?
+    var official = false
+    var partnerHWID: Bool?
+    var usage: Usage?
+    var removedLocally: Bool?
+    var resources: ResourceTable = [:]
+
+    init(
+        servers: [Server] = [],
+        selected: String = "",
+        source: URL? = nil,
+        official: Bool = false,
+        partnerHWID: Bool? = nil,
+        usage: Usage? = nil,
+        removedLocally: Bool? = nil,
+        resources: ResourceTable = [:]
+    ) {
+        self.servers = servers
+        self.selected = selected
+        self.source = source
+        self.official = official
+        self.partnerHWID = partnerHWID
+        self.usage = usage
+        self.removedLocally = removedLocally
+        self.resources = resources
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case servers, selected, source, official, partnerHWID, usage, removedLocally, resources
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        servers = try c.decodeIfPresent([Server].self, forKey: .servers) ?? []
+        selected = try c.decodeIfPresent(String.self, forKey: .selected) ?? ""
+        source = try c.decodeIfPresent(URL.self, forKey: .source)
+        official = try c.decodeIfPresent(Bool.self, forKey: .official) ?? false
+        partnerHWID = try c.decodeIfPresent(Bool.self, forKey: .partnerHWID)
+        usage = try c.decodeIfPresent(Usage.self, forKey: .usage)
+        removedLocally = try c.decodeIfPresent(Bool.self, forKey: .removedLocally)
+        resources = try c.decodeIfPresent(ResourceTable.self, forKey: .resources) ?? [:]
+    }
+}
+
+@MainActor final class Client: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
+    @Published var library = LibraryState()
+    @Published var status = NEVPNStatus.invalid
+    @Published var warning: String?
+    @Published var busy = false
+    @Published var vpnBusy = false
+    @Published var memorySample: String?
+    @Published private(set) var journal = UserDefaults.standard.stringArray(forKey: "vpn.events") ?? []
+    @Published private(set) var geoBusy = false
+    @Published private(set) var geoDate = UserDefaults.standard.object(forKey: "geo.date") as? Date
+    @Published private(set) var geoFailure: String?
+    private var lastGeoAttempt = Date.distantPast
+    private var lastLoggedMemory = Date.distantPast
+
+    func record(_ event: String) {
+        journal = Array((journal + [Date().formatted(date: .numeric, time: .standard) + "  " + event]).suffix(60))
+        UserDefaults.standard.set(journal, forKey: "vpn.events")
+    }
+
+    func clearJournal() {
+        journal = []
+        UserDefaults.standard.removeObject(forKey: "vpn.events")
+    }
+
+    func refreshGeo(manual: Bool = false) async {
+        guard !geoBusy else { return }
+        if !manual {
+            guard Date().timeIntervalSince(lastGeoAttempt) > 3600,
+                  Date().timeIntervalSince(geoDate ?? .distantPast) >= 86400 else { return }
+        }
+        geoBusy = true
+        lastGeoAttempt = Date()
+        defer { geoBusy = false }
+        do {
+            let count = try await Task.detached(priority: .utility) {
+                let table = try await ApiClient.fetchGeo()
+                try SmartGeo.save(table)
+                return (table["domain"]?["ru-proxy"]?.count ?? 0) + (table["ip"]?["ru-proxy"]?.count ?? 0)
+            }.value
+            geoDate = Date()
+            UserDefaults.standard.set(geoDate, forKey: "geo.date")
+            geoFailure = nil
+            record("GeoIP и GeoSite обновлены · \(count) правил")
+        } catch {
+            let reason: String
+            if case ApiError.serverError(let code) = error { reason = "HTTP \(code)" }
+            else if case SubscriptionError.tooLarge = error { reason = "превышен лимит правил" }
+            else { reason = "не удалось загрузить или проверить пакет" }
+            geoFailure = "Обновление не применено · " + reason
+            record("Geo · " + reason)
+        }
+    }
+
+    private func readDisconnectError() {
+        manager?.connection.fetchLastDisconnectError { [weak self] error in
+            guard let error else { return }
+            let code = (error as NSError).code
+            let domain = (error as NSError).domain
+            let category = ["NEVPNErrorDomain", "NEVPNConnectionErrorDomain", "NSPOSIXErrorDomain"].contains(domain) ? domain : "NetworkExtension"
+            Task { @MainActor in
+                self?.record("Последняя ошибка iOS · \(category) · \(code)")
+            }
+        }
+    }
+    @Published var bytes = [UInt64]()
+    @Published var account = ""
+    @Published var devices = [[String: String]]()
+    @Published var loginActive = false
+    @Published var safariURL: URL?
+    @Published var photo: URL?
+    @Published var email = ""
+    @Published var subscriptionStatus = ""
+    @Published var daysLeft: Int?
+    @Published var deviceLimit: Int?
+    @Published var deviceCount: Int?
+    @Published var telegram = ""
+    @Published var google = false
+    @Published var expiry = ""
+    @Published var prices = [UInt32: Int]()
+    @Published var signedIn = Vault.token != nil
+    @Published var started: Date?
+    @Published var vpnIssue: String?
+
+    private var loginFlow: Loopback?
+    private var manager: NETunnelProviderManager?
+    private var auth: ASWebAuthenticationSession?
+    private let provider = (Bundle.main.bundleIdentifier ?? "") + ".PacketTunnel"
+
+    var current: Server? { library.servers.first { $0.id == library.selected } }
+    var inactive: Bool { status == .disconnected || status == .invalid }
+
+    var label: String {
+        switch status {
+        case .connected: "Подключено"
+        case .connecting: "Подключение…"
+        case .reasserting: "Восстановление…"
+        case .disconnecting: "Отключение…"
+        default: "Отключено"
+        }
+    }
+
+    override init() {
+        super.init()
+        if let data = Vault.readDocument("library") {
+            do {
+                library = try JSONDecoder().decode(LibraryState.self, from: data)
+            } catch {
+                warning = "Не удалось прочитать сохранённые профили"
+            }
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(changed), name: .NEVPNStatusDidChange, object: nil)
+    }
+
+    @objc private nonisolated func changed() {
+        Task { @MainActor in self.sync() }
+    }
+
+    private let liveStatus = LiveStatus()
+
+    func updateLiveStatus(force: Bool = false) {
+        liveStatus.sync(start: status == .connected ? started : nil,
+                        enabled: UserDefaults.standard.object(forKey: "liveVPN") as? Bool ?? true,
+                        force: force)
+    }
+
+    func sync() {
+        let next = manager?.connection.status ?? .invalid
+        if status != next {
+            status = next
+            record(label)
+            if next == .disconnected { readDisconnectError() }
+        }
+        let date = manager?.connection.connectedDate
+        if started != date { started = date }
+        if inactive && memorySample != nil { memorySample = nil }
+        if inactive && !bytes.isEmpty { bytes = [] }
+        updateLiveStatus()
+    }
+
+    func poll(diagnostics: Bool = false) {
+        sync()
+        guard status == .connected, let session = manager?.connection as? NETunnelProviderSession else { return }
+        let connectionDate = started
+        try? session.sendProviderMessage(Data([1])) { [weak self] data in
+            guard let data, let values = try? JSONDecoder().decode([UInt64].self, from: data), values.count >= 2 else { return }
+            Task { @MainActor in
+                guard let self, self.status == .connected, self.started == connectionDate else { return }
+                let counters = Array(values.prefix(2))
+                if self.bytes != counters { self.bytes = counters }
+                if values.count == 4, values[2] > 0,
+                   diagnostics || Date().timeIntervalSince(self.lastLoggedMemory) >= 60 {
+                    self.lastLoggedMemory = Date()
+                    self.record(String(format: "VPN %.1f МиБ · пик замеров %.1f МиБ", Double(values[2])/1048576, Double(values[3])/1048576))
+                }
+                if diagnostics, values.count == 4, values[2] > 0 {
+                    self.memorySample = String(format: "%.1f МиБ · макс. %.1f МиБ",
+                                               Double(values[2]) / 1048576, Double(values[3]) / 1048576)
+                }
+            }
+        }
+    }
+
+    func run(_ action: @escaping @MainActor () async throws -> Void) {
+        guard !busy, !loginActive else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do { try await action() }
+            catch let e as ApiError { warning = e.localizedDescription }
+            catch let e as SubscriptionError { warning = e.localizedDescription }
+            catch { warning = "Операция не выполнена · \((error as NSError).code)" }
+        }
+    }
+
+    func runVPN(_ action: @escaping @MainActor () async throws -> Void) {
+        guard !vpnBusy else { return }
+        vpnBusy = true
+        Task {
+            defer { vpnBusy = false }
+            do { try await action() }
+            catch let e as ApiError { record("Ошибка подготовки или запуска VPN"); warning = e.localizedDescription }
+            catch let e as SubscriptionError { record("Ошибка разбора профиля"); warning = e.localizedDescription }
+            catch { record("Ошибка VPN · " + String((error as NSError).code)); warning = "Ошибка VPN · \((error as NSError).code)" }
+        }
+    }
+
+    func restoreVPN() async {
+        do { try await load() }
+        catch {
+            #if targetEnvironment(simulator)
+            vpnIssue = "Для системного VPN нужен физический iPhone."
+            #else
+            vpnIssue = "Нет доступа к конфигурации VPN. Проверьте разрешения приложения и Packet Tunnel в профилях подписи."
+            #endif
+        }
+    }
+
+    func load() async throws {
+        vpnIssue = nil
+        manager = try await NETunnelProviderManager.loadAllFromPreferences().first {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == provider
+        }
+        sync()
+        updateLiveStatus(force: true)
+    }
+
+    private func stageSmart(_ upload: SmartTransfer.Upload, via session: NETunnelProviderSession) async throws {
+        for offset in stride(from: 0, to: upload.sealed.count, by: SmartTransfer.chunk) {
+            try Task.checkCancellation()
+            let (stream, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            try session.sendProviderMessage(upload.message(at: offset)) { reply in
+                if let reply { continuation.yield(reply) }
+                continuation.finish()
+            }
+            let timer = Task {
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                continuation.finish()
+            }
+            defer { timer.cancel() }
+            var iterator = stream.makeAsyncIterator()
+            let expected = offset + SmartTransfer.chunk >= upload.sealed.count ? upload.digest : Data([SmartTransfer.command])
+            guard let reply = await iterator.next(), reply == expected else { throw SmartTransfer.Failure.incomplete }
+        }
+    }
+
+    private func startSelected(dns: String, killSwitch: Bool) async throws {
+        guard let current, IPv4Address(dns) != nil || IPv6Address(dns) != nil else {
+            throw ApiError.invalidInput
+        }
+        let resources = library.resources
+        let routing = SitePolicy.preferences
+        let useGeo = current.isSmart && (library.official || resources.isEmpty)
+        record(current.isSmart ? "Подготовка Smart" : "Подготовка Direct")
+        lastLoggedMemory = .distantPast
+        let (compressed, updated) = try await Task.detached(priority: .userInitiated) {
+            func prepare(_ tables: ResourceTable) throws -> Data {
+                let payload = try current.preparedConfig(dns: dns, resources: tables, policy: routing)
+                if !current.isSmart || current.wire {
+                    return try (payload as NSData).compressed(using: .lzfse) as Data
+                }
+                guard let length = Int32(exactly: payload.count) else { throw SubscriptionError.tooLarge }
+                var count: Int32 = 0
+                guard let ptr = payload.withUnsafeBytes({ DrugCompile($0.baseAddress, length, &count) }),
+                      count > 0 else { throw ApiError.networkError("Не удалось собрать Smart. Обновите подписку.") }
+                let binary = Data(bytesNoCopy: ptr, count: Int(count), deallocator: .free)
+                return try (binary as NSData).compressed(using: .lzfse) as Data
+            }
+            if useGeo, let cached = SmartGeo.cached() {
+                var merged = resources
+                for (kind, groups) in cached {
+                    merged[kind, default: [:]].merge(groups) { _, fresh in fresh }
+                }
+                if let result = try? prepare(merged) { return (result, true) }
+            }
+            return (try prepare(resources), false)
+        }.value
+        if current.isSmart {
+            record("Smart · \(updated ? "API" : "база приложения или подписки") · \(compressed.count / 1024) КиБ")
+        }
+        guard current.id == library.selected else { throw ApiError.invalidInput }
+
+        let m = manager ?? NETunnelProviderManager()
+        let p = (m.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
+        p.providerBundleIdentifier = provider
+        p.serverAddress = current.isSmart ? "Smart" : current.title
+        p.disconnectOnSleep = false
+        p.includeAllNetworks = killSwitch
+        p.excludeLocalNetworks = true
+        let upload = current.isSmart && !current.wire ? try SmartTransfer.Upload(compressed) : nil
+        var metadata: [String: Any] = ["dns": dns, "wire": current.wire]
+        if let upload {
+            metadata["smartDigest"] = upload.digest
+            metadata["smartKey"] = upload.key
+        } else {
+            metadata["profileLzfse"] = compressed
+        }
+        p.providerConfiguration = metadata
+        m.protocolConfiguration = p
+        m.localizedDescription = "iDrug Connections"
+        m.isEnabled = true
+        var stage = "Сохранение VPN"
+        do {
+            record(stage + " · \(try PropertyListSerialization.data(fromPropertyList: metadata, format: .binary, options: 0).count) байт")
+            try await m.saveToPreferences()
+            stage = "Чтение VPN"
+            try await m.loadFromPreferences()
+            manager = m
+            var options: [String: NSObject]?
+            if let upload {
+                stage = "Передача Smart"
+                guard let session = m.connection as? NETunnelProviderSession,
+                      let saved = m.protocolConfiguration as? NETunnelProviderProtocol,
+                      (saved.providerConfiguration?["smartDigest"] as? Data) == upload.digest,
+                      (saved.providerConfiguration?["smartKey"] as? Data) == upload.key else {
+                    throw SmartTransfer.Failure.invalid
+                }
+                do {
+                    try await stageSmart(upload, via: session)
+                    record("Smart · передача подтверждена")
+                } catch {
+                    try Task.checkCancellation()
+                    record("Smart · резервная передача при запуске · " + String((error as NSError).code))
+                    options = ["sealedProfile": upload.sealed as NSData]
+                }
+            }
+            guard current.id == library.selected, inactive else { throw ApiError.stale }
+            stage = "Запуск PacketTunnel"
+            record(stage)
+            if let options { try m.connection.startVPNTunnel(options: options) }
+            else { try m.connection.startVPNTunnel() }
+            sync()
+        } catch {
+            let ns = error as NSError
+            record("\(stage) · \(ns.domain) · \(ns.code)")
+            throw ApiError.networkError("\(stage) · \(ns.domain) · \(ns.code)")
+        }
+    }
+
+    func toggle(dns: String, killSwitch: Bool = false) async throws {
+        await restoreVPN()
+        if let vpnIssue { throw ApiError.networkError(vpnIssue) }
+        if !inactive {
+            manager?.connection.stopVPNTunnel()
+            sync()
+            return
+        }
+        try await startSelected(dns: dns, killSwitch: killSwitch)
+    }
+
+    func selectServer(_ id: String, dns: String, killSwitch: Bool = false) {
+        guard library.selected != id, library.servers.contains(where: { $0.id == id }) else { return }
+        edit { $0.selected = id }
+        guard !inactive else { return }
+        runVPN {
+            await self.restoreVPN()
+            if let issue = self.vpnIssue { throw ApiError.networkError(issue) }
+            self.manager?.connection.stopVPNTunnel()
+            for _ in 0..<40 {
+                self.sync()
+                if self.inactive { break }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard self.inactive else {
+                throw ApiError.networkError("Не удалось завершить предыдущую сессию VPN. Нажмите «Подключить».")
+            }
+            try await self.startSelected(dns: dns, killSwitch: killSwitch)
+        }
+    }
+
+    func commit(_ value: LibraryState) throws {
+        try Vault.saveDocument("library", JSONEncoder().encode(value))
+        library = value
+    }
+
+    func edit(_ change: (inout LibraryState) -> Void) {
+        var next = library
+        change(&next)
+        do { try commit(next) }
+        catch { warning = "Не удалось сохранить профили на устройстве" }
+    }
+
+    func removeAllLocations() async throws {
+        guard inactive else { throw ApiError.networkError("Сначала отключите VPN.") }
+        var empty = LibraryState()
+        empty.removedLocally = true
+        try commit(empty)
+        UserDefaults.standard.removeObject(forKey: "lastRefresh")
+        bytes = []
+        started = nil
+    }
+
+    func restoreSubscription() async throws {
+        guard let jwt = Vault.token, inactive, library.servers.isEmpty else { throw ApiError.invalidInput }
+        try await refresh(jwt, restore: true)
+        if library.servers.isEmpty {
+            throw ApiError.networkError("В аккаунте нет доступной ссылки подписки.")
+        }
+    }
+
+    func install(_ raw: String, official: Bool = false, partnerHWID: Bool = false) async throws {
+        guard inactive else { throw ApiError.networkError("Для обновления подписки отключите VPN.") }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = text.lowercased().hasPrefix("https://") ? URL(string: text) : nil
+        let data: Data
+        var usage: Usage?
+        if let url {
+            (data, usage) = try await ApiClient.shared.fetchSubscriptionBytes(url: url, partnerHWID: partnerHWID)
+        } else {
+            data = Data(text.utf8)
+        }
+        let parsed = try await Task.detached { try Server.parseBundle(data) }.value
+        guard inactive else { throw ApiError.stale }
+        var next = library
+        next.removedLocally = nil
+        let refreshSameSource = (official && next.official) || (url != nil && next.source == url)
+        let replacing = official || next.official || refreshSameSource
+        if replacing {
+            next.servers = []
+            next.resources = parsed.resources
+        } else if !parsed.resources.isEmpty {
+            next.resources = parsed.resources
+        }
+        let incoming = Set(parsed.servers.map(\.id))
+        var stars = Set(library.servers.filter(\.favorite).map(\.id))
+        if refreshSameSource {
+            // Profile IDs include credentials and routing rules, which can rotate on refresh.
+            // Transfer preferences only when a label and transport identify a unique row.
+            for old in library.servers where (old.favorite || old.id == library.selected) && !incoming.contains(old.id) {
+                let matches: (Server) -> Bool = { $0.name == old.name && $0.kind == old.kind && $0.isSmart == old.isSmart }
+                let candidates = parsed.servers.filter(matches)
+                guard candidates.count == 1, library.servers.filter(matches).count == 1 else { continue }
+                if old.favorite { stars.insert(candidates[0].id) }
+                if old.id == library.selected { next.selected = candidates[0].id }
+            }
+        }
+        next.servers.removeAll { incoming.contains($0.id) }
+        for var item in parsed.servers {
+            item.favorite = stars.contains(item.id)
+            next.servers.append(item)
+        }
+        next.usage = usage
+        next.partnerHWID = partnerHWID
+        next.source = url
+        next.official = official
+        if !next.servers.contains(where: { $0.id == next.selected }) {
+            next.selected = parsed.servers.first(where: \.isSmart)?.id ?? parsed.servers[0].id
+        }
+        try commit(next)
+        UserDefaults.standard.set(Date(), forKey: "lastRefresh")
+        if parsed.rejected > 0 {
+            warning = "Пропущено неподдерживаемых профилей · \(parsed.rejected)"
+        }
+    }
+
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first ?? UIWindow()
+    }
+
+    func login(safari: Bool = false) {
+        guard !busy, !loginActive else { return }
+        let flow = Loopback()
+        loginActive = true
+        loginFlow = flow
+        flow.onFinish = { [weak self] jwt in
+            guard let self else { return }
+            self.cancelLogin()
+            guard let jwt else {
+                self.warning = "Время входа истекло или возврат отменён. Повторите вход."
+                return
+            }
+            self.run { try await self.refresh(jwt) }
+        }
+        do {
+            try flow.start { [weak self, weak flow] url in
+                guard let self, let flow, self.loginFlow === flow else { return }
+                if safari {
+                    self.safariURL = url
+                    return
+                }
+                let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "idrug") { [weak self, weak flow] callback, _ in
+                    Task { @MainActor in
+                        guard let self, let flow, self.loginFlow === flow else { return }
+                        if let callback { flow.open(callback) }
+                        if self.loginActive {
+                            self.cancelLogin()
+                            if callback != nil {
+                                self.warning = "Не удалось подтвердить возврат от iDrug."
+                            }
+                        }
+                    }
+                }
+                session.prefersEphemeralWebBrowserSession = false
+                session.presentationContextProvider = self
+                self.auth = session
+                if !session.start() {
+                    self.auth = nil
+                    self.safariURL = url
+                }
+            }
+        } catch {
+            cancelLogin()
+            warning = "Не удалось подготовить вход в приложение."
+        }
+    }
+
+    func handleURL(_ url: URL) { loginFlow?.open(url) }
+
+    func cancelLogin() {
+        loginFlow?.cancel()
+        loginFlow = nil
+        auth?.cancel()
+        auth = nil
+        loginActive = false
+        safariURL = nil
+    }
+
+    func autoRefresh() {
+        let prefs = UserDefaults.standard
+        guard !busy, !loginActive, !vpnBusy, inactive, library.source != nil,
+              prefs.object(forKey: "autoUpdate") as? Bool ?? true,
+              !(ProcessInfo.processInfo.isLowPowerModeEnabled && (prefs.object(forKey: "deferLow") as? Bool ?? true)),
+              Date().timeIntervalSince(prefs.object(forKey: "lastRefresh") as? Date ?? .distantPast) >= Double(prefs.object(forKey: "hours") as? Int ?? 6) * 3600
+        else { return }
+        prefs.set(Date(), forKey: "lastRefresh")
+        run { try await self.reload() }
+    }
+
+    func pullToRefresh() async {
+        guard inactive, !busy, !loginActive, library.source != nil else { return }
+        busy = true
+        defer { busy = false }
+        do { try await reload() }
+        catch { warning = error.localizedDescription }
+    }
+
+    func reload() async throws {
+        if let url = library.source {
+            try await install(url.absoluteString, official: library.official, partnerHWID: library.partnerHWID == true)
+        } else if let jwt = Vault.token {
+            try await refresh(jwt)
+        }
+    }
+
+    func refresh(_ jwt: String, restore: Bool = false) async throws {
+        let root: [String: Any]
+        let activeJWT: String
+        do {
+            root = try await ApiClient.shared.getProfile(token: jwt)
+            activeJWT = jwt
+        } catch ApiError.expired {
+            if let renewed = try? await renewFirebaseSessionToken() {
+                root = try await ApiClient.shared.getProfile(token: renewed)
+                activeJWT = renewed
+            } else {
+                clearSessionState(removeOfficialProfiles: false)
+                throw ApiError.expired
+            }
+        }
+
+        try Vault.save("jwt", Data(activeJWT.utf8))
+        signedIn = true
+        let user = root["user"] as? [String: Any]
+        account = user?["first_name"] as? String ?? user?["username"] as? String ?? "iDrug"
+        email = user?["email"] as? String ?? ""
+        let avatar = (user?["photo_url"] ?? user?["avatar_url"]) as? String ?? ""
+        photo = avatar.hasPrefix("https://") ? URL(string: avatar) : nil
+        google = ((user?["auth_provider"] ?? root["auth_provider"]) as? String ?? "").lowercased().contains("google")
+        let tg = root["telegram"] as? [String: Any]
+        telegram = tg?["linked"] as? Bool == true ? "Подключён" : ""
+        prices = [:]
+        for (key, value) in root["prices"] as? [String: Int] ?? [:] {
+            if let days = UInt32(key), days > 0, value >= 0 { prices[days] = value }
+        }
+        let subscription = root["subscription"] as? [String: Any]
+        subscriptionStatus = subscription?["status"] as? String ?? ""
+        daysLeft = subscription?["days_left"] as? Int
+        expiry = subscription?["expires_at"] as? String ?? ""
+
+        var partialError: Error?
+        do { try await loadDevices(activeJWT) }
+        catch { partialError = error }
+
+        let shouldUpdate = UserDefaults.standard.object(forKey: "autoUpdate") as? Bool ?? true
+        if inactive,
+           (restore || (library.removedLocally != true && (library.servers.isEmpty || shouldUpdate))),
+           let link = subscription?["subscription_url"] as? String,
+           link.hasPrefix("https://"),
+           library.official || library.servers.isEmpty {
+            try await install(link, official: true)
+        }
+        if let partialError { throw partialError }
+    }
+
+    func loadDevices(_ jwt: String) async throws {
+        let response = try await ApiClient.shared.getDevices(token: jwt)
+        deviceLimit = response["limit"] as? Int
+        deviceCount = response["used"] as? Int
+        devices = (response["devices"] as? [[String: Any]] ?? []).compactMap {
+            guard let id = $0["id"] as? String, let name = $0["name"] as? String else { return nil }
+            return [
+                "id": id,
+                "name": name,
+                "os": $0["os"] as? String ?? "",
+                "seen": $0["last_used_at"] as? String ?? ""
+            ]
+        }
+    }
+
+    private func clearSessionState(removeOfficialProfiles: Bool) {
+        if removeOfficialProfiles && library.official {
+            manager?.connection.stopVPNTunnel()
+            try? commit(LibraryState())
+        }
+        try? Vault.save("jwt", nil)
+        clearGoogle()
+        email = ""
+        deviceCount = nil
+        deviceLimit = nil
+        daysLeft = nil
+        photo = nil
+        google = false
+        telegram = ""
+        subscriptionStatus = ""
+        signedIn = false
+        prices = [:]
+        devices = []
+        account = ""
+        expiry = ""
+    }
+
+    func logout() throws {
+        if library.official {
+            manager?.connection.stopVPNTunnel()
+            try commit(LibraryState())
+        }
+        try Vault.save("jwt", nil)
+        clearSessionState(removeOfficialProfiles: false)
+    }
+}

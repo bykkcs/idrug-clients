@@ -1,0 +1,397 @@
+import CryptoKit
+import Foundation
+import os
+
+public enum ApiError: LocalizedError {
+    case loginRequired
+    case stale
+    case expired
+    case invalidResponse
+    case invalidInput
+    case serverError(Int)
+    case networkError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .loginRequired: return "Сначала войдите в аккаунт"
+        case .stale: return "Аккаунт изменился. Обновите экран."
+        case .expired: return "Сессия истекла. Войдите снова."
+        case .invalidResponse: return "Сервер вернул некорректный ответ"
+        case .invalidInput: return "Некорректные параметры запроса"
+        case .serverError(let code): return "Сервер ответил \(code)"
+        case .networkError(let msg): return msg
+        }
+    }
+}
+
+private final class BoundedTransferDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct TransferState {
+        var buffer = Data()
+        var response: URLResponse?
+        var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+        var finished = false
+        var limit: Int = 0
+    }
+
+    private let state = OSAllocatedUnfairLock(uncheckedState: TransferState())
+
+    func attach(limit: Int, continuation: CheckedContinuation<(Data, URLResponse), Error>) {
+        state.withLock { s in
+            s.limit = limit
+            s.continuation = continuation
+        }
+    }
+
+    private func finish(_ result: Result<(Data, URLResponse), Error>) {
+        let cont: CheckedContinuation<(Data, URLResponse), Error>? = state.withLock { s in
+            guard !s.finished else { return nil }
+            s.finished = true
+            let c = s.continuation
+            s.continuation = nil
+            return c
+        }
+        cont?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        guard let original = task.originalRequest?.url,
+              let next = request.url,
+              !original.path.hasPrefix("/api/v1/support/"),
+              next.scheme == "https",
+              original.host == next.host,
+              original.port == next.port
+        else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        let allowed = state.withLock { s -> Bool in
+            if response.expectedContentLength > Int64(s.limit) {
+                return false
+            }
+            s.response = response
+            if response.expectedContentLength > 0 {
+                s.buffer.reserveCapacity(Int(min(response.expectedContentLength, Int64(s.limit))))
+            }
+            return true
+        }
+        if allowed {
+            completionHandler(.allow)
+        } else {
+            completionHandler(.cancel)
+            finish(.failure(SubscriptionError.tooLarge))
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let exceeded = state.withLock { s -> Bool in
+            guard !s.finished else { return false }
+            if s.buffer.count + data.count > s.limit {
+                return true
+            }
+            s.buffer.append(data)
+            return false
+        }
+        if exceeded {
+            dataTask.cancel()
+            finish(.failure(SubscriptionError.tooLarge))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            finish(.failure(error))
+            return
+        }
+        let outcome: Result<(Data, URLResponse), Error> = state.withLock { s in
+            guard let resp = s.response else { return .failure(ApiError.invalidResponse) }
+            return .success((s.buffer, resp))
+        }
+        finish(outcome)
+    }
+}
+
+@MainActor
+public final class ApiClient {
+    public static let shared = ApiClient()
+
+    private let baseURL = "https://idrug.pw"
+
+    public init() {}
+
+    public func defaultHeaders(token: String? = nil, guestToken: String? = nil) throws -> [String: String] {
+        let deviceId = try Vault.identity()
+        let model = "iPhone"
+        let osVer = ProcessInfo.processInfo.operatingSystemVersion
+        let osVerStr = "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
+
+        var headers: [String: String] = [
+            "User-Agent": "iDrugConnections/1.1.2 (iOS; \(model))",
+            "X-Hwid": deviceId,
+            "X-iDRUG-Device-ID": deviceId,
+            "X-Device-Id": deviceId,
+            "X-Device-OS": "iOS",
+            "X-Device-Model": model,
+            "X-Ver-OS": osVerStr,
+            "X-iDrug-Capabilities": "full-profiles-v1",
+            "Cache-Control": "no-store",
+            "Accept": "application/json"
+        ]
+        if let token = token, !token.isEmpty {
+            headers["Authorization"] = "Bearer \(token)"
+        }
+        if let guest = guestToken, !guest.isEmpty {
+            headers["X-iDrug-Guest-Token"] = guest
+            headers["X-iDrug-Client"] = "ios"
+        }
+        return headers
+    }
+
+    func subscriptionRequest(url: URL, partnerHWID: Bool) throws -> URLRequest {
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil, url.host != nil else {
+            throw ApiError.invalidInput
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let version = [os.majorVersion, os.minorVersion, os.patchVersion].map(String.init).joined(separator: ".")
+        let mode = UserDefaults.standard.object(forKey: "hwid") as? Int ?? 1
+        let identity = try Vault.identity()
+        var fields = SubscriptionIdentity.headers(url: url, installation: identity, os: version, partnerHWID: partnerHWID)
+        if mode == 0 {
+            fields = ["User-Agent": "iDrugConnections/1.1.2 (iOS; private)"]
+        } else if mode == 2 && fields["X-Hwid"] != nil {
+            fields["X-Hwid"] = SubscriptionIdentity.scopedID(url, identity)
+            fields["X-Device-Model"] = "iOS"
+        }
+        for (k, v) in fields { request.setValue(v, forHTTPHeaderField: k) }
+        request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        return request
+    }
+
+    func fetchSubscriptionBytes(url: URL, partnerHWID: Bool) async throws -> (Data, Usage?) {
+        let request = try subscriptionRequest(url: url, partnerHWID: partnerHWID)
+        let (data, response) = try await Self.bounded(request, limit: SubscriptionParser.maxImportBytes, cookies: false)
+        guard let http = response as? HTTPURLResponse else { throw ApiError.invalidResponse }
+        let headers = ["X-iDrug-Error-Code", "X-iDrug-Sub-Status", "X-iDrug-Message"].compactMap { http.value(forHTTPHeaderField: $0) }
+        if let message = SubscriptionIdentity.problem(headers: headers, data: data) {
+            throw ApiError.networkError(message)
+        }
+        guard (200...299).contains(http.statusCode) else { throw ApiError.serverError(http.statusCode) }
+        guard !data.isEmpty else { throw ApiError.invalidResponse }
+        return (data, http.value(forHTTPHeaderField: "subscription-userinfo").map(Usage.init))
+    }
+
+    public func request(
+        path: String,
+        method: String = "GET",
+        body: Data? = nil,
+        contentType: String = "application/json",
+        token: String? = nil,
+        guestToken: String? = nil
+    ) async throws -> Data {
+        guard let url = URL(string: "\(baseURL)\(path)") else {
+            throw ApiError.invalidInput
+        }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.httpMethod = method
+        let headers = try defaultHeaders(token: token, guestToken: guestToken)
+        for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        if path.hasPrefix("/api/v1/support/") {
+            req.setValue("ios", forHTTPHeaderField: "X-iDrug-Client")
+            req.setValue("ios", forHTTPHeaderField: "X-iDrug-Channel")
+            req.setValue("iDrug Connections", forHTTPHeaderField: "X-iDrug-Client-Name")
+            req.setValue("1.1.2", forHTTPHeaderField: "X-App-Version")
+        }
+        if body != nil {
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+        }
+
+        do {
+            let (data, response) = try await Self.bounded(req, limit: 4 * 1024 * 1024, cookies: false)
+            guard let http = response as? HTTPURLResponse else {
+                throw ApiError.invalidResponse
+            }
+            if http.statusCode == 401 {
+                throw ApiError.expired
+            }
+            guard (200...299).contains(http.statusCode) else {
+                throw ApiError.serverError(http.statusCode)
+            }
+            return data
+        } catch let err as ApiError {
+            throw err
+        } catch let err as SubscriptionError {
+            throw err
+        } catch {
+            throw ApiError.networkError(error.localizedDescription)
+        }
+    }
+
+    nonisolated private static func bounded(_ req: URLRequest, limit: Int, cookies: Bool) async throws -> (Data, URLResponse) {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = req.timeoutInterval > 0 ? req.timeoutInterval : 20
+        config.timeoutIntervalForResource = max(30, config.timeoutIntervalForRequest + 10)
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpShouldSetCookies = cookies
+
+        let delegate = BoundedTransferDelegate()
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        let task = session.dataTask(with: req)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.attach(limit: limit, continuation: continuation)
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    // MARK: - Endpoints
+
+    public func getProfile(token: String) async throws -> [String: Any] {
+        let data = try await request(path: "/api/v1/me", token: token)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ApiError.invalidResponse
+        }
+        return json
+    }
+
+    public func getDevices(token: String) async throws -> [String: Any] {
+        let data = try await request(path: "/api/v1/me/devices", token: token)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ApiError.invalidResponse
+        }
+        return json
+    }
+
+    public func deleteDevice(id: String, token: String) async throws {
+        guard !id.isEmpty, id.allSatisfy({ $0.isLetter || $0.isNumber || "-_".contains($0) }) else {
+            throw ApiError.invalidInput
+        }
+        _ = try await request(path: "/api/v1/me/devices/\(id)", method: "DELETE", token: token)
+    }
+
+    public func getFamily(token: String) async throws -> [String: Any] {
+        let data = try await request(path: "/api/v1/family", token: token)
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    public func inviteFamily(token: String) async throws -> [String: Any] {
+        let body = try JSONSerialization.data(withJSONObject: [:])
+        let data = try await request(path: "/api/v1/family/invites", method: "POST", body: body, token: token)
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    public func removeFamily(id: String, token: String) async throws {
+        guard !id.isEmpty, id.allSatisfy({ $0.isLetter || $0.isNumber || "-_".contains($0) }) else {
+            throw ApiError.invalidInput
+        }
+        _ = try await request(path: "/api/v1/family/members/\(id)", method: "DELETE", token: token)
+    }
+
+    public func leaveFamily(token: String) async throws {
+        let body = try JSONSerialization.data(withJSONObject: [:])
+        _ = try await request(path: "/api/v1/family/leave", method: "POST", body: body, token: token)
+    }
+
+    public func getReferrals(token: String) async throws -> [String: Any] {
+        let data = try await request(path: "/api/v1/referrals", token: token)
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    public func validatePromo(duration: UInt32, code: String, token: String?) async throws -> PromoQuote {
+        let body = try JSONSerialization.data(withJSONObject: ["duration": duration, "code": code])
+        let data = try await request(path: "/api/promos/validate", method: "POST", body: body, token: token)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let p = json["promo"] as? [String: Any],
+              let finalPrice = (p["final_price_rub"] as? NSNumber)?.uint64Value,
+              let discount = (p["discount_rub"] as? NSNumber)?.uint64Value,
+              let bonusDays = (p["bonus_days"] as? NSNumber)?.uint64Value else {
+            throw ApiError.invalidResponse
+        }
+        return PromoQuote(code: code, duration: duration, finalPriceRub: finalPrice, discountRub: discount, bonusDays: bonusDays)
+    }
+
+    nonisolated static func fetchGeo() async throws -> ResourceTable {
+        var request = URLRequest(url: URL(string: "https://idrug.pw/api/v1/routing/rules")!, timeoutInterval: 25)
+        request.setValue("iDrugConnections/1.1.2 (iOS)", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await bounded(request, limit: 12 * 1024 * 1024, cookies: false)
+        guard let http = response as? HTTPURLResponse else { throw ApiError.invalidResponse }
+        guard http.statusCode == 200 else { throw ApiError.serverError(http.statusCode) }
+        return try SmartGeo.decode(data, digest: http.value(forHTTPHeaderField: "X-iDrug-Routing-SHA256"))
+    }
+
+    // MARK: - Support
+
+    public func getSupportGuestSession(previous: String?) async throws -> String {
+        let body = try JSONSerialization.data(withJSONObject: [:])
+        let data = try await request(path: "/api/v1/support/guest-session", method: "POST", body: body, guestToken: previous)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = json["token"] as? String, !token.isEmpty else {
+            throw ApiError.invalidResponse
+        }
+        return token
+    }
+
+    private func supportJSON(_ path: String, _ token: String?, _ guest: String?, body: [String: String]? = nil) async throws -> ObjectMap {
+        let payload = try body.map { try JSONSerialization.data(withJSONObject: $0) }
+        let data = try await request(path: "/api/v1/support/" + path, method: body == nil ? "GET" : "POST", body: payload, token: token, guestToken: guest)
+        if data.isEmpty && body != nil { return [:] }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? ObjectMap else { throw ApiError.invalidResponse }
+        return json
+    }
+
+    func conversation(_ token: String?, _ guest: String?) async throws -> SupportTicket? {
+        do {
+            let obj = try await supportJSON("conversation", token, guest)
+            if obj["conversation"] is NSNull { return nil }
+            return SupportPayload.ticket(obj)
+        } catch ApiError.serverError(404) {
+            let obj = try await supportJSON("tickets", token, guest)
+            let rows = obj["tickets"] as? [ObjectMap] ?? []
+            guard let active = rows.compactMap(SupportPayload.ticket).first(where: { $0.status == "open" }) else { return nil }
+            let full = try await supportJSON("tickets/\(active.id)?after_id=0", token, guest)
+            return SupportPayload.ticket(full) ?? active
+        }
+    }
+
+    func send(_ text: String, category: String, token: String?, guest: String?, current: UInt64?) async throws -> SupportTicket? {
+        let message = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...4000).contains(message.unicodeScalars.count) else { throw ApiError.invalidInput }
+        let body = ["message": message, "category": category]
+        let reply: ObjectMap
+        do {
+            reply = try await supportJSON("messages", token, guest, body: body)
+        } catch ApiError.serverError(404) {
+            if let current {
+                reply = try await supportJSON("tickets/\(current)/messages", token, guest, body: ["message": message])
+            } else {
+                reply = try await supportJSON("tickets", token, guest, body: body)
+            }
+        }
+        guard let result = SupportPayload.ticket(reply), !result.messages.isEmpty else { return nil }
+        return result
+    }
+}

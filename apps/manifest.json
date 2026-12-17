@@ -17,6 +17,12 @@
       "name": "iDRUG Connections for macOS",
       "path": "apps/macos",
       "build_manifest": "Package.swift"
+    },
+    {
+      "id": "ios",
+      "name": "iDRUG Connections for iOS",
+      "path": "apps/ios",
+      "build_manifest": "build.sh"
     }
   ]
 }

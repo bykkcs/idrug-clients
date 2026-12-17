@@ -1,0 +1,7 @@
+build/
+dist/
+*.xcodeproj/
+*.mobileprovision
+*.p12
+App/Assets.xcassets/AppIcon.appiconset/Icon.png
+App/Routing.json

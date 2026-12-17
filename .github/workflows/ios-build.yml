@@ -1,0 +1,76 @@
+name: iOS device build
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/ios-client]
+    paths:
+      - 'apps/ios/**'
+      - 'apps/android/scripts/xray-patches/**'
+      - 'apps/android/scripts/native-path/**'
+      - 'apps/android/ui/src/main/resources/idrug/incy-routing.json.gz'
+      - '.github/workflows/ios-build.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[defer ios]')
+    concurrency:
+      group: ios-staged-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: macos-15
+    timeout-minutes: 75
+    defaults:
+      run:
+        working-directory: apps/ios
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: swiftc -frontend -parse {App,PacketTunnel,Tests,UITests}/*.swift
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - run: |
+          sudo xcode-select -s /Applications/Xcode_26.3.app
+          xcodebuild -version
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip -o xcodegen.zip
+          echo "ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53  xcodegen.zip" | shasum -a 256 -c -
+          unzip -q xcodegen.zip
+          export PATH="$RUNNER_TEMP/xcodegen/bin:$PATH"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          xcodegen --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/Library/Caches/go-build
+          key: ios26.3-go1273-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**','apps/android/scripts/native-path/**') }}
+      - uses: actions/cache/restore@v4
+        id: native
+        with:
+          path: |
+            apps/ios/build/iphone*
+            apps/ios/build/module.json
+          key: ios-device-26.3-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**','apps/android/scripts/native-path/**') }}
+      - run: IOS_DEVICE_ONLY=1 bash Core/build.sh
+        if: steps.native.outputs.cache-hit != 'true'
+      - uses: actions/cache/save@v4
+        if: steps.native.outputs.cache-hit != 'true'
+        with:
+          path: |
+            apps/ios/build/iphone*
+            apps/ios/build/module.json
+          key: ${{ steps.native.outputs.cache-primary-key }}
+      - name: Restore SwiftPM checkouts and binaries
+        uses: actions/cache@v4
+        with:
+          path: apps/ios/build/Derived/SourcePackages
+          key: swiftpm-xcode263-${{ hashFiles('apps/ios/project.yml') }}
+      - run: bash build.sh device
+        timeout-minutes: 25
+      - run: bash build.sh package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iDrug-iOS-arm64
+          path: apps/ios/dist/*
+          if-no-files-found: error

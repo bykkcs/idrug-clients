@@ -1,0 +1,36 @@
+name: iOS login compatibility
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/ios-client]
+    paths: ['.github/workflows/ios-login.yml']
+permissions: {}
+jobs:
+  login:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check published sign-in page for native return modes without an account
+        shell: python
+        run: |
+          import re, urllib.request as web, urllib.parse as urls
+          origin='https://idrug.pw'
+          def read(path):
+              url=urls.urljoin(origin,path)
+              assert urls.urlparse(url).netloc=='idrug.pw'
+              return web.urlopen(url,timeout=18).read(8000000).decode('utf-8')
+          html=read('/login')
+          parts=[html]
+          for path in re.findall(r'<script[^>]+src=["\x27]([^"\x27]+)',html):
+              if path.startswith('/') and not path.startswith('//') and '.js' in path:
+                  parts.append(read(path))
+          names=set(re.findall(r'[\w./-]+\.js\b',parts[-1]))
+
+          for name in sorted(names):
+              if name.startswith("assets/") and re.search(r'login|auth',name,re.I) and not name.startswith(('http','//')) and '..' not in name:
+                  try: parts.append(read(urls.urljoin(path,name) if not name.startswith('assets/') else '/'+name))
+                  except Exception as e: print('module unavailable',type(e).__name__)
+          body='\n'.join(parts)
+          print("Loaded login page and",len(parts)-1,"scripts")
+          assert '/auth/firebase' in body and 'redirect' in body, "Review iDrug browser login contract"
+          print('Site uses a popup:', 'signInWithPopup' in body)

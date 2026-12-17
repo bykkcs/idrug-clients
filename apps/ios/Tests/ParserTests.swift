@@ -1,8 +1,27 @@
 import Foundation
 import XCTest
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 
 final class ParserTests: XCTestCase {
     let sample = "vless://11111111-1111-4111-8111-111111111111@example.org:443?security=tls&type=tcp#Paris"
+
+    func testGeoUpdate() throws {
+        let rules: ObjectMap = ["domainSuffixes": (0..<1000).map { "s\($0).example.org" },
+                                "domainKeywords": ["test"],
+                                "ipv4Cidrs": (0..<100).map { "192.0.2.\($0)/32" },
+                                "ipv6Cidrs": ["2001:db8::/32"]]
+        let bytes = try JSONSerialization.data(withJSONObject: ["version": "unit", "proxyCurrent": rules])
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        XCTAssertThrowsError(try SmartGeo.decode(bytes, digest: nil))
+        XCTAssertThrowsError(try SmartGeo.decode(bytes, digest: String(repeating: "0", count: 64)))
+        let tables = try SmartGeo.decode(bytes, digest: digest)
+        XCTAssertEqual(tables["ip"]?["ru-proxy"]?.count, 101)
+        XCTAssertEqual(tables["domain"]?["ru-proxy"]?.count, 1001)
+    }
 
     func testImport() throws {
         for data in [Data(sample.utf8), Data(sample.utf8).base64EncodedData()] {

@@ -7,7 +7,7 @@ case "${1:-all}" in
     bash build.sh package
     ;;
   device)
-    test -s App/Assets.xcassets/AppIcon.appiconset/Icon.png
+    test -s App/Assets.xcassets/AppIcon.appiconset/AppIcon~ios-marketing.png
     gzip -dc ../android/ui/src/main/resources/idrug/incy-routing.json.gz > App/Routing.json
     xcodegen generate
     xcodebuild -resolvePackageDependencies -project iDrug.xcodeproj -scheme iDrug -derivedDataPath build/Derived
@@ -41,7 +41,7 @@ case "${1:-all}" in
     test "$(plutil -extract BUNDLE_ID raw "$config")" = "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")"
     test "$(plutil -extract REVERSED_CLIENT_ID raw "$config")" = "$(plutil -extract CFBundleURLTypes.1.CFBundleURLSchemes.0 raw "$app/Info.plist")"
     test "$(plutil -extract CLIENT_ID raw "$config")" != ""
-    ipa=iDrug-Connections-iOS-1.1.0-arm64-unsigned.ipa
+    ipa=iDrug-Connections-iOS-1.1.1-arm64-unsigned.ipa
     (cd build && zip -qry "../dist/$ipa" Payload)
     cp build/module.json Tunnel.entitlements dist/
     (cd dist && unzip -tq "$ipa" && shasum -a 256 "$ipa" | tee SHA256SUMS)

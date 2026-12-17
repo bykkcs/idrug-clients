@@ -158,7 +158,12 @@ func TestMobileSwiftProfiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		idrugpath.Physical.Set(false)
-		x, err := mobilejson.Start(data)
+		compiled, err := mobilejson.Compile(data)
+		if err != nil {
+			t.Fatalf("compile Smart profile %d: %v", i, err)
+		}
+		t.Logf("smart-%d JSON=%d binary=%d", i, len(data), len(compiled))
+		x, err := mobilejson.Start(compiled)
 		if err != nil {
 			t.Fatalf("Swift profile %d: %v", i, err)
 		}
@@ -288,6 +293,13 @@ func TestMobileSmartMemoryBudget(t *testing.T) {
 		if err := x.Close(); err != nil {
 			t.Fatalf("cycle %d close failed: %v", cycle, err)
 		}
+	}
+}
+
+func TestMobileRejectBrokenBinary(t *testing.T) {
+	if x, err := mobilejson.Start([]byte("iDrugPB1\x00")); err == nil {
+		_ = x.Close()
+		t.Fatal("accepted empty binary profile")
 	}
 }
 

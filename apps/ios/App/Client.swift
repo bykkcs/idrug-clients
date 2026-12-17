@@ -57,6 +57,63 @@ struct LibraryState: Codable {
     @Published var busy = false
     @Published var vpnBusy = false
     @Published var memorySample: String?
+    @Published private(set) var journal = UserDefaults.standard.stringArray(forKey: "vpn.events") ?? []
+    @Published private(set) var geoBusy = false
+    @Published private(set) var geoDate = UserDefaults.standard.object(forKey: "geo.date") as? Date
+    @Published private(set) var geoFailure: String?
+    private var lastGeoAttempt = Date.distantPast
+    private var lastLoggedMemory = Date.distantPast
+
+    func record(_ event: String) {
+        journal = Array((journal + [Date().formatted(date: .numeric, time: .standard) + "  " + event]).suffix(60))
+        UserDefaults.standard.set(journal, forKey: "vpn.events")
+    }
+
+    func clearJournal() {
+        journal = []
+        UserDefaults.standard.removeObject(forKey: "vpn.events")
+    }
+
+    func refreshGeo(manual: Bool = false) async {
+        guard !geoBusy else { return }
+        if !manual {
+            guard Date().timeIntervalSince(lastGeoAttempt) > 3600,
+                  Date().timeIntervalSince(geoDate ?? .distantPast) >= 86400 else { return }
+        }
+        geoBusy = true
+        lastGeoAttempt = Date()
+        defer { geoBusy = false }
+        do {
+            let count = try await Task.detached(priority: .utility) {
+                let table = try await ApiClient.fetchGeo()
+                try SmartGeo.save(table)
+                return (table["domain"]?["ru-proxy"]?.count ?? 0) + (table["ip"]?["ru-proxy"]?.count ?? 0)
+            }.value
+            geoDate = Date()
+            UserDefaults.standard.set(geoDate, forKey: "geo.date")
+            geoFailure = nil
+            record("GeoIP и GeoSite обновлены · \(count) правил")
+        } catch {
+            let reason: String
+            if case ApiError.serverError(let code) = error { reason = "HTTP \(code)" }
+            else if case SubscriptionError.tooLarge = error { reason = "превышен лимит правил" }
+            else { reason = "не удалось загрузить или проверить пакет" }
+            geoFailure = "Обновление не применено · " + reason
+            record("Geo · " + reason)
+        }
+    }
+
+    private func readDisconnectError() {
+        manager?.connection.fetchLastDisconnectError { [weak self] error in
+            guard let error else { return }
+            let code = (error as NSError).code
+            let domain = (error as NSError).domain
+            let category = ["NEVPNErrorDomain", "NEVPNConnectionErrorDomain", "NSPOSIXErrorDomain"].contains(domain) ? domain : "NetworkExtension"
+            Task { @MainActor in
+                self?.record("Последняя ошибка iOS · \(category) · \(code)")
+            }
+        }
+    }
     @Published var bytes = [UInt64]()
     @Published var account = ""
     @Published var devices = [[String: String]]()
@@ -120,7 +177,11 @@ struct LibraryState: Codable {
 
     func sync() {
         let next = manager?.connection.status ?? .invalid
-        if status != next { status = next }
+        if status != next {
+            status = next
+            record(label)
+            if next == .disconnected { readDisconnectError() }
+        }
         let date = manager?.connection.connectedDate
         if started != date { started = date }
         if inactive && memorySample != nil { memorySample = nil }
@@ -138,6 +199,11 @@ struct LibraryState: Codable {
                 guard let self, self.status == .connected, self.started == connectionDate else { return }
                 let counters = Array(values.prefix(2))
                 if self.bytes != counters { self.bytes = counters }
+                if values.count == 4, values[2] > 0,
+                   diagnostics || Date().timeIntervalSince(self.lastLoggedMemory) >= 60 {
+                    self.lastLoggedMemory = Date()
+                    self.record(String(format: "VPN %.1f МиБ · пик замеров %.1f МиБ", Double(values[2])/1048576, Double(values[3])/1048576))
+                }
                 if diagnostics, values.count == 4, values[2] > 0 {
                     self.memorySample = String(format: "%.1f МиБ · макс. %.1f МиБ",
                                                Double(values[2]) / 1048576, Double(values[3]) / 1048576)
@@ -164,9 +230,9 @@ struct LibraryState: Codable {
         Task {
             defer { vpnBusy = false }
             do { try await action() }
-            catch let e as ApiError { warning = e.localizedDescription }
-            catch let e as SubscriptionError { warning = e.localizedDescription }
-            catch { warning = "Ошибка VPN · \((error as NSError).code)" }
+            catch let e as ApiError { record("Ошибка подготовки или запуска VPN"); warning = e.localizedDescription }
+            catch let e as SubscriptionError { record("Ошибка разбора профиля"); warning = e.localizedDescription }
+            catch { record("Ошибка VPN · " + String((error as NSError).code)); warning = "Ошибка VPN · \((error as NSError).code)" }
         }
     }
 
@@ -196,10 +262,34 @@ struct LibraryState: Codable {
         }
         let resources = library.resources
         let routing = SitePolicy.preferences
-        let compressed = try await Task.detached(priority: .userInitiated) {
-            let payload = try current.preparedConfig(dns: dns, resources: resources, policy: routing)
-            return try (payload as NSData).compressed(using: .lzfse) as Data
+        let useGeo = current.isSmart && (library.official || resources.isEmpty)
+        record(current.isSmart ? "Подготовка Smart" : "Подготовка Direct")
+        lastLoggedMemory = .distantPast
+        let (compressed, updated) = try await Task.detached(priority: .userInitiated) {
+            func prepare(_ tables: ResourceTable) throws -> Data {
+                let payload = try current.preparedConfig(dns: dns, resources: tables, policy: routing)
+                if !current.isSmart || current.wire {
+                    return try (payload as NSData).compressed(using: .lzfse) as Data
+                }
+                guard let length = Int32(exactly: payload.count) else { throw SubscriptionError.tooLarge }
+                var count: Int32 = 0
+                guard let ptr = payload.withUnsafeBytes({ DrugCompile($0.baseAddress, length, &count) }),
+                      count > 0 else { throw ApiError.networkError("Не удалось собрать Smart. Обновите подписку.") }
+                let binary = Data(bytesNoCopy: ptr, count: Int(count), deallocator: .free)
+                return try (binary as NSData).compressed(using: .lzfse) as Data
+            }
+            if useGeo, let cached = SmartGeo.cached() {
+                var merged = resources
+                for (kind, groups) in cached {
+                    merged[kind, default: [:]].merge(groups) { _, fresh in fresh }
+                }
+                if let result = try? prepare(merged) { return (result, true) }
+            }
+            return (try prepare(resources), false)
         }.value
+        if current.isSmart {
+            record("Smart · \(updated ? "API" : "база приложения или подписки") · \(compressed.count / 1024) КиБ")
+        }
         guard current.id == library.selected else { throw ApiError.invalidInput }
 
         let m = manager ?? NETunnelProviderManager()
@@ -222,6 +312,7 @@ struct LibraryState: Codable {
         manager = m
 
         // PacketTunnel reads the same saved profile for app and Settings launches.
+        record("Запуск PacketTunnel")
         try m.connection.startVPNTunnel()
         sync()
     }

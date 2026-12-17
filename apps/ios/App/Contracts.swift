@@ -72,10 +72,10 @@ enum SubscriptionIdentity {
     }
     static func headers(url: URL, installation: String, os: String, partnerHWID: Bool) -> [String:String] {
         let trusted = trusted(url)
-        guard trusted || partnerHWID else { return ["User-Agent":"iDrugConnections/1.1.0 (iOS; private)"] }
+        guard trusted || partnerHWID else { return ["User-Agent":"iDrugConnections/1.1.1 (iOS; private)"] }
         let scoped = scopedID(url,installation)
         let incy = trusted && url.host?.lowercased() == "idrug.pw" && url.path.hasPrefix("/api/v1/")
-        let ua = "iDrugConnections/1.1.0 (iOS \(os); Apple iPhone)"
+        let ua = "iDrugConnections/1.1.1 (iOS \(os); Apple iPhone)"
         var fields = ["User-Agent":incy ? "Incy (compatible; \(ua))" : ua,
                       "X-Hwid":trusted ? installation : scoped, "X-Device-OS":"iOS",
                       "X-Ver-OS":os,"X-Device-Model":"Apple iPhone"]

@@ -3,48 +3,26 @@ import SwiftUI
 import WidgetKit
 
 @main struct LiveVPN: Widget {
+    private var mark: some View {
+        Image("VPNMark").resizable().scaledToFit().frame(width: 19, height: 19)
+    }
     var body: some WidgetConfiguration {
-        ActivityConfiguration(for: VPNActivity.self) { context in
-            HStack(spacing: 12) {
-                Image(systemName: context.isStale ? "shield" : "checkmark.shield.fill")
-                    .font(.title).foregroundStyle(context.isStale ? Color.secondary : Color(red: 137.0 / 255, green: 210.0 / 255, blue: 122.0 / 255))
-                VStack(alignment: .leading) {
-                    Text("iDrug Connections").font(.headline)
-                    Text(context.isStale ? "Откройте для проверки VPN" : "VPN подключён")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if !context.isStale {
-                    Text(context.state.started, style: .timer)
-                        .monospacedDigit().multilineTextAlignment(.trailing)
-                }
-            }.padding()
-        } dynamicIsland: { context in
+        ActivityConfiguration(for: VPNActivity.self) { _ in
+            HStack(spacing: 8) {
+                mark
+                Text("VPN подключён").font(.subheadline.weight(.medium))
+            }.padding(10)
+        } dynamicIsland: { _ in
             DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) {
-                    Label("iDrug", systemImage: "shield.fill").font(.headline)
-                }
-                DynamicIslandExpandedRegion(.trailing) {
-                    if !context.isStale {
-                        Text(context.state.started, style: .timer).monospacedDigit()
-                    }
-                }
-                DynamicIslandExpandedRegion(.bottom) {
-                    Text(context.isStale ? "Откройте для проверки VPN" : "VPN подключён")
-                        .foregroundStyle(context.isStale ? Color.secondary : Color(red: 137.0 / 255, green: 210.0 / 255, blue: 122.0 / 255))
+                DynamicIslandExpandedRegion(.center) {
+                    HStack { mark; Text("VPN подключён").font(.caption) }
                 }
             } compactLeading: {
-                Image(systemName: context.isStale ? "shield" : "checkmark.shield.fill")
-                    .foregroundStyle(context.isStale ? Color.secondary : Color(red: 137.0 / 255, green: 210.0 / 255, blue: 122.0 / 255))
+                mark
             } compactTrailing: {
-                if context.isStale {
-                    Text("VPN")
-                } else {
-                    Text(context.state.started, style: .timer)
-                        .monospacedDigit().frame(width: 56).minimumScaleFactor(0.65)
-                }
+                Image(systemName: "checkmark").font(.caption2.bold()).foregroundStyle(.green)
             } minimal: {
-                Image(systemName: context.isStale ? "shield" : "checkmark.shield.fill")
+                mark
             }
         }
     }

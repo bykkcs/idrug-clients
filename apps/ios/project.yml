@@ -6,8 +6,8 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     TARGETED_DEVICE_FAMILY: "1"
-    MARKETING_VERSION: "1.1.0"
-    CURRENT_PROJECT_VERSION: "11"
+    MARKETING_VERSION: "1.1.1"
+    CURRENT_PROJECT_VERSION: "12"
     BASE_ID: pw.idrug.connections
     GENERATE_INFOPLIST_FILE: YES
 packages:
@@ -29,7 +29,7 @@ targets:
       properties:
         CFBundleDisplayName: iDrug Connections
         NSSupportsLiveActivities: true
-        IDrugRelease: "1.1.0"
+        IDrugRelease: "1.1.1"
         CFBundleURLTypes:
           - CFBundleURLName: $(BASE_ID).login
             CFBundleURLSchemes: [idrug]
@@ -51,7 +51,8 @@ targets:
       - ../macos/Sources/iDrug/Core/SubscriptionParser.swift
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: $(BASE_ID)
-      OTHER_LDFLAGS: $(inherited) -ObjC
+      SWIFT_OBJC_BRIDGING_HEADER: PacketTunnel/Bridge.h
+      OTHER_LDFLAGS: $(inherited) -ObjC $(SRCROOT)/build/$(PLATFORM_NAME)/libDrug.a -framework Security -framework CoreFoundation -lresolv
       CODE_SIGN_ENTITLEMENTS: Tunnel.entitlements
       ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
       INFOPLIST_KEY_CFBundleDisplayName: iDrug Connections

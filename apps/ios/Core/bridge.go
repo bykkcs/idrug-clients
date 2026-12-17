@@ -75,6 +75,20 @@ func updatePhysicalGate() {
 	idrugpath.Physical.Set(netAvailable.Load() && !devSleeping.Load())
 }
 
+//export DrugCompile
+func DrugCompile(data unsafe.Pointer, n C.int, size *C.int) unsafe.Pointer {
+	if data == nil || n <= 0 || size == nil {
+		return nil
+	}
+	defer debug.FreeOSMemory()
+	payload, err := mobilejson.Compile(unsafe.Slice((*byte)(data), int(n)))
+	if err != nil || len(payload) == 0 || len(payload) > 32<<20 {
+		return nil
+	}
+	*size = C.int(len(payload))
+	return C.CBytes(payload)
+}
+
 //export DrugStart
 func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 	if n <= 0 || data == nil {

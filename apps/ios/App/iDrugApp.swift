@@ -80,7 +80,6 @@ struct Root: View {
     @AppStorage("hours") var hours = 6
 
     @State var choosingFile = false
-    @State var duration: UInt32 = 0
     @State var tab = SectionTab.connection
     @State var importing = false
     @State var raw = ""
@@ -122,6 +121,9 @@ struct Root: View {
             }
         }
         .onChange(of: liveVPN) { client.updateLiveStatus(force: true) }
+        .task(id: phase) {
+            if phase == .active { await client.refreshGeo() }
+        }
         .task(id: phase) {
             guard phase == .active else { return }
             client.sync()
@@ -376,7 +378,7 @@ struct Root: View {
                     SettingsLabel(title: "Маршруты сайтов", symbol: "globe", color: .drugMint)
                 }
                 Toggle(isOn: $liveVPN) {
-                    SettingsLabel(title: "Live Activity для VPN", symbol: "livephoto", color: .drugLeaf)
+                    SettingsLabel(title: "Показывать подключение 10 секунд", symbol: "livephoto", color: .drugLeaf)
                 }
                 Menu {
                     Button("Cloudflare · 1.1.1.1") { dns = "1.1.1.1" }
@@ -455,7 +457,39 @@ struct Root: View {
                 }
             }
 
+            Section("Smart · GeoIP и GeoSite") {
+                if let date = client.geoDate {
+                    LabeledContent("Обновлено", value: date.formatted(date: .numeric, time: .shortened))
+                } else {
+                    Text("Встроенные базы приложения")
+                }
+                Button {
+                    Task { await client.refreshGeo(manual: true) }
+                } label: {
+                    Label(client.geoBusy ? "Проверка…" : "Обновить правила", systemImage: "arrow.triangle.2.circlepath")
+                }.disabled(client.geoBusy)
+                if let failure = client.geoFailure {
+                    Text(failure).foregroundStyle(.secondary).font(.footnote)
+                }
+                Text("Проверка раз в сутки. Новые правила применятся при следующем подключении Smart.")
+                    .foregroundStyle(.secondary).font(.footnote)
+            }
+
             Section("Помощь и диагностика") {
+                NavigationLink {
+                    List {
+                        if client.journal.isEmpty {
+                            Text("Событий пока нет")
+                        } else {
+                            ForEach(client.journal.indices.reversed(), id: \.self) { i in
+                                Text(client.journal[i]).font(.caption.monospaced()).textSelection(.enabled)
+                            }
+                            Button("Очистить журнал", role: .destructive) { client.clearJournal() }
+                        }
+                    }.navigationTitle("Журнал VPN")
+                } label: {
+                    SettingsLabel(title: "Журнал VPN", symbol: "list.bullet.rectangle", color: .drugLeaf)
+                }
                 Button {
                     showSupport = true
                 } label: {
@@ -470,14 +504,17 @@ struct Root: View {
                     }
                 }
                 ShareLink(
-                    item: "iDrug Connections iOS 1.1.0 · Xray 26.10.21 · AmneziaWG 3.1.20260814 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)"
+                    item: "iDrug Connections iOS 1.1.1 · Xray 26.10.21 · AmneziaWG 3.1.20260814 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)" + "\n" + client.journal.joined(separator: "\n")
                 ) {
                     SettingsLabel(title: "Поделиться диагностикой", symbol: "square.and.arrow.up", color: .gray)
                 }
             }
 
             Section("Ядро и версии") {
-                LabeledContent("Версия приложения", value: "1.1.0")
+                HStack {
+                    Image("VPNMark").resizable().frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 8))
+                    LabeledContent("Версия приложения", value: "1.1.1")
+                }
                 LabeledContent("Xray-core", value: "26.10.21")
                 LabeledContent("AmneziaWG", value: "3.1.20260814")
             }

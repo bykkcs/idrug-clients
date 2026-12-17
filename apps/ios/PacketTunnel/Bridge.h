@@ -1,5 +1,6 @@
 #include <stdint.h>
 
+void *DrugCompile(const void *, int, int *);
 int DrugStart(const void *, int, int);
 void DrugStop(void);
 int DrugFeed(const void *, int);

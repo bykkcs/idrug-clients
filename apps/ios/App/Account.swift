@@ -148,25 +148,13 @@ extension Root {
 
     private var renewalSection: some View {
         Section("Управление тарифом") {
-            if !client.prices.isEmpty {
-                Picker("Период", selection: $duration) {
-                    ForEach(client.prices.keys.sorted(), id: \.self) { days in
-                        Text(days % 30 == 0 ? "\(days / 30) мес." : "\(days) дн.").tag(days)
-                    }
-                }
-                .onChange(of: client.prices, initial: true) {
-                    if client.prices[duration] == nil {
-                        duration = client.prices.keys.min() ?? 0
-                    }
-                }
-                if let amount = client.prices[duration] {
-                    LabeledContent("Стоимость", value: "\(amount) ₽")
-                }
+            Link(destination: URL(string: "https://idrug.pw/pricing")!) {
+                SettingsLabel(title: "Выбрать тариф и оплатить", symbol: "creditcard.fill", color: .drugMint)
             }
             NavigationLink {
-                Benefits(client: client, initialDuration: duration)
+                Benefits(client: client)
             } label: {
-                SettingsLabel(title: "Продление, промокод и семья", symbol: "creditcard.fill", color: .drugMint)
+                SettingsLabel(title: "Семья и приглашения", symbol: "person.2.fill", color: .drugMint)
             }
         }
     }

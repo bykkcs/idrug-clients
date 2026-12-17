@@ -2,44 +2,45 @@ import ActivityKit
 import UIKit
 
 @MainActor final class LiveStatus {
-    private var lastRequest: Date?
-    private var refreshAfter = Date.distantPast
+    private var last: Date?
     private var pending: Task<Void, Never>?
+    private var cleaned = false
 
     func sync(start: Date?, enabled: Bool, force: Bool = false) {
         let session = enabled ? start : nil
-        guard force || session != lastRequest || (session != nil && Date() >= refreshAfter) else { return }
-        if session == nil { lastCreated = nil }
-        lastRequest = session
-        refreshAfter = Date().addingTimeInterval(60)
+        guard !cleaned || last != session || force else { return }
+        cleaned = true
+        last = session
         pending?.cancel()
         pending = Task {
-            var existing: Activity<VPNActivity>?
             for item in Activity<VPNActivity>.activities {
                 if Task.isCancelled { return }
-                if existing == nil, item.content.state.started == session {
-                    existing = item
-                } else {
+                if item.content.state.started != session || item.content.state.started.addingTimeInterval(10) <= Date() {
                     await item.end(nil, dismissalPolicy: .immediate)
                 }
             }
-            guard !Task.isCancelled, let session,
-                  ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-            // No provider data on the lock screen. Never claim a fresh status indefinitely.
-            let content = ActivityContent<VPNActivity.ContentState>(
-                state: .init(started: session), staleDate: Date().addingTimeInterval(180))
-            if let existing {
-                await existing.update(content)
-            } else if UIApplication.shared.applicationState == .active,
-                      lastCreated != session {
-                do {
-                    _ = try Activity.request(attributes: VPNActivity(), content: content, pushType: nil)
-                    lastCreated = session
-                } catch {
-                    refreshAfter = Date().addingTimeInterval(60)
-                }
+            guard !Task.isCancelled, let session else { return }
+            let deadline = session.addingTimeInterval(10)
+            guard deadline > Date(), ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+            let activity: Activity<VPNActivity>
+            if let current = Activity<VPNActivity>.activities.first(where: { $0.content.state.started == session }) {
+                activity = current
+            } else {
+                guard UIApplication.shared.applicationState == .active else { return }
+                let content = ActivityContent<VPNActivity.ContentState>(state: .init(started: session), staleDate: deadline)
+                guard let created = try? Activity.request(attributes: VPNActivity(), content: content, pushType: nil) else { return }
+                activity = created
+            }
+            let background = UIApplication.shared.beginBackgroundTask(withName: "VPN confirmation") { [weak self] in
+                Task { @MainActor in self?.pending?.cancel() }
+            }
+            defer {
+                if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
+            }
+            try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+            if !Task.isCancelled || self.last != session || Date() >= deadline {
+                await activity.end(nil, dismissalPolicy: .immediate)
             }
         }
     }
-    private var lastCreated: Date?
 }

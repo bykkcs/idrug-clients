@@ -368,21 +368,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     override func handleAppMessage(_ messageData: Data, completionHandler: (@Sendable (Data?) -> Void)?) {
         if messageData == Data([2]) || messageData == Data([3]) {
-            control.async {
-                do {
-                    if messageData == Data([3]) {
-                        try self.journal.clear()
-                        DrugClearLogs()
-                    }
-                    var lines = self.journal.lines()
-                    let coreLogs = self.coreRecentLogs()
-                    if !coreLogs.isEmpty {
-                        lines.append("--- Core (Xray/AWG) ---")
-                        lines.append(contentsOf: coreLogs)
-                    }
-                    completionHandler?(try JSONEncoder().encode(lines))
-                } catch { completionHandler?(nil) }
+            if messageData == Data([3]) {
+                try? self.journal.clear()
+                DrugClearLogs()
             }
+            var lines = self.journal.lines()
+            let coreLogs = self.coreRecentLogs()
+            if !coreLogs.isEmpty {
+                lines.append("--- Core (Xray/AWG) ---")
+                lines.append(contentsOf: coreLogs)
+            }
+            let encoded = (try? JSONEncoder().encode(lines)) ?? Data("[]".utf8)
+            completionHandler?(encoded)
             return
         }
         let footprint = DrugFootprint()

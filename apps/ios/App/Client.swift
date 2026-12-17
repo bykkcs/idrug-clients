@@ -1,6 +1,7 @@
 import AuthenticationServices
 import Network
 @preconcurrency import NetworkExtension
+import os
 import SwiftUI
 
 struct LibraryState: Codable {
@@ -78,7 +79,7 @@ struct LibraryState: Codable {
         UserDefaults.standard.set(journal, forKey: "vpn.events")
     }
 
-    @Published private(set) var tunnelEvents = [String]()
+    @Published private(set) var tunnelEvents = UserDefaults.standard.stringArray(forKey: "vpn.tunnelEvents") ?? []
 
     var diagnosticsReport: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
@@ -125,8 +126,15 @@ struct LibraryState: Codable {
 
     private var journalRequest = 0
 
-    func refreshTunnelJournal(clear: Bool = false) {
-        guard let session = manager?.connection as? NETunnelProviderSession else { return }
+    private func storeTunnelEvents(_ events: [String]) {
+        let trimmed = Array(events.suffix(120))
+        tunnelEvents = trimmed
+        UserDefaults.standard.set(trimmed, forKey: "vpn.tunnelEvents")
+    }
+
+    func refreshTunnelJournal(clear: Bool = false, retry: Bool = true) {
+        guard status == .connected,
+              let session = manager?.connection as? NETunnelProviderSession else { return }
         journalRequest += 1
         let request = journalRequest
         do {
@@ -134,12 +142,51 @@ struct LibraryState: Codable {
                 let events = data.flatMap { try? JSONDecoder().decode([String].self, from: $0) }
                 Task { @MainActor in
                     guard let self, self.journalRequest == request else { return }
-                    if let events { self.tunnelEvents = events }
-                    else if !self.inactive { self.record("PacketTunnel · журнал недоступен") }
+                    if let events {
+                        self.storeTunnelEvents(events)
+                    } else if retry && self.status == .connected {
+                        try? await Task.sleep(for: .milliseconds(400))
+                        guard self.journalRequest == request, self.status == .connected else { return }
+                        self.refreshTunnelJournal(clear: clear, retry: false)
+                    } else if self.status == .connected {
+                        self.record("PacketTunnel · журнал не ответил")
+                    }
                 }
             }
         } catch {
-            if !inactive { record("PacketTunnel · запрос журнала не отправлен") }
+            if status == .connected { record("PacketTunnel · запрос журнала не отправлен") }
+        }
+    }
+
+    private func snapshotTunnelJournal() async {
+        guard status == .connected,
+              let session = manager?.connection as? NETunnelProviderSession else { return }
+        let events: [String]? = await withCheckedContinuation { continuation in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            let finish: @Sendable ([String]?) -> Void = { value in
+                let shouldResume = resumed.withLock { done -> Bool in
+                    guard !done else { return false }
+                    done = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume(returning: value)
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350)) {
+                finish(nil)
+            }
+            do {
+                try session.sendProviderMessage(Data([2])) { data in
+                    let decoded = data.flatMap { try? JSONDecoder().decode([String].self, from: $0) }
+                    finish(decoded)
+                }
+            } catch {
+                finish(nil)
+            }
+        }
+        if let events, !events.isEmpty {
+            storeTunnelEvents(events)
         }
     }
 
@@ -147,6 +194,7 @@ struct LibraryState: Codable {
         journal = []
         tunnelEvents = []
         UserDefaults.standard.removeObject(forKey: "vpn.events")
+        UserDefaults.standard.removeObject(forKey: "vpn.tunnelEvents")
         refreshTunnelJournal(clear: true)
     }
 
@@ -281,7 +329,10 @@ struct LibraryState: Codable {
                 wasConnecting = false
                 connectStartedAt = nil
                 record(label + timing)
-                refreshTunnelJournal()
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(250))
+                    self?.refreshTunnelJournal()
+                }
             } else if next == .disconnected {
                 let dropped = wasConnecting || prev == .connecting || prev == .reasserting
                 let elapsed = connectStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) }
@@ -487,6 +538,7 @@ struct LibraryState: Codable {
     }
 
     private func stopActiveTunnel() async {
+        await snapshotTunnelJournal()
         if let m = manager, m.isOnDemandEnabled {
             m.isOnDemandEnabled = false
             m.onDemandRules = nil

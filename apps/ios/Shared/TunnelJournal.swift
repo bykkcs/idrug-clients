@@ -18,16 +18,22 @@ struct TunnelJournal: Sendable {
     }
     #endif
 
-    func lines() -> [String] {
+    private func readLinesUnlocked() -> [String] {
         guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              size <= 32768, let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+              size <= 131_072, let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
         return text.split(separator: "\n").suffix(Self.capacity).map(String.init)
+    }
+
+    func lines() -> [String] {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        return readLinesUnlocked()
     }
 
     func append(_ stage: Stage, attempt: Int, memory: UInt64, code: Int? = nil, note: String? = nil) throws {
         Self.lock.lock()
         defer { Self.lock.unlock() }
-        var events = lines()
+        var events = readLinesUnlocked()
         let timestamp = Date().formatted(.iso8601.time(includingFractionalSeconds: true))
         let detail = code.map { " code=\($0)" } ?? ""
         let extra: String
@@ -57,6 +63,8 @@ struct TunnelJournal: Sendable {
     }
 
     func clear() throws {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
         if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
     }
 }

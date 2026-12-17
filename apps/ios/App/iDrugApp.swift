@@ -477,7 +477,6 @@ struct Root: View {
                 ShareLink(item: client.diagnosticsReport) {
                     SettingsLabel(title: "Поделиться диагностикой", symbol: "square.and.arrow.up", color: .gray)
                 }
-                .onAppear { client.refreshTunnelJournal() }
             }
 
             Section("Ядро и о приложении") {

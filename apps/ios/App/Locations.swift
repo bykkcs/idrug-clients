@@ -88,25 +88,19 @@ extension Server {
 
 extension Root {
     var home: some View {
-        ZStack(alignment: .bottomTrailing) {
-            homeScrollContent
-            if !client.library.servers.isEmpty || !importing {
-                floatingImportFAB
-            }
-        }
+        homeScrollContent
         .navigationTitle("iDrug")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button("Добавить", systemImage: "plus") {
-                    fabExpanded = false
                     importing = true
                 }
                 .disabled(cannotEditLocations)
                 .accessibilityIdentifier("import.add")
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if !heroVisible, client.current != nil {
+                if !heroVisible, client.current != nil, !client.library.servers.isExpiryNotice {
                     compactToolbarConnectButton
                 }
                 supportToolbarButton
@@ -115,13 +109,6 @@ extension Root {
                 } else {
                     locationsMenu
                 }
-            }
-        }
-        .sheet(isPresented: $scanningQR) {
-            LiveQRScannerSheet { scanned in
-                scanningQR = false
-                raw = scanned
-                importing = true
             }
         }
         .sheet(item: $inspectingServer) { server in
@@ -139,42 +126,48 @@ extension Root {
 
     @ViewBuilder private var homeScrollContent: some View {
         let list = List {
-            Section {
-                connectionHero
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets())
-                    .onAppear { heroVisible = true }
-                    .onDisappear { heroVisible = false }
-            }
-
-            if client.library.servers.isEmpty {
-                emptyLocationsSection
-            } else {
-                if client.library.source != nil {
-                    subscriptionSection
-                }
-                locationsControlBarSection
-                filterSection
-                if filteredServers.isEmpty {
-                    Section {
-                        ContentUnavailableView(
-                            filter == .favorites ? "Нет избранных локаций" : "Ничего не найдено",
-                            systemImage: filter == .favorites ? "star" : "magnifyingglass",
-                            description: Text("Попробуйте изменить фильтр или поисковый запрос.")
-                        )
-                        .listRowBackground(Color.clear)
+            if client.library.servers.isExpiryNotice {
+                Section {
+                    Label("Подписка закончилась", systemImage: "clock.badge.exclamationmark")
+                    if client.library.source != nil {
+                        Button("Обновить после продления") { client.run { try await client.reload() } }
+                            .disabled(cannotEditLocations)
                     }
-                } else if locationsGrid {
-                    groupedLocationsGridSections
-                } else {
-                    groupedLocationsListSections
+                    Button("Удалить с iPhone", role: .destructive) { confirmation = .removeAllLocations }
+                        .disabled(cannotEditLocations)
                 }
-            }
+            } else {
+                Section {
+                    connectionHero
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets())
+                        .onAppear { heroVisible = true }
+                        .onDisappear { heroVisible = false }
+                }
 
-            Section {
-                Color.clear
-                    .frame(height: 68)
-                    .listRowBackground(Color.clear)
+                if client.library.servers.isEmpty {
+                    emptyLocationsSection
+                } else {
+                    if client.library.source != nil {
+                        subscriptionSection
+                    }
+                    locationsControlBarSection
+                    filterSection
+                    if filteredServers.isEmpty {
+                        Section {
+                            ContentUnavailableView(
+                                filter == .favorites ? "Нет избранных локаций" : "Ничего не найдено",
+                                systemImage: filter == .favorites ? "star" : "magnifyingglass",
+                                description: Text("Попробуйте изменить фильтр или поисковый запрос.")
+                            )
+                            .listRowBackground(Color.clear)
+                        }
+                    } else if locationsGrid {
+                        groupedLocationsGridSections
+                    } else {
+                        groupedLocationsListSections
+                    }
+                }
             }
         }
         .listStyle(.insetGrouped)
@@ -223,72 +216,6 @@ extension Root {
         }
         .disabled(client.vpnBusy || client.status == .disconnecting)
         .accessibilityLabel(connected ? "Отключить VPN" : "Подключить VPN")
-    }
-
-    // MARK: - Floating Liquid Glass FAB Menu (1:1 Android ConnectionFabMenu)
-
-    private var floatingImportFAB: some View {
-        LiquidGlassGroup(spacing: 12) {
-            VStack(alignment: .trailing, spacing: 10) {
-                if fabExpanded {
-                    Button {
-                        fabExpanded = false
-                        scanningQR = true
-                    } label: {
-                        Label("Сканировать QR", systemImage: "qrcode.viewfinder")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .liquidGlassCapsule(interactive: true)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(cannotEditLocations)
-                    .glassMorphID("fab.qr", in: fabGlass)
-                    .glassMorphTransition(reduceMotion: reduceMotion)
-
-                    Button {
-                        fabExpanded = false
-                        if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-                           !clip.isEmpty {
-                            raw = clip
-                        }
-                        importing = true
-                    } label: {
-                        Label("Вставить из буфера", systemImage: "doc.on.clipboard")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .liquidGlassCapsule(interactive: true)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(cannotEditLocations)
-                    .glassMorphID("fab.paste", in: fabGlass)
-                    .glassMorphTransition(reduceMotion: reduceMotion)
-                }
-
-                Button {
-                    withAnimation(reduceMotion ? .none : .spring(response: 0.32, dampingFraction: 0.80)) {
-                        fabExpanded.toggle()
-                    }
-                } label: {
-                    Image(systemName: fabExpanded ? "xmark" : "plus")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(fabExpanded ? Color.primary : Color.drugLeaf)
-                        .frame(width: 54, height: 54)
-                        .contentShape(Circle())
-                        .liquidGlassOrb(tint: .drugLeaf, active: fabExpanded)
-                }
-                .buttonStyle(.plain)
-                .disabled(cannotEditLocations)
-                .sensoryFeedback(.selection, trigger: fabExpanded)
-                .glassMorphID("fab.main", in: fabGlass)
-                .accessibilityLabel(fabExpanded ? "Закрыть меню импорта" : "Быстрый импорт профиля")
-            }
-            .padding(.trailing, 18)
-            .padding(.bottom, 14)
-        }
     }
 
     // MARK: - Locations Section Controls (1:1 Android SectionHeader: Ping, Grid/List, Sync)

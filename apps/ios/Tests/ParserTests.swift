@@ -275,3 +275,13 @@ final class MobilePolicyTests: XCTestCase {
         XCTAssertEqual(rules.last?["balancerTag"] as? String, "auto")
     }
 }
+
+final class SubscriptionNoticeTests: XCTestCase {
+    func testExpiredNoticeRequiresCompleteSet() {
+        let messages = ["⚠ Подписка закончилась · idrug.pw", "Продлите подписку в ЛК", "Затем обновите подписку"]
+        let rows = messages.map { Server(id: $0, name: $0, kind: "VLESS · RAW", config: Data()) }
+        XCTAssertFalse(Array(rows.prefix(2)).isExpiryNotice)
+        XCTAssertTrue(rows.isExpiryNotice)
+        XCTAssertFalse((rows + [Server(id: "fi", name: "FI", kind: "VLESS · RAW", config: Data())]).isExpiryNotice)
+    }
+}

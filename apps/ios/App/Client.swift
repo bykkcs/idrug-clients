@@ -630,6 +630,9 @@ struct LibraryState: Codable {
             data = Data(text.utf8)
         }
         let parsed = try await Task.detached { try Server.parseBundle(data) }.value
+        if parsed.servers.isExpiryNotice {
+            throw ApiError.networkError("Подписка закончилась. Продлите её в личном кабинете и обновите ссылку. Сохранённые локации не изменены.")
+        }
         guard inactive else { throw ApiError.stale }
         var next = library
         next.removedLocally = nil

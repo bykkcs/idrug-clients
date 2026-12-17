@@ -20,6 +20,7 @@ extension Root {
             } else {
                 signInSection
             }
+            if !client.library.official || client.library.servers.isEmpty { importedSection }
         }
         .listStyle(.insetGrouped)
         .softScrollEdge()
@@ -217,81 +218,44 @@ extension Root {
         }
     }
 
-    // MARK: - Logged Out Hero (Floating Glass CTAs on Clear Background — Zero Glass-on-Card)
-
     private var signInSection: some View {
         Section {
-            VStack(spacing: 18) {
-                Image(systemName: "person.crop.circle.badge.checkmark")
-                    .font(.system(size: 56))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(Color.drugMint)
-                    .padding(.top, 8)
-
-                VStack(spacing: 6) {
-                    Text("Аккаунт iDrug")
-                        .font(.title2.weight(.bold))
-                    Text("Войдите, чтобы автоматически синхронизировать Smart-профили, управлять устройствами, семьёй и реферальными бонусами.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-
+            VStack(spacing: 16) {
+                Text("Войдите, чтобы синхронизировать подписку iDrug.")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
                 if client.loginActive {
-                    VStack(spacing: 12) {
-                        ProgressView("Ожидаем подтверждение входа…")
-                        Button("Отменить") {
-                            client.cancelLogin()
-                        }
+                    ProgressView("Ожидаем подтверждение…")
+                    Button("Отменить") { client.cancelLogin() }
                         .glassSecondaryButton()
-                    }
                 } else {
-                    LiquidGlassGroup(spacing: 10) {
-                        VStack(spacing: 10) {
-                            Button {
-                                client.googleLogin()
-                            } label: {
-                                Label("Войти через Google", systemImage: "person.badge.key.fill")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 4)
-                            }
-                            .glassPrimaryButton()
-
-                            Button {
-                                client.login(safari: false)
-                            } label: {
-                                Label("Войти через браузер", systemImage: "safari")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 4)
-                            }
-                            .glassSecondaryButton()
-
-                            HStack(spacing: 16) {
-                                Button {
-                                    importing = true
-                                } label: {
-                                    Label("Импорт вручную", systemImage: "link.badge.plus")
-                                        .font(.subheadline)
-                                }
-                                .buttonStyle(.borderless)
-                                .disabled(cannotEditLocations)
-
-                                Button {
-                                    showSupport = true
-                                } label: {
-                                    Label("Поддержка", systemImage: "bubble.left.and.bubble.right")
-                                        .font(.subheadline)
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                            .padding(.top, 6)
-                        }
+                    Button { client.googleLogin() } label: {
+                        Text("Войти через Google")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
                     }
+                    .glassPrimaryButton()
+                    .disabled(client.busy)
                 }
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 12)
             .listRowBackground(Color.clear)
+        }
+    }
+
+    @ViewBuilder private var importedSection: some View {
+        Section("На этом iPhone") {
+            if !client.library.servers.isEmpty && !client.library.official {
+                NavigationLink {
+                    ImportedLocations(client: client)
+                } label: {
+                    LabeledContent("Импортированные локации", value: String(client.library.servers.count))
+                }
+            }
+            Button("Импортировать профиль", systemImage: "plus") {
+                importing = true
+            }
+            .disabled(cannotEditLocations || client.loginActive)
         }
     }
 
@@ -596,5 +560,82 @@ private struct DevicesSheetView: View {
         if lower.contains("win") || lower.contains("linux") { return "desktopcomputer" }
         if lower.contains("android") { return "smartphone" }
         return "display"
+    }
+}
+
+private struct ImportedLocations: View {
+    @ObservedObject var client: Client
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected = Set<String>()
+    @State private var confirming = false
+
+    private var blocked: Bool {
+        client.busy || client.vpnBusy || client.loginActive || !client.inactive || client.library.official
+    }
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(client.library.servers) { server in
+                    Button {
+                        if !selected.insert(server.id).inserted { selected.remove(server.id) }
+                    } label: {
+                        HStack {
+                            Image(systemName: selected.contains(server.id) ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(selected.contains(server.id) ? Color.drugLeaf : Color.secondary)
+                            Text(server.title).foregroundStyle(.primary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityAddTraits(selected.contains(server.id) ? .isSelected : [])
+                }
+            } header: {
+                if let host = client.library.source?.host { Text("Обновление с " + host) }
+            } footer: {
+                if !client.inactive {
+                    Text("Для удаления отключите VPN.")
+                } else if client.library.source != nil {
+                    Text("Отдельные локации могут вернуться при обновлении. Чтобы убрать и ссылку, выберите все локации.")
+                }
+            }
+            Button("Удалить выбранные (\(selected.count))", systemImage: "trash", role: .destructive) {
+                confirming = true
+            }
+            .disabled(selected.isEmpty || blocked)
+        }
+        .navigationTitle("Импортированные")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            Button(selected.count == client.library.servers.count ? "Снять выбор" : "Выбрать все") {
+                selected = selected.count == client.library.servers.count ? [] : Set(client.library.servers.map(\.id))
+            }
+        }
+        .onChange(of: client.library.servers.map(\.id)) { _, _ in
+            selected.removeAll()
+            confirming = false
+        }
+        .confirmationDialog("Удалить с iPhone?", isPresented: $confirming, titleVisibility: .visible) {
+            Button("Удалить", role: .destructive) {
+                guard !blocked, !selected.isEmpty else { return }
+                let ids = selected
+                if Set(client.library.servers.map(\.id)) == ids {
+                    client.run {
+                        try await client.removeAllLocations()
+                        dismiss()
+                    }
+                } else {
+                    client.edit { lib in
+                        lib.servers.removeAll { ids.contains($0.id) }
+                        if ids.contains(lib.selected) { lib.selected = lib.servers.first?.id ?? "" }
+                    }
+                }
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text(selected.count == client.library.servers.count
+                 ? "Все импортированные локации и ссылка будут удалены. Аккаунт сохранится."
+                 : "Будут удалены только выбранные локации. Остальные останутся на устройстве.")
+        }
     }
 }

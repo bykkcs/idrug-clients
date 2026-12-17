@@ -82,8 +82,6 @@ struct Root: View {
     @State var choosingFile = false
     @State var tab = SectionTab.connection
     @State var importing = false
-    @State var scanningQR = false
-    @State var fabExpanded = false
     @State var heroVisible = true
     @State var inspectingServer: Server?
     @State var raw = ""
@@ -99,7 +97,6 @@ struct Root: View {
     @State var latencyTask: Task<Void, Never>?
 
     @Namespace var heroGlass
-    @Namespace var fabGlass
 
     var motion: Animation? { reduceMotion ? nil : .smooth(duration: 0.38) }
     var cannotEditLocations: Bool { client.busy || client.vpnBusy || !client.inactive }
@@ -129,9 +126,6 @@ struct Root: View {
         .adaptiveTabMinimize()
         .tint(Color.drugLeaf)
         .sensoryFeedback(.selection, trigger: tab)
-        .onChange(of: tab) { _, _ in
-            if fabExpanded { fabExpanded = false }
-        }
         .task {
             await client.restoreVPN()
             if let token = Vault.token {
@@ -277,10 +271,9 @@ struct Root: View {
         NavigationStack {
             Form {
                 Section {
-                    QRImport(raw: $raw)
                     ZStack(alignment: .topLeading) {
                         if raw.isEmpty {
-                            Text("https://... или vless://... или конфиг JSON / WireGuard")
+                            Text("Ссылка или конфигурация")
                                 .font(.callout.monospaced())
                                 .foregroundStyle(.tertiary)
                                 .padding(.top, 8)
@@ -288,26 +281,22 @@ struct Root: View {
                                 .allowsHitTesting(false)
                         }
                         TextEditor(text: $raw)
+                            .scrollContentBackground(.hidden)
                             .font(.callout.monospaced())
-                            .frame(minHeight: 148)
+                            .frame(minHeight: 100)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                             .accessibilityIdentifier("subscription.input")
                     }
 
-                    HStack {
-                        PasteButton(payloadType: String.self) { values in
-                            raw = values.first ?? ""
-                        }
-                        Spacer()
-                        Button("Выбрать файл", systemImage: "doc.badge.plus") {
-                            choosingFile = true
-                        }
+                    PasteButton(payloadType: String.self) { values in
+                        raw = values.first ?? ""
                     }
-                } header: {
-                    Text("Ссылка подписки, URI, Base64 или JSON")
-                } footer: {
-                    Text("Поддерживаются Smart-маршруты iDrug, Xray JSON, VLESS/VMess/Trojan/Shadowsocks, Clash, sing-box, WireGuard и AmneziaWG.")
+                    .environment(\.locale, Locale(identifier: "ru"))
+                }
+                Section {
+                    QRImport(raw: $raw)
+                    Button("Выбрать файл", systemImage: "doc.badge.plus") { choosingFile = true }
                 }
 
                 if let link = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -328,14 +317,14 @@ struct Root: View {
                     }
                 }
             }
-            .navigationTitle("Импорт профиля")
+            .navigationTitle("Импорт")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Отмена") { importing = false }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Импорт") {
+                    Button("Добавить") {
                         let text = raw, allowed = partnerHWID
                         importing = false
                         client.run { try await client.install(text, partnerHWID: allowed) }
@@ -370,6 +359,15 @@ struct Root: View {
                 raw = fixture
             }
             #endif
+        }
+        .onChange(of: raw) { old, new in
+            guard partnerHWID else { return }
+            func origin(_ value: String) -> String? {
+                guard let url = URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      url.scheme?.lowercased() == "https", let host = url.host else { return nil }
+                return "\(host.lowercased()):\(url.port ?? 443)"
+            }
+            if origin(old) != origin(new) { partnerHWID = false }
         }
         .onDisappear {
             raw = ""

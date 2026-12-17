@@ -119,6 +119,26 @@ final class ExtendedTests: XCTestCase {
 }
 
 final class AndroidFixtures: XCTestCase {
+    func testDeviceSmartPipeline() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let directory = env["IOS_SMART_OUTPUT"], let geo = env["IOS_SMART_GEO"],
+              let path = env["IOS_MIXED_FIXTURE"] else { throw XCTSkip("Device fixtures not provided") }
+        let items = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: path)))
+        let tables = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: geo)))
+        let envelope: ObjectMap = ["profiles": items, "type": "idrug-full-profiles", "version": 1, "resources": tables]
+        let parsed = try Server.parseBundle(JSONSerialization.data(withJSONObject: envelope))
+        let smart = parsed.servers.filter { $0.name.contains("🧠") }
+        XCTAssertEqual(smart.count, 6)
+        for (index, item) in smart.enumerated() {
+            let data = try item.preparedConfig(dns: "1.1.1.1", resources: parsed.resources)
+            let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? ObjectMap)
+            if doc["observatory"] != nil || doc["burstObservatory"] != nil {
+                XCTAssertNotNil(doc["stats"])
+            }
+            try data.write(to: URL(fileURLWithPath: directory).appendingPathComponent("smart-\(index).json"))
+        }
+    }
+
     func testMixedDelivery() throws {
         let path = ProcessInfo.processInfo.environment["IOS_MIXED_FIXTURE"]
         let url = path.map { URL(fileURLWithPath: $0) } ?? Bundle(for: Self.self).url(forResource: "mixed", withExtension: "json")

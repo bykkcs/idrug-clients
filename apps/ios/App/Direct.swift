@@ -27,6 +27,10 @@ extension Server {
     }
 
     static func clampMobileObservatory(_ doc: inout ObjectMap) {
+        // Apply on launch too, including profiles saved before 1.1.
+        if doc["observatory"] != nil || doc["burstObservatory"] != nil {
+            if doc["stats"] == nil { doc["stats"] = ObjectMap() }
+        }
         if var obs = doc["observatory"] as? ObjectMap {
             obs["enableConcurrency"] = false
             obs["probeInterval"] = clampedInterval(obs["probeInterval"] as? String, minimumSeconds: 180)
@@ -157,7 +161,9 @@ extension Server {
         // Wire internal Xray DNS outbound for Smart profiles so split Russian/Foreign DNS works without leaks.
         if var dnsObj = doc["dns"] as? ObjectMap {
             let existingDnsTag = outs.first(where: { ($0["protocol"] as? String) == "dns" })?["tag"] as? String
-            let dnsTag = existingDnsTag ?? "idrug-dns-out"
+            var dnsTag = existingDnsTag ?? "idrug-dns-out"
+            let tags = Set(outs.compactMap { $0["tag"] as? String })
+            while existingDnsTag == nil && tags.contains(dnsTag) { dnsTag += "-" }
             if existingDnsTag == nil {
                 outs.append([
                     "tag": dnsTag,
@@ -167,8 +173,16 @@ extension Server {
                 doc["outbounds"] = outs
             }
 
+            // Only a general DNS rule reachable from the packet inbound covers
+            // device queries. Leave scoped upstream rules and their order intact.
             let hasPort53Rule = rules.contains { r in
-                (r["outboundTag"] as? String) == dnsTag && (r["port"] as? String) == "53"
+                let ports = r["port"] as? String ?? (r["port"] as? Int).map { String($0) }
+                let networks = Set((r["network"] as? String ?? "tcp,udp").split(separator: ","))
+                let inputs = r["inboundTag"] as? [String] ?? []
+                return ports == "53" && networks.contains("tcp") && networks.contains("udp")
+                    && (inputs.isEmpty || inputs.contains("packet"))
+                    && r["ip"] == nil && r["domain"] == nil
+                    && (r["outboundTag"] != nil || r["balancerTag"] != nil)
             }
             if !hasPort53Rule {
                 let hijack: ObjectMap = [
@@ -182,11 +196,12 @@ extension Server {
             }
 
             // Guarantee an unscoped encrypted fallback DNS server so general domains never leak to scoped servers[0].
-            if var servers = dnsObj["servers"] as? [Any], !servers.isEmpty {
+            do {
+                var servers = dnsObj["servers"] as? [Any] ?? []
                 let hasUnscoped = servers.contains { entry in
                     if entry is String { return true }
                     if let map = entry as? ObjectMap {
-                        return (map["domains"] as? [String] ?? []).isEmpty
+                        return map["skipFallback"] as? Bool != true && (map["domains"] as? [String] ?? []).isEmpty
                     }
                     return false
                 }

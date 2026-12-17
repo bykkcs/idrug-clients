@@ -216,7 +216,7 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
         let tags = Set((src["inbounds"] as? [ObjectMap] ?? []).compactMap { $0["tag"] as? String })
         for i in rules.indices {
             if let original = rules[i]["inboundTag"] as? [String] {
-                rules[i]["inboundTag"] = Array(Set(original.map { tags.contains($0) ? "packet" : $0 }))
+                rules[i]["inboundTag"] = Array(Set(original.map { tags.contains($0) ? "packet" : $0 })).sorted()
             }
         }
         routing["rules"] = rules
@@ -250,7 +250,7 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
         if !routing.isEmpty && (!rules.isEmpty || !(routing["balancers"] as? [Any] ?? []).isEmpty) {
             doc["routing"] = routing
         }
-        for key in ["observatory", "burstObservatory", "dns", "policy", "fakedns"] {
+        for key in ["observatory", "burstObservatory", "dns", "policy", "fakedns", "stats"] {
             if let val = src[key] { doc[key] = val }
         }
 

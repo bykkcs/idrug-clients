@@ -137,7 +137,7 @@ struct SupportChat: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .background(
-                        mine ? AnyShapeStyle(Color.blue.gradient) : AnyShapeStyle(Color(uiColor: .secondarySystemGroupedBackground)),
+                        mine ? AnyShapeStyle(Color.drugForest.gradient) : AnyShapeStyle(Color(uiColor: .secondarySystemGroupedBackground)),
                         in: RoundedRectangle(cornerRadius: 18, style: .continuous)
                     )
             }

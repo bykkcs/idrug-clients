@@ -2,16 +2,20 @@ import SwiftUI
 import UIKit
 
 extension Color {
-    static let drugMint = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.39, green: 0.94, blue: 0.61, alpha: 1)
-            : UIColor(red: 0.01, green: 0.44, blue: 0.29, alpha: 1)
-    })
-    static let drugOcean = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.18, green: 0.83, blue: 0.96, alpha: 1)
-            : UIColor(red: 0, green: 0.39, blue: 0.53, alpha: 1)
-    })
+    // Sampled from the top, center and base of the brand cloud.
+    private static func leaf(_ original: Int, light: Int) -> Color {
+        Color(uiColor: UIColor { traits in
+            let rgb = traits.userInterfaceStyle == .dark ? original : light
+            return UIColor(red: CGFloat((rgb >> 16) & 255) / 255,
+                           green: CGFloat((rgb >> 8) & 255) / 255,
+                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
+        })
+    }
+
+    static let drugLime = leaf(0x89D27A, light: 0x346E27)
+    static let drugLeaf = leaf(0x77C985, light: 0x236D39)
+    static let drugMint = leaf(0x62BE91, light: 0x166844)
+    static let drugForest = Color(red: 0.09, green: 0.39, blue: 0.23)
 }
 
 /// Native iOS 26 Liquid Glass helpers with graceful iOS 17–18 system material fallbacks.
@@ -36,7 +40,7 @@ extension View {
     @ViewBuilder func liquidGlassOrb(tint: Color, active: Bool) -> some View {
         if #available(iOS 26, *) {
             self.glassEffect(
-                .regular.tint(tint.opacity(active ? 0.38 : 0.12)).interactive(),
+                .regular.tint(tint.opacity(active ? 0.44 : 0.19)).interactive(),
                 in: .circle
             )
         } else {
@@ -86,9 +90,9 @@ extension View {
 
     @ViewBuilder func glassPrimaryButton() -> some View {
         if #available(iOS 26, *) {
-            self.buttonStyle(.glassProminent)
+            self.buttonStyle(.glassProminent).tint(Color.drugForest).foregroundStyle(.white)
         } else {
-            self.buttonStyle(.borderedProminent)
+            self.buttonStyle(.borderedProminent).tint(Color.drugForest)
         }
     }
 
@@ -162,7 +166,7 @@ struct SessionMetrics: View {
             HStack(spacing: 14) { values }
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 16).padding(.vertical, 10)
-                .liquidGlassCapsule(tint: .green)
+                .liquidGlassCapsule(tint: .drugLeaf)
             VStack(alignment: .leading, spacing: 10) { values }
                 .padding(16).liquidGlassBar()
         }

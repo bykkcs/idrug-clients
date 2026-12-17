@@ -90,6 +90,34 @@ func TestMobileUDP(t *testing.T) {
 	}
 }
 
+func TestMobileSwiftProfiles(t *testing.T) {
+	dir := os.Getenv("IOS_SMART_OUTPUT")
+	if dir == "" {
+		t.Skip("requires Swift fixtures")
+	}
+	defer idrugpath.Physical.Set(true)
+	for i := 0; i < 6; i++ {
+		data, err := os.ReadFile(fmt.Sprintf("%s/smart-%d.json", dir, i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		idrugpath.Physical.Set(false)
+		x, err := mobilejson.Start(data)
+		if err != nil {
+			t.Fatalf("Swift profile %d: %v", i, err)
+		}
+		p := tun.Active.Load()
+		if p == nil {
+			_ = x.Close()
+			t.Fatal("no active packet port")
+		}
+		_ = p.Close()
+		_ = x.Close()
+		debug.FreeOSMemory()
+		t.Logf("Swift smart-%d started and stopped", i)
+	}
+}
+
 func TestMobileSmartMemoryBudget(t *testing.T) {
 	mixedPath := os.Getenv("IOS_MIXED_FIXTURE")
 	routingGzPath := os.Getenv("IOS_ROUTING_GZ")

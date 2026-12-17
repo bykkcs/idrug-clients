@@ -186,7 +186,7 @@ extension Root {
     private var connectionHero: some View {
         let connected = client.status == .connected
         let transitioning = client.vpnBusy || (!client.inactive && !connected)
-        let statusTint: Color = connected ? .drugMint : transitioning ? .orange : .drugOcean
+        let statusTint: Color = connected ? .drugLime : transitioning ? .drugMint : .drugLeaf
         let actionTitle: String = {
             if client.current == nil && client.inactive { return "Добавить профиль" }
             if client.inactive { return "Подключить" }
@@ -204,7 +204,7 @@ extension Root {
                         .contentTransition(.opacity)
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(connected ? Color.drugMint : transitioning ? Color.orange : Color.secondary)
+                .foregroundStyle(connected ? Color.drugLime : transitioning ? Color.drugMint : Color.secondary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
                 .liquidGlassCapsule(tint: connected ? .drugMint : nil)
@@ -222,11 +222,17 @@ extension Root {
                     ZStack {
                         if transitioning {
                             ProgressView()
-                                .controlSize(.large)
+                                 .controlSize(.large)
+                                .tint(Color.drugMint)
+                                .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.90)))
                         } else {
                             Image(systemName: "power")
                                 .font(.system(size: 46, weight: .semibold, design: .rounded))
-                                .foregroundStyle(connected ? Color.drugMint : Color.drugOcean)
+                                .foregroundStyle(LinearGradient(
+                                    colors: connected ? [Color.drugLime, .drugLeaf] : [Color.drugLeaf, .drugMint],
+                                    startPoint: .topLeading, endPoint: .bottomTrailing))
+                                .rotationEffect(.degrees(reduceMotion || connected ? 0 : -8))
+                                .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.84)))
                                 .contentTransition(.symbolEffect(.replace))
                         }
                     }
@@ -234,7 +240,7 @@ extension Root {
                     .contentShape(Circle())
                     .liquidGlassOrb(tint: statusTint, active: connected)
                     .scaleEffect(reduceMotion || !transitioning ? 1 : 0.94)
-                    .animation(reduceMotion ? nil : .spring(duration: 0.36, bounce: 0.24), value: transitioning)
+                    .animation(reduceMotion ? nil : .spring(duration: 0.48, bounce: 0.10), value: transitioning)
                 }
                 .buttonStyle(.plain)
                 .disabled(client.vpnBusy || client.status == .disconnecting)
@@ -255,10 +261,10 @@ extension Root {
                                 Label("Smart", systemImage: "sparkles")
                                     .labelStyle(.titleAndIcon)
                                     .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.indigo)
+                                    .foregroundStyle(Color.drugMint)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
-                                    .background(Color.indigo.opacity(0.12), in: Capsule())
+                                    .background(Color.drugMint.opacity(0.12), in: Capsule())
                             }
                         }
                     }
@@ -272,6 +278,7 @@ extension Root {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 14)
             .animation(motion, value: client.status)
+            .animation(motion, value: client.vpnBusy)
         }
     }
 
@@ -283,7 +290,7 @@ extension Root {
                 Image(systemName: "network.badge.shield.half.filled")
                     .font(.system(size: 40))
                     .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(Color.drugOcean)
+                    .foregroundStyle(Color.drugLeaf)
 
                 VStack(spacing: 4) {
                     Text("Добавьте локации VPN")
@@ -449,9 +456,10 @@ extension Root {
             HStack(spacing: 12) {
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                     .contentTransition(.symbolEffect(.replace))
+                    .scaleEffect(reduceMotion || !selected ? 1 : 1.08)
                     .animation(motion, value: selected)
                     .font(.title3)
-                    .foregroundStyle(connectedHere ? Color.drugMint : selected ? Color.drugOcean : Color.secondary.opacity(0.35))
+                    .foregroundStyle(connectedHere ? Color.drugMint : selected ? Color.drugLeaf : Color.secondary.opacity(0.35))
                     .symbolRenderingMode(.hierarchical)
                     .accessibilityHidden(true)
 
@@ -473,7 +481,7 @@ extension Root {
                         if item.isSmart {
                             Text("Smart")
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.indigo)
+                                .foregroundStyle(Color.drugMint)
                             Text("·").foregroundStyle(.tertiary)
                         }
                         Text(item.family)
@@ -522,7 +530,7 @@ extension Root {
             } label: {
                 Label("Пинг", systemImage: "speedometer")
             }
-            .tint(.drugOcean)
+            .tint(.drugLeaf)
         }
         .contextMenu {
             Button {

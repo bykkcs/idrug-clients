@@ -49,11 +49,11 @@ extension Root {
                             Image(systemName: "person.crop.circle.fill")
                                 .resizable()
                                 .symbolRenderingMode(.hierarchical)
-                                .foregroundStyle(.blue)
+                                .foregroundStyle(Color.drugMint)
                         }
                     } else {
                         ZStack {
-                            Circle().fill(Color.blue.gradient)
+                            Circle().fill(Color.drugForest.gradient)
                             Text(String((client.account.isEmpty ? "I" : client.account).prefix(1)).uppercased())
                                 .font(.system(size: 34, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.white)
@@ -84,7 +84,7 @@ extension Root {
     @ViewBuilder private var statusBadge: some View {
         let active = client.subscriptionStatus == "active"
         let expired = client.subscriptionStatus == "expired"
-        let color: Color = active ? .green : expired ? .orange : .secondary
+        let color: Color = active ? .drugLime : expired ? .orange : .secondary
         let title = active ? "Подписка активна" : expired ? "Подписка истекла" : "Статус подписки"
         HStack(spacing: 5) {
             Image(systemName: active ? "checkmark.seal.fill" : expired ? "clock.badge.exclamationmark" : "person.badge.shield.checkmark")
@@ -106,7 +106,7 @@ extension Root {
                 LabeledContent {
                     Text(String(client.expiry.prefix(10))).monospacedDigit()
                 } label: {
-                    SettingsLabel(title: "Действует до", symbol: "calendar", color: .green)
+                    SettingsLabel(title: "Действует до", symbol: "calendar", color: .drugLime)
                 }
             }
 
@@ -114,7 +114,7 @@ extension Root {
                 showDevices = true
             } label: {
                 HStack {
-                    SettingsLabel(title: "Мои устройства", symbol: "laptopcomputer.and.iphone", color: .blue)
+                    SettingsLabel(title: "Мои устройства", symbol: "laptopcomputer.and.iphone", color: .drugMint)
                     Spacer()
                     Text(deviceSummary)
                         .foregroundStyle(.secondary)
@@ -129,7 +129,7 @@ extension Root {
                 Button {
                     client.run { try await client.restoreSubscription() }
                 } label: {
-                    SettingsLabel(title: "Загрузить локации на iPhone", symbol: "arrow.down.circle.fill", color: .teal)
+                    SettingsLabel(title: "Загрузить локации на iPhone", symbol: "arrow.down.circle.fill", color: .drugMint)
                 }
             }
         }
@@ -166,7 +166,7 @@ extension Root {
             NavigationLink {
                 Benefits(client: client, initialDuration: duration)
             } label: {
-                SettingsLabel(title: "Продление, промокод и семья", symbol: "creditcard.fill", color: .indigo)
+                SettingsLabel(title: "Продление, промокод и семья", symbol: "creditcard.fill", color: .drugMint)
             }
         }
     }
@@ -176,7 +176,7 @@ extension Root {
             Button {
                 showSupport = true
             } label: {
-                SettingsLabel(title: "Написать в поддержку", symbol: "bubble.left.and.bubble.right.fill", color: .blue)
+                SettingsLabel(title: "Написать в поддержку", symbol: "bubble.left.and.bubble.right.fill", color: .drugMint)
             }
         }
     }
@@ -187,7 +187,7 @@ extension Root {
                 Image(systemName: "person.crop.circle.badge.checkmark")
                     .font(.system(size: 48))
                     .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(Color.drugMint)
 
                 VStack(spacing: 5) {
                     Text("Аккаунт iDrug")
@@ -304,7 +304,7 @@ extension Root {
         return HStack(spacing: 12) {
             Image(systemName: deviceSymbol(for: osName))
                 .font(.title3)
-                .foregroundStyle(.blue)
+                .foregroundStyle(Color.drugMint)
                 .frame(width: 28)
 
             VStack(alignment: .leading, spacing: 2) {

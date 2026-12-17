@@ -8,7 +8,7 @@ permissions:
 jobs:
   subscriptions:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Run shared Swift subscription tests
@@ -33,12 +33,12 @@ jobs:
               .testTarget(name: "Subscriptions", dependencies: [.product(name: "Crypto", package: "swift-crypto")])
           ])
           EOF
+          export IOS_SMART_OUTPUT="$RUNNER_TEMP/smart"
+          export IOS_SMART_GEO="$RUNNER_TEMP/routing.json"
+          mkdir -p "$IOS_SMART_OUTPUT"
+          gzip -dc "$GITHUB_WORKSPACE/apps/android/ui/src/main/resources/idrug/incy-routing.json.gz" > "$IOS_SMART_GEO"
+          echo "IOS_SMART_OUTPUT=$IOS_SMART_OUTPUT" >> "$GITHUB_ENV"
           swift test -q
-  portable:
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - run: swiftc -frontend -parse apps/ios/{App,PacketTunnel,Tests,UITests,Shared,LiveVPN}/*.swift
       - uses: actions/setup-go@v6
         with:
@@ -82,4 +82,4 @@ jobs:
           cp "$repo/tools/ios-tests/packet_test.go" proxy/tun/
           export IOS_MIXED_FIXTURE="$repo/apps/android/ui/src/test/resources/full-profile/mixed.json"
           export IOS_ROUTING_GZ="$repo/apps/android/ui/src/main/resources/idrug/incy-routing.json.gz"
-          go test -timeout 60s -v ./proxy/tun -run '^TestMobile'
+          go test -timeout 120s -v ./proxy/tun -run '^TestMobile'

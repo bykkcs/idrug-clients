@@ -7,7 +7,7 @@ import WidgetKit
         ActivityConfiguration(for: VPNActivity.self) { context in
             HStack(spacing: 12) {
                 Image(systemName: context.isStale ? "shield" : "checkmark.shield.fill")
-                    .font(.title).foregroundStyle(context.isStale ? Color.secondary : .green)
+                    .font(.title).foregroundStyle(context.isStale ? Color.secondary : Color(red: 137.0 / 255, green: 210.0 / 255, blue: 122.0 / 255))
                 VStack(alignment: .leading) {
                     Text("iDrug Connections").font(.headline)
                     Text(context.isStale ? "Откройте для проверки VPN" : "VPN подключён")
@@ -31,11 +31,11 @@ import WidgetKit
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     Text(context.isStale ? "Откройте для проверки VPN" : "VPN подключён")
-                        .foregroundStyle(context.isStale ? Color.secondary : .green)
+                        .foregroundStyle(context.isStale ? Color.secondary : Color(red: 137.0 / 255, green: 210.0 / 255, blue: 122.0 / 255))
                 }
             } compactLeading: {
                 Image(systemName: context.isStale ? "shield" : "checkmark.shield.fill")
-                    .foregroundStyle(context.isStale ? Color.secondary : .green)
+                    .foregroundStyle(context.isStale ? Color.secondary : Color(red: 137.0 / 255, green: 210.0 / 255, blue: 122.0 / 255))
             } compactTrailing: {
                 if context.isStale {
                     Text("VPN")

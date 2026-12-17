@@ -95,7 +95,7 @@ struct Root: View {
     @State var testing = false
     @State var latencyTask: Task<Void, Never>?
 
-    var motion: Animation? { reduceMotion ? nil : .smooth(duration: 0.28) }
+    var motion: Animation? { reduceMotion ? nil : .smooth(duration: 0.42) }
     var cannotEditLocations: Bool { client.busy || client.vpnBusy || !client.inactive }
 
     var body: some View {
@@ -113,7 +113,7 @@ struct Root: View {
                 .tag(SectionTab.settings)
         }
         .adaptiveTabMinimize()
-        .tint(Color.drugOcean)
+        .tint(Color.drugLeaf)
         .sensoryFeedback(.selection, trigger: tab)
         .task {
             await client.restoreVPN()
@@ -184,6 +184,7 @@ struct Root: View {
         } label: {
             Label("Поддержка", systemImage: "bubble.left.and.bubble.right")
         }
+        .tint(Color.drugMint)
         .accessibilityIdentifier("tab.support")
     }
 
@@ -364,7 +365,7 @@ struct Root: View {
                     Text("Светлое").tag(1)
                     Text("Тёмное").tag(2)
                 } label: {
-                    SettingsLabel(title: "Тема", symbol: "circle.lefthalf.filled", color: .indigo)
+                    SettingsLabel(title: "Тема", symbol: "circle.lefthalf.filled", color: .drugMint)
                 }
             }
 
@@ -372,10 +373,10 @@ struct Root: View {
                 NavigationLink {
                     SiteSettings()
                 } label: {
-                    SettingsLabel(title: "Маршруты сайтов", symbol: "globe", color: .indigo)
+                    SettingsLabel(title: "Маршруты сайтов", symbol: "globe", color: .drugMint)
                 }
                 Toggle(isOn: $liveVPN) {
-                    SettingsLabel(title: "Live Activity для VPN", symbol: "livephoto", color: .blue)
+                    SettingsLabel(title: "Live Activity для VPN", symbol: "livephoto", color: .drugLeaf)
                 }
                 Menu {
                     Button("Cloudflare · 1.1.1.1") { dns = "1.1.1.1" }
@@ -383,7 +384,7 @@ struct Root: View {
                     Button("Quad9 · 9.9.9.9") { dns = "9.9.9.9" }
                 } label: {
                     HStack {
-                        SettingsLabel(title: "Быстрый выбор DNS", symbol: "network", color: .blue)
+                        SettingsLabel(title: "Быстрый выбор DNS", symbol: "network", color: .drugLeaf)
                         Spacer()
                         Text(dnsPresetName).foregroundStyle(.secondary)
                     }
@@ -400,7 +401,7 @@ struct Root: View {
                 }
 
                 Toggle(isOn: $killSwitch) {
-                    SettingsLabel(title: "Строгий туннель (Kill Switch)", symbol: "lock.shield.fill", color: .green)
+                    SettingsLabel(title: "Строгий туннель (Kill Switch)", symbol: "lock.shield.fill", color: .drugLime)
                 }
             } header: {
                 Text("Сеть и маршрутизация")
@@ -410,7 +411,7 @@ struct Root: View {
 
             Section {
                 Toggle(isOn: $autoUpdate) {
-                    SettingsLabel(title: "Автообновление", symbol: "arrow.triangle.2.circlepath", color: .teal)
+                    SettingsLabel(title: "Автообновление", symbol: "arrow.triangle.2.circlepath", color: .drugMint)
                 }
                 if autoUpdate {
                     Picker("Интервал", selection: $hours) {
@@ -430,7 +431,7 @@ struct Root: View {
                     Text("ID установки").tag(1)
                     Text("Отдельный ID для домена").tag(2)
                 } label: {
-                    SettingsLabel(title: "Режим HWID", symbol: "iphone", color: .purple)
+                    SettingsLabel(title: "Режим HWID", symbol: "iphone", color: .drugMint)
                 }
 
                 Toggle(isOn: $analytics) {
@@ -458,7 +459,7 @@ struct Root: View {
                 Button {
                     showSupport = true
                 } label: {
-                    SettingsLabel(title: "Чат с поддержкой", symbol: "bubble.left.and.bubble.right.fill", color: .blue)
+                    SettingsLabel(title: "Чат с поддержкой", symbol: "bubble.left.and.bubble.right.fill", color: .drugLeaf)
                 }
 
                 if client.status == .connected {
@@ -469,14 +470,14 @@ struct Root: View {
                     }
                 }
                 ShareLink(
-                    item: "iDrug Connections iOS 1.0.0 · Xray 26.10.21 · AmneziaWG 3.1.20260814 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)"
+                    item: "iDrug Connections iOS 1.1.0 · Xray 26.10.21 · AmneziaWG 3.1.20260814 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)"
                 ) {
                     SettingsLabel(title: "Поделиться диагностикой", symbol: "square.and.arrow.up", color: .gray)
                 }
             }
 
             Section("Ядро и версии") {
-                LabeledContent("Версия приложения", value: "1.0.0")
+                LabeledContent("Версия приложения", value: "1.1.0")
                 LabeledContent("Xray-core", value: "26.10.21")
                 LabeledContent("AmneziaWG", value: "3.1.20260814")
             }

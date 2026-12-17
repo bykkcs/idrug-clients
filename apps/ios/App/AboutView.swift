@@ -69,7 +69,6 @@ struct AboutView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .softScrollEdge()
         .navigationTitle("О приложении")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showLicense) {

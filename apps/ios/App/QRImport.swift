@@ -251,21 +251,15 @@ struct LiveQRScannerSheet: View {
         #endif
     }
 
-    @ViewBuilder private var cameraHintPill: some View {
-        let label = Text("Наведите камеру на QR-код подписки")
+    private var cameraHintPill: some View {
+        Text("Наведите камеру на QR-код подписки")
             .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.white)
+            .foregroundStyle(.primary)
+            .multilineTextAlignment(.center)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-        // Media-rich live camera feed: Apple HIG .clear glass with mandatory 35% dark dimming layer.
-        if #available(iOS 26, *) {
-            label
-                .background(Color.black.opacity(0.35), in: Capsule())
-                .glassEffect(.clear, in: .capsule)
-        } else {
-            label
-                .background(Color.black.opacity(0.60), in: Capsule())
-        }
+            .background(.regularMaterial, in: Capsule())
+            .padding(.horizontal)
     }
 }
 

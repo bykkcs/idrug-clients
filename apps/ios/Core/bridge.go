@@ -19,24 +19,24 @@ import (
 
 	"github.com/xtls/xray-core/common/idrugpath"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/mobilejson"
 	"github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/transport/internet/grpc"
-	"github.com/xtls/xray-core/transport/internet/hysteria"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 
-	// Client-only Xray modules (saves RAM & binary footprint inside 50 MiB iOS NE)
+	// Strictly client-only Xray modules for 50 MiB iOS PacketTunnel.
+	// Excluded on purpose: infra/conf (host app only), all server inbounds,
+	// proxy/wireguard (duplicate — AmneziaWG handles WG/AWG), fakedns, burst,
+	// hysteria/quic-go server stacks, kcp, finalmask, lua, commander, reverse.
 	_ "github.com/xtls/xray-core/app/dispatcher"
 	_ "github.com/xtls/xray-core/app/dns"
-	_ "github.com/xtls/xray-core/app/dns/fakedns"
 	_ "github.com/xtls/xray-core/app/log"
 	_ "github.com/xtls/xray-core/app/observatory"
-	_ "github.com/xtls/xray-core/app/observatory/burst"
 	_ "github.com/xtls/xray-core/app/policy"
 	_ "github.com/xtls/xray-core/app/proxyman/inbound"
 	_ "github.com/xtls/xray-core/app/proxyman/outbound"
 	_ "github.com/xtls/xray-core/app/router"
 	_ "github.com/xtls/xray-core/app/stats"
-	"github.com/xtls/xray-core/mobilejson"
 	_ "github.com/xtls/xray-core/proxy/blackhole"
 	_ "github.com/xtls/xray-core/proxy/dns"
 	_ "github.com/xtls/xray-core/proxy/freedom"
@@ -47,7 +47,6 @@ import (
 	_ "github.com/xtls/xray-core/proxy/trojan"
 	_ "github.com/xtls/xray-core/proxy/vless/outbound"
 	_ "github.com/xtls/xray-core/proxy/vmess/outbound"
-	_ "github.com/xtls/xray-core/proxy/wireguard"
 	_ "github.com/xtls/xray-core/transport/internet/headers/http"
 	_ "github.com/xtls/xray-core/transport/internet/headers/noop"
 	_ "github.com/xtls/xray-core/transport/internet/httpupgrade"
@@ -70,12 +69,15 @@ var (
 	startGen     atomic.Uint64
 )
 
-const normalGoBudget = 16 << 20
+const (
+	normalGoBudget   = 9 << 20
+	pressureGoBudget = 6 << 20
+)
 
 func init() {
 	netAvailable.Store(true)
 	runtime.GOMAXPROCS(1)
-	debug.SetGCPercent(25)
+	debug.SetGCPercent(15)
 	debug.SetMemoryLimit(normalGoBudget)
 }
 
@@ -83,68 +85,25 @@ func init() {
 func DrugMemoryPressure(active C.int) {
 	if active == 0 {
 		debug.SetMemoryLimit(normalGoBudget)
+		appendDiag("pressure off (budget=9MiB)")
 		return
 	}
-	// The Go target is soft and excludes Swift, packetFlow and other native allocations.
-	debug.SetMemoryLimit(12 << 20)
+	// The Go target is soft and excludes Swift, packetFlow and Mach dirty pages.
+	debug.SetMemoryLimit(pressureGoBudget)
 	debug.FreeOSMemory()
+	recordMemoryHeartbeat(true)
 }
 
 func updatePhysicalGate() {
 	idrugpath.Physical.Set(netAvailable.Load() && !devSleeping.Load())
 }
 
-//export DrugCompilePackage
-func DrugCompilePackage(cfg unsafe.Pointer, cn C.int, res unsafe.Pointer, rn C.int, size *C.int) unsafe.Pointer {
-	clearLastError()
-	if cfg == nil || cn <= 0 || res == nil || rn <= 0 || size == nil {
-		setLastErrorText("invalid compile package arguments")
-		return nil
-	}
-	defer debug.FreeOSMemory()
-	payload, err := mobilejson.CompilePackage(
-		unsafe.Slice((*byte)(cfg), int(cn)),
-		unsafe.Slice((*byte)(res), int(rn)),
-	)
-	if err != nil {
-		setLastError(err)
-		appendDiag("compilePackage failed: " + err.Error())
-		return nil
-	}
-	if len(payload) == 0 || len(payload) > 16<<20 {
-		setLastErrorText(fmt.Sprintf("compiled package size out of range: %d", len(payload)))
-		return nil
-	}
-	*size = C.int(len(payload))
-	return C.CBytes(payload)
-}
-
-//export DrugCompile
-func DrugCompile(data unsafe.Pointer, n C.int, size *C.int) unsafe.Pointer {
-	clearLastError()
-	if data == nil || n <= 0 || size == nil {
-		setLastErrorText("invalid compile arguments")
-		return nil
-	}
-	defer debug.FreeOSMemory()
-	payload, err := mobilejson.Compile(unsafe.Slice((*byte)(data), int(n)))
-	if err != nil {
-		setLastError(err)
-		appendDiag("compile failed: " + err.Error())
-		return nil
-	}
-	if len(payload) == 0 || len(payload) > 32<<20 {
-		setLastErrorText(fmt.Sprintf("compiled config size out of range: %d", len(payload)))
-		return nil
-	}
-	*size = C.int(len(payload))
-	return C.CBytes(payload)
-}
-
 func payloadFormatTag(raw []byte) string {
 	switch {
+	case bytes.HasPrefix(raw, []byte("iDrugPkg2\x00")):
+		return "pkg2"
 	case bytes.HasPrefix(raw, []byte("iDrugPkg1\x00")):
-		return "pkg"
+		return "pkg1"
 	case bytes.HasPrefix(raw, []byte("iDrugPB1\x00")):
 		return "pb"
 	default:
@@ -191,21 +150,25 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 		appendDiag("start aborted: already active or superseded")
 		return -1
 	}
-	// Reset process-global path/sleep gates on every fresh start inside a warm NE process.
+	// Reset process-global path/sleep gates and counters on every fresh start inside a warm NE process.
 	netAvailable.Store(true)
 	devSleeping.Store(false)
 	updatePhysicalGate()
+	resetIPCStats()
+	startIPCServers()
 
 	if pw != nil {
 		err := startPreparedWire(pw)
 		raw = nil
 		if err != nil {
+			stopIPCServers()
 			idrugpath.Physical.Set(false)
 			setLastError(err)
 			appendDiag("wire start failed: " + err.Error())
 			return -2
 		}
-		appendDiag(fmt.Sprintf("wire started (mtu=%d)", pw.mtu))
+		cur, _, peak := readProcessMemory()
+		appendDiag(fmt.Sprintf("wire started (mtu=%d phys=%.1fM peak=%.1fM)", pw.mtu, float64(cur)/1e6, float64(peak)/1e6))
 		return 0
 	}
 
@@ -217,6 +180,7 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 		}
 		setLastError(err)
 		appendDiag(fmt.Sprintf("xray start failed (%s %dKiB): %v", kind, rawLen/1024, err))
+		stopIPCServers()
 		idrugpath.Physical.Set(false)
 		if p := tun.Active.Load(); p != nil {
 			_ = p.Close()
@@ -225,7 +189,6 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 			_ = x.Close()
 		}
 		grpc.CloseRuntimeDialers()
-		hysteria.CloseRuntimeDialers()
 		splithttp.CloseRuntimeDialers()
 		mobilejson.ClearCompactGeo()
 		debug.FreeOSMemory()
@@ -233,10 +196,12 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 	}
 	instance = x
 	debug.FreeOSMemory()
+	cur, _, peak := readProcessMemory()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	appendDiag(fmt.Sprintf("xray started (%s %dKiB heap=%.1fMiB inuse=%.1fMiB g=%d)",
-		kind, rawLen/1024, float64(ms.HeapAlloc)/1048576, float64(ms.HeapInuse)/1048576, runtime.NumGoroutine()))
+	appendDiag(fmt.Sprintf("xray started (%s %dKiB phys=%.1fM peak=%.1fM heap=%.1fM inuse=%.1fM g=%d)",
+		kind, rawLen/1024, float64(cur)/1e6, float64(peak)/1e6,
+		float64(ms.HeapAlloc)/1048576, float64(ms.HeapInuse)/1048576, runtime.NumGoroutine()))
 	return 0
 }
 
@@ -245,6 +210,7 @@ func DrugStop() {
 	lifecycle.Lock()
 	defer lifecycle.Unlock()
 	invalidateStarts()
+	stopIPCServers()
 
 	mu.Lock()
 	idrugpath.Physical.Set(false)
@@ -265,7 +231,6 @@ func DrugStop() {
 	if x != nil {
 		_ = x.Close()
 		grpc.CloseRuntimeDialers()
-		hysteria.CloseRuntimeDialers()
 		splithttp.CloseRuntimeDialers()
 	}
 	mobilejson.ClearCompactGeo()
@@ -287,17 +252,19 @@ func DrugNetworkChanged(available C.int) {
 	if isUp && !devSleeping.Load() {
 		idrugpath.Physical.Set(true)
 	}
+	mu.Lock()
+	hasXray := instance != nil
+	mu.Unlock()
+	if hasXray {
+		// Physical path changed: half-open H2/REALITY sockets cannot drain cleanly,
+		// so CloseRuntimeDialers immediately reclaims old connections + framer buffers.
+		splithttp.CloseRuntimeDialers()
+		grpc.CloseRuntimeDialers()
+	}
 	if isUp {
-		mu.Lock()
-		hasXray := instance != nil
-		mu.Unlock()
-		if hasXray {
-			splithttp.RetireRuntimeDialers()
-			grpc.RetireRuntimeDialers()
-			hysteria.CloseRuntimeDialers()
-		}
 		rebindWire()
 	}
+	debug.FreeOSMemory()
 }
 
 //export DrugSetSleep
@@ -310,14 +277,21 @@ func DrugSetSleep(sleeping C.int) {
 		appendDiag("wake")
 	}
 	updatePhysicalGate()
-	if !asleep && netAvailable.Load() {
-		mu.Lock()
-		hasXray := instance != nil
-		mu.Unlock()
+	mu.Lock()
+	hasXray := instance != nil
+	mu.Unlock()
+	if asleep {
 		if hasXray {
 			splithttp.RetireRuntimeDialers()
 			grpc.RetireRuntimeDialers()
-			hysteria.CloseRuntimeDialers()
+		}
+		debug.FreeOSMemory()
+		return
+	}
+	if netAvailable.Load() {
+		if hasXray {
+			splithttp.RetireRuntimeDialers()
+			grpc.RetireRuntimeDialers()
 		}
 		rebindWire()
 	}
@@ -336,6 +310,7 @@ func DrugFeed(data unsafe.Pointer, n C.int) C.int {
 	if err != nil {
 		return -1
 	}
+	ipcSent.Add(uint64(n))
 	return n
 }
 
@@ -349,6 +324,9 @@ func DrugRead(data unsafe.Pointer, n C.int) C.int {
 	if err == io.EOF {
 		return -1
 	}
+	if len(v) > 0 {
+		ipcRecv.Add(uint64(len(v)))
+	}
 	return C.int(len(v))
 }
 
@@ -360,31 +338,18 @@ func DrugReadBatch(data unsafe.Pointer, capBytes C.int, sizes *C.uint16_t, maxPa
 	}
 	dst := unsafe.Slice((*byte)(data), int(capBytes))
 	lens := unsafe.Slice((*uint16)(unsafe.Pointer(sizes)), int(maxPackets))
-	return C.int(p.ReadBatch(dst, lens))
+	count := p.ReadBatch(dst, lens)
+	if count > 0 {
+		var total uint64
+		for i := 0; i < count; i++ {
+			total += uint64(lens[i])
+		}
+		ipcRecv.Add(total)
+	}
+	return C.int(count)
 }
 
 func main() {}
-
-//export DrugGeoTables
-func DrugGeoTables(ip unsafe.Pointer, ni C.int, site unsafe.Pointer, ns C.int, size *C.int) unsafe.Pointer {
-	clearLastError()
-	if ip == nil || site == nil || size == nil || ni <= 0 || ns <= 0 {
-		setLastErrorText("invalid geo tables arguments")
-		return nil
-	}
-	defer debug.FreeOSMemory()
-	data, err := mobilejson.GeoTables(unsafe.Slice((*byte)(ip), int(ni)), unsafe.Slice((*byte)(site), int(ns)))
-	if err != nil {
-		setLastError(err)
-		return nil
-	}
-	if len(data) > 12<<20 {
-		setLastErrorText(fmt.Sprintf("geo tables size out of range: %d", len(data)))
-		return nil
-	}
-	*size = C.int(len(data))
-	return C.CBytes(data)
-}
 
 //export DrugLastError
 func DrugLastError(buf unsafe.Pointer, capBytes C.int) C.int {
@@ -422,5 +387,6 @@ func DrugRecentLogs(buf unsafe.Pointer, capBytes C.int) C.int {
 //export DrugClearLogs
 func DrugClearLogs() {
 	clearDiag()
+	clearTunnelEvents()
 	clearLastError()
 }

@@ -74,13 +74,16 @@ for path, old, new in [
 PY
 
 cp "$root/Core/compact_geo.go" common/geodata/idrug_compact.go
-cp "$root/Core/packet.go" proxy/tun/packet_ios.go
+cp "$root/Core/packet.go" proxy/tun/packet_mobile.go
 python3 "$root/Core/patch-retry.py"
 mkdir -p mobile mobilejson
 cp "$root/Core/mobilejson.go" mobilejson/
+cp "$root/Core/mobilejson_compile.go" mobilejson/
 cp "$root/Core/geotables.go" mobilejson/
 cp "$root/Core/bridge.go" mobile/main.go
+cp "$root/Core/bridge_app.go" mobile/compile_app.go
 cp "$root/Core/diag.go" mobile/diag.go
+cp "$root/Core/ipc.go" mobile/ipc.go
 cp "$root/Core/awg.go" mobile/awg.go
 go get github.com/amnezia-vpn/amneziawg-go/v3/device@v3.1.20260814
 export GOOS=ios GOARCH=arm64 CGO_ENABLED=1
@@ -93,6 +96,10 @@ for sdk in iphoneos iphonesimulator; do
   export CGO_CFLAGS="-isysroot $(xcrun --sdk "$sdk" --show-sdk-path) -target $target"
   export CGO_LDFLAGS="$CGO_CFLAGS"
   mkdir -p "../$sdk"
+  # Host app links libDrug.a (with infra/conf compiler for iDrugPkg2 & iDrugPB1).
   go build -trimpath -buildmode=c-archive -ldflags="-s -w" -o "../$sdk/libDrug.a" ./mobile
   lipo "../$sdk/libDrug.a" -verify_arch arm64
+  # PacketTunnel links libDrugTunnel.a (-tags tunnel: zero infra/conf, zero server inbounds).
+  go build -trimpath -tags tunnel -buildmode=c-archive -ldflags="-s -w" -o "../$sdk/libDrugTunnel.a" ./mobile
+  lipo "../$sdk/libDrugTunnel.a" -verify_arch arm64
 done

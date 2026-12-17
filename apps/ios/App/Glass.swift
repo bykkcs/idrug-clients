@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Brand Palette (Adaptive Dark/Light + High Contrast AAA)
+// MARK: - Brand Palette (adaptive light, dark and increased contrast)
 
 extension Color {
     private static func leaf(dark: Int, light: Int, darkHC: Int, lightHC: Int) -> Color {
@@ -38,171 +38,81 @@ enum StatusTone {
     }
 }
 
-// MARK: - Native iOS 26 Liquid Glass Container & Primitives (Apple HIG)
-// Rule 1: Floating chrome & primary interactive controls ONLY — never content rows or cards.
-// Rule 2: Zero glass-on-glass nesting and zero manual .stroke() over .glassEffect().
-// Rule 3: Every iOS 16–18 fallback adapts to Reduce Transparency & Increased Contrast.
-
-struct LiquidGlassGroup<Content: View>: View {
-    var spacing: CGFloat = 16
-    @ViewBuilder var content: () -> Content
-
-    var body: some View {
-        if #available(iOS 26, *) {
-            GlassEffectContainer(spacing: spacing) {
-                content()
-            }
-        } else {
-            content()
-        }
-    }
-}
-
-private struct LiquidGlassOrbModifier: ViewModifier {
-    let tint: Color
-    let active: Bool
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    func body(content: Content) -> some View {
-        if #available(iOS 26, *) {
-            content.glassEffect(
-                .regular.tint(tint.opacity(active ? 0.34 : 0.16)).interactive(),
-                in: .circle
-            )
-        } else if reduceTransparency {
-            content
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
-                .background(tint.opacity(active ? 0.24 : 0.10), in: Circle())
-                .overlay(
-                    Circle().strokeBorder(
-                        active ? tint : Color(uiColor: .separator),
-                        lineWidth: contrast == .increased ? 2 : 1.25
-                    )
-                )
-        } else {
-            content
-                .background(.ultraThinMaterial, in: Circle())
-                .background(tint.opacity(active ? 0.22 : 0.08), in: Circle())
-                .overlay(
-                    Circle().strokeBorder(
-                        active ? tint.opacity(contrast == .increased ? 0.85 : 0.45)
-                               : Color.primary.opacity(contrast == .increased ? 0.35 : 0.12),
-                        lineWidth: contrast == .increased ? 1.5 : 1
-                    )
-                )
-                .shadow(color: Color.black.opacity(0.08), radius: 14, y: 6)
-        }
-    }
-}
-
-private struct LiquidGlassBarModifier: ViewModifier {
-    let tint: Color?
-    let cornerRadius: CGFloat
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    func body(content: Content) -> some View {
-        if #available(iOS 26, *) {
-            if let tint {
-                content.glassEffect(.regular.tint(tint.opacity(0.16)), in: .rect(cornerRadius: cornerRadius))
-            } else {
-                content.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
-            }
-        } else if reduceTransparency {
-            content
-                .background(
-                    Color(uiColor: .secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(
-                            Color(uiColor: .separator),
-                            lineWidth: contrast == .increased ? 1.5 : 1
-                        )
-                )
-        } else {
-            content
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .background(
-                    (tint ?? .clear).opacity(0.10),
-                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(
-                            Color.primary.opacity(contrast == .increased ? 0.35 : 0.09),
-                            lineWidth: contrast == .increased ? 1 : 0.5
-                        )
-                )
-        }
-    }
-}
+// MARK: - System-provided chrome and controls
 
 extension View {
-    func liquidGlassOrb(tint: Color, active: Bool) -> some View {
-        modifier(LiquidGlassOrbModifier(tint: tint, active: active))
-    }
-
-    func liquidGlassBar(tint: Color? = nil, cornerRadius: CGFloat = 24) -> some View {
-        modifier(LiquidGlassBarModifier(tint: tint, cornerRadius: cornerRadius))
-    }
-
-    /// Floating chrome CTA buttons (use ONLY on clear/floating backgrounds, never inside opaque grouped cards).
-    @ViewBuilder func glassPrimaryButton() -> some View {
-        if #available(iOS 26, *) {
-            self.buttonStyle(.glassProminent).tint(Color.drugForest).foregroundStyle(.white)
+    /// Circular border shape on iOS 17+, capsule fallback on iOS 16 (renders circular on square labels).
+    @ViewBuilder func circularBorderShape() -> some View {
+        if #available(iOS 17, *) {
+            self.buttonBorderShape(.circle)
         } else {
-            self.buttonStyle(.borderedProminent).tint(Color.drugForest)
+            self.buttonBorderShape(.capsule)
         }
     }
 
-    @ViewBuilder func glassSecondaryButton() -> some View {
+    /// A native circular button for the main connection action. The system owns
+    /// the material, optical effects, press animation and accessibility variants.
+    @ViewBuilder func connectionButtonStyle(connected: Bool) -> some View {
+        if #available(iOS 26, *) {
+            if connected {
+                self.buttonStyle(.glassProminent)
+                    .tint(Color.drugForest)
+                    .buttonBorderShape(.circle)
+            } else {
+                self.buttonStyle(.glass)
+                    .tint(Color.drugLeaf)
+                    .buttonBorderShape(.circle)
+            }
+        } else {
+            // Previous OS versions use their own standard controls, not simulated glass.
+            if connected {
+                self.buttonStyle(.borderedProminent)
+                    .tint(Color.drugForest)
+                    .circularBorderShape()
+            } else {
+                self.buttonStyle(.bordered)
+                    .tint(Color.drugLeaf)
+                    .circularBorderShape()
+            }
+        }
+    }
+
+    /// The support affordance is navigation chrome, not a content card.
+    @ViewBuilder func supportButtonStyle() -> some View {
         if #available(iOS 26, *) {
             self.buttonStyle(.glass)
+                .buttonBorderShape(.circle)
         } else {
             self.buttonStyle(.bordered)
+                .circularBorderShape()
         }
     }
 
-    /// Content-layer CTA buttons (safe inside opaque `.insetGrouped` cards without violating HIG chrome rules).
+    /// A single glass surface for the chat input accessory. Its child controls
+    /// use normal content styles; they must never have a second glass effect.
+    @ViewBuilder func chatComposerSurface() -> some View {
+        if #available(iOS 26, *) {
+            self.glassEffect(.regular, in: .rect(cornerRadius: 24))
+        } else {
+            self.background(Color(uiColor: .secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        }
+    }
+
     func contentPrimaryButton() -> some View {
-        self.buttonStyle(.borderedProminent).tint(Color.drugForest)
+        self.buttonStyle(.borderedProminent)
+            .tint(Color.drugForest)
+            .controlSize(.large)
     }
 
     func contentSecondaryButton() -> some View {
         self.buttonStyle(.bordered)
     }
 
-    @ViewBuilder func adaptiveTabMinimize() -> some View {
+    /// No scroll-driven hiding: all four top-level destinations stay available.
+    @ViewBuilder func fixedTabBar() -> some View {
         if #available(iOS 26, *) {
-            // Keep the full native Liquid Glass Tab Bar intact without collapsing into a single left icon.
             self.tabBarMinimizeBehavior(.never)
-        } else {
-            self
-        }
-    }
-
-    @ViewBuilder func softScrollEdge() -> some View {
-        if #available(iOS 26, *) {
-            self.scrollEdgeEffectStyle(.soft, for: .all)
-        } else {
-            self
-        }
-    }
-
-    @ViewBuilder func glassMorphID<ID: Hashable & Sendable>(_ id: ID, in namespace: Namespace.ID) -> some View {
-        if #available(iOS 26, *) {
-            self.glassEffectID(id, in: namespace)
-        } else {
-            self
-        }
-    }
-
-    @ViewBuilder func glassMorphTransition(reduceMotion: Bool = false) -> some View {
-        if #available(iOS 26, *), !reduceMotion {
-            self.glassEffectTransition(.matchedGeometry)
         } else {
             self
         }
@@ -212,9 +122,7 @@ extension View {
         if #available(iOS 17, *) {
             self.sensoryFeedback(.selection, trigger: trigger)
         } else {
-            self.onChange(of: trigger) { _ in
-                UISelectionFeedbackGenerator().selectionChanged()
-            }
+            self
         }
     }
 
@@ -222,9 +130,7 @@ extension View {
         if #available(iOS 17, *) {
             self.sensoryFeedback(.impact(flexibility: .soft), trigger: trigger)
         } else {
-            self.onChange(of: trigger) { _ in
-                UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-            }
+            self
         }
     }
 
@@ -237,24 +143,40 @@ extension View {
     }
 }
 
+/// A single reusable, accessible action placed above the system tab bar via
+/// safeAreaInset on each root destination. No screen coordinates or tab-bar overlay.
+struct GlobalSupportButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "bubble.left.and.bubble.right")
+                .font(.title2)
+                .foregroundStyle(Color.drugLeaf)
+                .frame(minWidth: 44, minHeight: 44)
+        }
+        .supportButtonStyle()
+        .accessibilityLabel("Поддержка")
+        .accessibilityHint("Открывает чат с поддержкой")
+        .accessibilityIdentifier("tab.support")
+        .padding(.trailing, 16)
+        .padding(.bottom, 6)
+    }
+}
+
 // MARK: - iOS 16+ Native Empty State Helper
 
 struct EmptyStateView<Actions: View>: View {
     let title: String
     let systemImage: String
-    let description: String
-    @ViewBuilder var actions: () -> Actions
+    let description: String?
+    @ViewBuilder let actions: Actions
 
-    init(
-        _ title: String,
-        systemImage: String,
-        description: String,
-        @ViewBuilder actions: @escaping () -> Actions = { EmptyView() }
-    ) {
+    init(_ title: String, systemImage: String, description: String? = nil, @ViewBuilder actions: () -> Actions) {
         self.title = title
         self.systemImage = systemImage
         self.description = description
-        self.actions = actions
+        self.actions = actions()
     }
 
     var body: some View {
@@ -262,29 +184,37 @@ struct EmptyStateView<Actions: View>: View {
             ContentUnavailableView {
                 Label(title, systemImage: systemImage)
             } description: {
-                Text(description)
+                if let description { Text(description) }
             } actions: {
-                actions()
+                actions
             }
         } else {
             VStack(spacing: 12) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 40))
+                    .font(.system(size: 38))
                     .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
+                    .symbolRenderingMode(.hierarchical)
                 Text(title)
                     .font(.headline)
                     .multilineTextAlignment(.center)
-                Text(description)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                actions()
+                if let description {
+                    Text(description)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                actions
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 24)
             .padding(.horizontal, 16)
         }
+    }
+}
+
+extension EmptyStateView where Actions == EmptyView {
+    init(_ title: String, systemImage: String, description: String? = nil) {
+        self.init(title, systemImage: systemImage, description: description) { EmptyView() }
     }
 }
 
@@ -297,9 +227,9 @@ struct SettingsBadge: View {
     var body: some View {
         Image(systemName: symbol)
             .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(.white)
+            .foregroundStyle(color)
             .frame(width: 28, height: 28)
-            .background(color.gradient, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             .accessibilityHidden(true)
     }
 }
@@ -345,39 +275,33 @@ struct ContentBadgePill: View {
     }
 }
 
-// Do not invalidate the entire tab hierarchy on every traffic sample.
+/// Traffic counters live outside Client so periodic polling updates only this strip,
+/// rather than invalidating the root tab view and location list every two seconds.
 @MainActor final class SessionTraffic: ObservableObject {
-    @Published private(set) var labels: [String] = []
-    private var bytes: [UInt64] = []
+    @Published private(set) var labels = [String]()
+    private var bytes = [UInt64]()
 
-    func update(_ values: [UInt64]) {
-        guard bytes != values else { return }
-        bytes = values
-        let formatted = values.map { Self.formatBytes($0) }
-        if labels != formatted { labels = formatted }
+    func update(_ next: [UInt64]) {
+        guard bytes != next else { return }
+        bytes = next
+        labels = next.count == 2 ? next.map(Self.formatBytes) : []
     }
 
-    nonisolated static func formatBytes<T: BinaryInteger>(_ count: T) -> String {
-        if count == 0 { return "0 Б" }
-        var n = Double(count), i = 0
-        let units = ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"]
-        while n >= 1024 && i < units.count - 1 {
+    nonisolated static func formatBytes(_ value: UInt64) -> String {
+        let units = ["Б", "КБ", "МБ", "ГБ", "ТБ"]
+        var n = Double(value)
+        var idx = 0
+        while n >= 1024 && idx + 1 < units.count {
             n /= 1024
-            i += 1
+            idx += 1
         }
-        return n.formatted(
-            .number
-                .locale(Locale(identifier: "ru_RU"))
-                .precision(.fractionLength(i == 0 ? 0 : 1))
-        ) + " " + units[i]
+        return idx == 0 ? "\(Int(n)) Б" : String(format: "%.1f %@", n, units[idx])
     }
 }
 
-/// Content-layer session metrics (zero Liquid Glass inside scrolling list content).
 struct SessionMetrics: View {
     let start: Date
     @ObservedObject var traffic: SessionTraffic
-    private var counters: [String] { traffic.labels }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @ViewBuilder private var values: some View {
@@ -386,11 +310,11 @@ struct SessionMetrics: View {
         } icon: { Image(systemName: "clock") }
         .accessibilityLabel("Время подключения")
         .accessibilityValue(Text(start, style: .timer))
-        if counters.count == 2 {
-            Label(counters[0], systemImage: "arrow.up")
-                .accessibilityLabel("Отправлено \(counters[0])")
-            Label(counters[1], systemImage: "arrow.down")
-                .accessibilityLabel("Получено \(counters[1])")
+        if traffic.labels.count == 2 {
+            Label(traffic.labels[0], systemImage: "arrow.up")
+                .accessibilityLabel("Отправлено \(traffic.labels[0])")
+            Label(traffic.labels[1], systemImage: "arrow.down")
+                .accessibilityLabel("Получено \(traffic.labels[1])")
         }
     }
 
@@ -398,20 +322,13 @@ struct SessionMetrics: View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 14) { values }
                 .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-            VStack(alignment: .leading, spacing: 6) { values }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(
-                    Color(uiColor: .secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                )
+                .padding(.horizontal, 4)
+            VStack(alignment: .leading, spacing: 8) { values }
+                .padding(.horizontal, 4)
         }
-        .font(.subheadline.monospacedDigit().weight(.medium))
+        .font(.caption.monospacedDigit())
         .foregroundStyle(.secondary)
         .numericTextTransition(reduceMotion: reduceMotion)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: counters)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: traffic.labels)
     }
 }

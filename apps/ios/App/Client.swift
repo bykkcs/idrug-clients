@@ -16,11 +16,18 @@ import SwiftUI
     @Published private(set) var geoBusy = false
     @Published private(set) var geoDate = UserDefaults.standard.object(forKey: "geo.v2.checked") as? Date
     @Published private(set) var geoFailure: String?
+    @Published var coreLogVerbose = UserDefaults.standard.bool(forKey: "coreLogVerbose")
+    @Published private(set) var ipcChannelName: String?
     private var lastGeoAttempt = Date.distantPast
     private var lastAutoRefreshAttempt = Date.distantPast
     private var lastLoggedMemory = Date.distantPast
+    private var lastJournalSnapshot = Date.distantPast
     private var connectStartedAt: Date?
-    private var wasConnecting = false
+    private var activeIPCPort: UInt16 = 0
+    private var activeIPCToken = ""
+    private var activeIPCIsWire = false
+    private var xpcFailedForSession = false
+    private var pollInFlight = false
 
     private nonisolated static func coreLastError() -> String {
         var buf = [UInt8](repeating: 0, count: 1024)
@@ -64,6 +71,11 @@ import SwiftUI
         if let appMemorySample { lines.append(appMemorySample) }
         if let mem = memorySample {
             lines.append("Память PacketTunnel: \(mem)")
+        } else if let last = UserDefaults.standard.string(forKey: "vpn.lastMemory") {
+            lines.append("Память PacketTunnel (последний замер): " + last)
+        }
+        if let ch = ipcChannelName {
+            lines.append("Канал диагностики: \(ch) · Подробный лог ядра: \(coreLogVerbose ? "вкл (info)" : "выкл (warning)")")
         }
         lines.append("=== Журнал приложения ===")
         if journal.isEmpty {
@@ -83,67 +95,131 @@ import SwiftUI
     private var journalRequest = 0
 
     private func storeTunnelEvents(_ events: [String]) {
-        let trimmed = Array(events.suffix(120))
+        let trimmed = Array(events.suffix(281))
+        guard trimmed != tunnelEvents else { return }
         tunnelEvents = trimmed
         UserDefaults.standard.set(trimmed, forKey: "vpn.tunnelEvents")
     }
 
-    func refreshTunnelJournal(clear: Bool = false, retry: Bool = true) {
-        let shouldClear = clear || UserDefaults.standard.bool(forKey: "vpn.pendingLogClear")
-        guard status == .connected,
-              let session = manager?.connection as? NETunnelProviderSession else { return }
-        journalRequest += 1
-        let request = journalRequest
-        do {
-            try session.sendProviderMessage(Data([shouldClear ? 3 : 2])) { [weak self] data in
-                let events = data.flatMap { try? JSONDecoder().decode([String].self, from: $0) }
-                Task { @MainActor in
-                    guard let self, self.journalRequest == request else { return }
-                    if let events {
-                        if shouldClear { UserDefaults.standard.removeObject(forKey: "vpn.pendingLogClear") }
-                        self.storeTunnelEvents(events)
-                    } else if retry && self.status == .connected {
-                        try? await Task.sleep(for: .milliseconds(400))
-                        guard self.journalRequest == request, self.status == .connected else { return }
-                        self.refreshTunnelJournal(clear: shouldClear, retry: false)
-                    } else if self.status == .connected {
-                        self.record("PacketTunnel · журнал не ответил")
-                    }
-                }
-            }
-        } catch {
-            if status == .connected { record("PacketTunnel · запрос журнала не отправлен") }
+    private func restoreIPCFromManager() {
+        guard let saved = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration else { return }
+        if let p = (saved["ipcPort"] as? NSNumber)?.intValue, p > 0, p <= 65535,
+           let tok = saved["ipcToken"] as? String, tok.count >= 16 {
+            activeIPCPort = UInt16(p)
+            activeIPCToken = tok
+            activeIPCIsWire = (saved["wire"] as? NSNumber)?.boolValue == true
         }
     }
 
-    private func snapshotTunnelJournal() async {
+    private func sendXPCMessage(_ payload: Data, timeoutMs: Int = 450) async -> (Data?, String) {
         guard status == .connected,
-              let session = manager?.connection as? NETunnelProviderSession else { return }
-        let events: [String]? = await withCheckedContinuation { continuation in
+              let session = manager?.connection as? NETunnelProviderSession else { return (nil, "нет активной сессии") }
+        return await withCheckedContinuation { continuation in
             let resumed = OSAllocatedUnfairLock(initialState: false)
-            let finish: @Sendable ([String]?) -> Void = { value in
+            let finish: @Sendable (Data?, String) -> Void = { value, reason in
                 let shouldResume = resumed.withLock { done -> Bool in
                     guard !done else { return false }
                     done = true
                     return true
                 }
-                if shouldResume {
-                    continuation.resume(returning: value)
-                }
+                if shouldResume { continuation.resume(returning: (value, reason)) }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350)) {
-                finish(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(timeoutMs)) {
+                finish(nil, "тайм-аут")
             }
             do {
-                try session.sendProviderMessage(Data([2])) { data in
-                    let decoded = data.flatMap { try? JSONDecoder().decode([String].self, from: $0) }
-                    finish(decoded)
+                try session.sendProviderMessage(payload) { data in
+                    finish(data, data == nil ? "ответ nil" : "пустой ответ")
                 }
             } catch {
-                finish(nil)
+                let e = error as NSError
+                finish(nil, "\(e.domain) (\(e.code))")
             }
         }
-        if let events, !events.isEmpty {
+    }
+
+    private func queryTunnel(xpcPayload: Data, httpPath: String) async -> (Data, String)? {
+        guard status == .connected else { return nil }
+        if activeIPCPort == 0 { restoreIPCFromManager() }
+        let port = activeIPCPort
+        let token = activeIPCToken
+        let date = started
+        if !xpcFailedForSession {
+            let (data, reason) = await sendXPCMessage(xpcPayload)
+            guard status == .connected, started == date, activeIPCToken == token else { return nil }
+            if let data, !data.isEmpty { return (data, "xpc") }
+            if !xpcFailedForSession { record("PacketTunnel · XPC · " + reason) }
+            xpcFailedForSession = true
+        }
+        guard port > 0, !token.isEmpty else { xpcFailedForSession = false; return nil }
+        let hosts = activeIPCIsWire ? [TunnelIPC.loopbackHost] : [TunnelIPC.loopbackHost, TunnelIPC.virtualHost]
+        for host in hosts {
+            let data = await TunnelIPC.request(host: host, port: port, token: token, path: httpPath)
+            guard status == .connected, started == date, activeIPCToken == token else { return nil }
+            if let data { return (data, host == TunnelIPC.loopbackHost ? "loopback" : "tun-ipc") }
+        }
+        xpcFailedForSession = false
+        return nil
+    }
+
+    private func noteIPCChannel(_ channel: String) {
+        if ipcChannelName != channel {
+            ipcChannelName = channel
+            record("PacketTunnel · канал логов активен (\(channel))")
+        }
+    }
+
+    func setCoreLogVerbose(_ enabled: Bool) {
+        coreLogVerbose = enabled
+        UserDefaults.standard.set(enabled, forKey: "coreLogVerbose")
+        guard status == .connected else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let xpc = Data([enabled ? 4 : 5])
+            let path = "/loglevel?verbose=\(enabled ? 1 : 0)"
+            if let (_, ch) = await self.queryTunnel(xpcPayload: xpc, httpPath: path) {
+                self.noteIPCChannel(ch)
+                self.record("Ядро · уровень логов: \(enabled ? "подробный (info)" : "обычный (warning)")")
+                self.refreshTunnelJournal()
+            } else {
+                self.record("Ядро · изменение уровня журнала не подтверждено. Повтор при подключении.")
+            }
+        }
+    }
+
+    func refreshTunnelJournal(clear: Bool = false, retry: Bool = true) {
+        let shouldClear = clear || UserDefaults.standard.bool(forKey: "vpn.pendingLogClear")
+        guard status == .connected else { return }
+        journalRequest += 1
+        let request = journalRequest
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let xpc = Data([shouldClear ? 3 : 2])
+            let path = shouldClear ? "/logs?clear=1" : "/logs"
+            let result = await self.queryTunnel(xpcPayload: xpc, httpPath: path)
+            guard self.journalRequest == request else { return }
+            if let (data, ch) = result,
+               let events = try? JSONDecoder().decode([String].self, from: data) {
+                self.noteIPCChannel(ch)
+                if shouldClear { UserDefaults.standard.removeObject(forKey: "vpn.pendingLogClear") }
+                self.storeTunnelEvents(events)
+                self.lastJournalSnapshot = Date()
+            } else if retry && self.status == .connected {
+                try? await Task.sleep(for: .milliseconds(450))
+                guard self.journalRequest == request, self.status == .connected else { return }
+                self.refreshTunnelJournal(clear: shouldClear, retry: false)
+            } else if self.status == .connected {
+                self.record("PacketTunnel · журнал не ответил (xpc/tun/loopback)")
+            }
+        }
+    }
+
+    private func snapshotTunnelJournal() async {
+        guard status == .connected else { return }
+        if let (data, ch) = await queryTunnel(xpcPayload: Data([2]), httpPath: "/logs"),
+           let events = try? JSONDecoder().decode([String].self, from: data),
+           !events.isEmpty {
+            noteIPCChannel(ch)
             storeTunnelEvents(events)
         }
     }
@@ -151,14 +227,13 @@ import SwiftUI
     func clearJournal() {
         journalRequest += 1
         journal = []
+        memorySample = nil
+        UserDefaults.standard.removeObject(forKey: "vpn.lastMemory")
         tunnelEvents = []
         UserDefaults.standard.removeObject(forKey: "vpn.events")
         UserDefaults.standard.removeObject(forKey: "vpn.tunnelEvents")
-        if status == .connected {
-            refreshTunnelJournal(clear: true)
-        } else {
-            UserDefaults.standard.set(true, forKey: "vpn.pendingLogClear")
-        }
+        UserDefaults.standard.set(true, forKey: "vpn.pendingLogClear")
+        if status == .connected { refreshTunnelJournal(clear: true) }
     }
 
     func refreshGeo(manual: Bool = false) async {
@@ -289,23 +364,27 @@ import SwiftUI
             memorySample = nil
             status = next
             if next == .connecting || next == .reasserting {
-                wasConnecting = true
                 if connectStartedAt == nil { connectStartedAt = Date() }
                 record(label)
             } else if next == .connected {
                 let timing = connectStartedAt.map { " за \(Int(Date().timeIntervalSince($0) * 1000)) мс" } ?? ""
-                wasConnecting = false
                 connectStartedAt = nil
+                xpcFailedForSession = false
+                ipcChannelName = nil
+                lastLoggedMemory = .distantPast
+                lastJournalSnapshot = Date()
+                restoreIPCFromManager()
                 record(label + timing)
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(250))
                     self?.refreshTunnelJournal()
                 }
             } else if next == .disconnected {
-                let dropped = wasConnecting || prev == .connecting || prev == .reasserting
+                let dropped = prev == .connecting || prev == .reasserting
                 let elapsed = connectStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) }
-                wasConnecting = false
                 connectStartedAt = nil
+                xpcFailedForSession = false
+                ipcChannelName = nil
                 record(label)
                 readDisconnectError(droppedDuringConnect: dropped, elapsedMs: elapsed)
             } else {
@@ -338,29 +417,74 @@ import SwiftUI
 
     func poll(diagnostics: Bool = false) {
         sync()
-        guard status == .connected, let session = manager?.connection as? NETunnelProviderSession else {
+        guard status == .connected else {
             if diagnostics { sampleAppMemory() }
             return
         }
         if diagnostics { sampleAppMemory() }
+        guard !pollInFlight || diagnostics else { return }
+        pollInFlight = true
         let connectionDate = started
-        try? session.sendProviderMessage(Data([1])) { [weak self] data in
-            guard let data, let values = try? JSONDecoder().decode([UInt64].self, from: data), values.count >= 2 else { return }
-            Task { @MainActor in
-                guard let self, self.status == .connected, self.started == connectionDate else { return }
-                self.traffic.update(Array(values.prefix(2)))
-                guard values.count >= 4, values[2] > 0,
-                      diagnostics || Date().timeIntervalSince(self.lastLoggedMemory) >= 60 else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.pollInFlight = false }
+            guard let (data, ch) = await self.queryTunnel(xpcPayload: Data([1]), httpPath: "/stats"),
+                  self.status == .connected, self.started == connectionDate else { return }
+            self.noteIPCChannel(ch)
+
+            var sent: UInt64 = 0
+            var received: UInt64 = 0
+            var currentMem: UInt64 = 0
+            var highMem: UInt64 = 0
+            var systemPeak: UInt64 = 0
+            var extraGo = ""
+
+            if let stats = try? JSONDecoder().decode(TunnelIPC.Stats.self, from: data) {
+                sent = stats.sent
+                received = stats.received
+                currentMem = stats.mem
+                highMem = max(stats.high, stats.mem, stats.peak)
+                systemPeak = stats.peak
+                if stats.heap > 0 || stats.goroutines > 0 {
+                    extraGo = String(format: " · Go %.1f МБ (%d горутин)", Double(stats.heap) / 1_048_576, stats.goroutines)
+                }
+            } else if let values = try? JSONDecoder().decode([UInt64].self, from: data), values.count >= 2 {
+                sent = values[0]
+                received = values[1]
+                if values.count >= 4 {
+                    currentMem = values[2]
+                    highMem = values[3]
+                    systemPeak = values.count >= 5 ? values[4] : 0
+                }
+            } else {
+                return
+            }
+
+            self.traffic.update([sent, received])
+
+            if currentMem > 0, diagnostics || Date().timeIntervalSince(self.lastLoggedMemory) >= 30 {
                 self.lastLoggedMemory = Date()
-                let systemPeak = values.count >= 5 && values[4] > 0
-                let peak = values[3]
-                let label = systemPeak ? "пик процесса" : "пик замеров"
-                let measured = String(format: "%.2f МБ · %@ %.2f МБ", Double(values[2])/1e6, label, Double(peak)/1e6)
+                let peak = max(highMem, currentMem)
+                let peakLabel = systemPeak > 0 ? "пик процесса" : "пик замеров"
+                let measured = String(format: "%.2f МБ · %@ %.2f МБ%@", Double(currentMem)/1e6, peakLabel, Double(peak)/1e6, extraGo)
                 let budget = peak >= 40_000_000 ? " · предел 40 МБ достигнут" : ""
+                UserDefaults.standard.set(measured + budget, forKey: "vpn.lastMemory")
                 self.record("VPN \(measured)\(budget) · peakBytes=\(peak)")
                 if diagnostics {
-                    self.sampleAppMemory(tunnel: values[2])
+                    self.sampleAppMemory(tunnel: currentMem)
                     self.memorySample = measured + budget
+                }
+            }
+
+            // Periodically snapshot tunnel logs into UserDefaults so pre-crash core logs survive unexpected drops.
+            if Date().timeIntervalSince(self.lastJournalSnapshot) >= 30 {
+                self.lastJournalSnapshot = Date()
+                let request = self.journalRequest
+                if let (logData, _) = await self.queryTunnel(xpcPayload: Data([2]), httpPath: "/logs"),
+                   self.journalRequest == request,
+                   let events = try? JSONDecoder().decode([String].self, from: logData),
+                   !events.isEmpty {
+                    self.storeTunnelEvents(events)
                 }
             }
         }
@@ -419,6 +543,7 @@ import SwiftUI
         manager = try await NETunnelProviderManager.loadAllFromPreferences().first {
             ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == provider
         }
+        restoreIPCFromManager()
         sync()
         updateLiveStatus(force: true)
     }
@@ -433,10 +558,28 @@ import SwiftUI
         record("\(current.isSmart ? "Подготовка Smart" : "Подготовка Direct") · \(current.name) (\(current.kind))")
         lastLoggedMemory = .distantPast
         let (prepared, updated, stats, fallbackNote) = try await ProfileWork.shared.perform { () throws -> (Data, Bool, String, String?) in
-            if current.wire || !current.isSmart {
+            if current.wire {
                 let payload = try current.preparedConfig(dns: dns, archive: archive, policy: routing)
                 let compressed = try (payload as NSData).compressed(using: .lzfse) as Data
                 return (compressed, false, "cfg=\(payload.count / 1024)КиБ · lzfse=\(compressed.count / 1024)КиБ", nil)
+            }
+            if !current.isSmart {
+                let jsonPayload = try current.preparedConfig(dns: dns, archive: archive, policy: routing)
+                guard let jsonLen = Int32(exactly: jsonPayload.count) else { throw SubscriptionError.tooLarge }
+                var pbLen: Int32 = 0
+                let ptr: UnsafeMutableRawPointer? = jsonPayload.withUnsafeBytes { rawPtr in
+                    DrugCompile(rawPtr.baseAddress, jsonLen, &pbLen)
+                }
+                guard let ptr, pbLen > 0 else {
+                    let detail = Self.coreLastError()
+                    let message = detail.isEmpty
+                        ? "Не удалось собрать профиль VPN."
+                        : "Ошибка сборки профиля: \(detail)"
+                    throw ApiError.networkError(message)
+                }
+                let binary = Data(bytesNoCopy: ptr, count: Int(pbLen), deallocator: .free)
+                let compressed = try (binary as NSData).compressed(using: .lzfse) as Data
+                return (compressed, false, "pb=\(binary.count / 1024)КиБ · lzfse=\(compressed.count / 1024)КиБ", nil)
             }
 
             let cfgData = try current.compactConfig(dns: dns, policy: routing)
@@ -515,7 +658,17 @@ import SwiftUI
             p.providerConfiguration = ["dns": dns, "wire": current.wire, "profileLzfse": prepared]
         }
         let attempt = Int.random(in: 100000...999999)
+        let ipcPort = Int.random(in: 49152...60999)
+        let ipcToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         p.providerConfiguration?["attempt"] = attempt
+        p.providerConfiguration?["ipcPort"] = ipcPort
+        p.providerConfiguration?["ipcToken"] = ipcToken
+        p.providerConfiguration?["coreLogVerbose"] = coreLogVerbose
+        activeIPCPort = UInt16(ipcPort)
+        activeIPCToken = ipcToken
+        activeIPCIsWire = current.wire
+        xpcFailedForSession = false
+        ipcChannelName = nil
         m.protocolConfiguration = p
         m.localizedDescription = "iDrug Connections"
         m.isEnabled = true
@@ -536,7 +689,6 @@ import SwiftUI
         // Only the identifier persists in system preferences. PacketTunnel owns its cached profile.
         record("Запуск PacketTunnel #\(attempt)")
         connectStartedAt = Date()
-        wasConnecting = true
         do {
             if snapshot != nil {
                 guard let session = m.connection as? NETunnelProviderSession else { throw ApiError.invalidInput }
@@ -546,7 +698,6 @@ import SwiftUI
             }
         } catch {
             connectStartedAt = nil
-            wasConnecting = false
             throw error
         }
         sync()

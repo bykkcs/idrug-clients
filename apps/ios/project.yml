@@ -7,7 +7,7 @@ settings:
     SWIFT_VERSION: "6.0"
     TARGETED_DEVICE_FAMILY: "1"
     MARKETING_VERSION: "1.1.2"
-    CURRENT_PROJECT_VERSION: "19"
+    CURRENT_PROJECT_VERSION: "20"
     BASE_ID: pw.idrug.connections
     GENERATE_INFOPLIST_FILE: YES
 packages:
@@ -108,7 +108,7 @@ targets:
       PRODUCT_BUNDLE_IDENTIFIER: $(BASE_ID).PacketTunnel
       CODE_SIGN_ENTITLEMENTS: Tunnel.entitlements
       SWIFT_OBJC_BRIDGING_HEADER: PacketTunnel/Bridge.h
-      OTHER_LDFLAGS: $(inherited) $(SRCROOT)/build/$(PLATFORM_NAME)/libDrug.a -framework Security -framework CoreFoundation -lresolv
+      OTHER_LDFLAGS: $(inherited) $(SRCROOT)/build/$(PLATFORM_NAME)/libDrugTunnel.a -framework Security -framework CoreFoundation -lresolv
       SKIP_INSTALL: YES
   ParserTests:
     type: bundle.unit-test

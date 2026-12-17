@@ -67,8 +67,8 @@ func RunMobileTCP(t *testing.T, launch func(*net.TCPListener) *core.Instance, bu
 	t.Helper()
 	t.Setenv(platform.UseReadV, "enable")
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	defer debug.SetGCPercent(debug.SetGCPercent(25))
-	defer debug.SetMemoryLimit(debug.SetMemoryLimit(16 << 20))
+	defer debug.SetGCPercent(debug.SetGCPercent(15))
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(9 << 20))
 	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)

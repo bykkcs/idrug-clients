@@ -268,7 +268,6 @@ struct Benefits: View {
             }
         }
         .listStyle(.insetGrouped)
-        .softScrollEdge()
         .navigationTitle("Семья и рефералы")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

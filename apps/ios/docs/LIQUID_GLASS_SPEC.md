@@ -1,68 +1,68 @@
-# LIQUID_GLASS_SPEC.md — Техническая спецификация и стандарт аудита (iOS 26 / macOS Tahoe)
+# iDrug — нативный интерфейс iOS 26
 
-> **Статус:** Нормативный инженерный стандарт для iOS 26+ (SwiftUI / UIKit) с деградацией на iOS 17–18.  
-> **Источники:** Apple HIG (Materials, Adopting Liquid Glass, Applying Liquid Glass to Custom Views), WWDC25 Session 219 (*Meet Liquid Glass*), открытые AI-скиллы (`ECC / liquid-glass-design`, `Claude-Liquid-Glass-Skill`, Apple Design Skills), референсные WebGL2/WebGPU SDF-шейдеры (`iyinchao/liquid-glass-studio`, `ybouane/liquidglass`).
+## Официальные источники Apple
 
----
+Apple не публикует отдельную спецификацию старого скевоморфизма для iOS 26: актуальный визуальный язык — Liquid Glass. Его оптическое поведение реализует операционная система, а не приложение. Не используем сторонние шейдеры, реконструкции формул или CSS-имитации.
 
-## 1. Оптическая модель: Liquid Glass vs классический Glassmorphism
+### Human Interface Guidelines
 
-Классический `glassmorphism` (iOS 7–18 `UIVisualEffectView` / CSS `backdrop-filter: blur()`) — это **плоский фильтр рассеивания**: равномерное размытие Гаусса + полупрозрачная плашка + статический 1px бордер.
+- [Materials](https://developer.apple.com/design/human-interface-guidelines/materials) — материал, разделение навигации и контента.
+- [Layout](https://developer.apple.com/design/human-interface-guidelines/layout) — адаптивная компоновка и safe areas.
+- [Color](https://developer.apple.com/design/human-interface-guidelines/color) — семантические цвета и контраст.
+- [Accessibility](https://developer.apple.com/design/human-interface-guidelines/accessibility) — Dynamic Type, VoiceOver, доступность.
+- [Buttons](https://developer.apple.com/design/human-interface-guidelines/buttons)
+- [Tab bars](https://developer.apple.com/design/human-interface-guidelines/tab-bars)
+- [Toolbars](https://developer.apple.com/design/human-interface-guidelines/toolbars)
+- [Menus](https://developer.apple.com/design/human-interface-guidelines/menus)
+- [Sheets](https://developer.apple.com/design/human-interface-guidelines/sheets)
+- [Apple Design Resources](https://developer.apple.com/design/resources/) — актуальные системные шаблоны и SF Symbols.
 
-**Liquid Glass** — это **физически мотивированный линзирующий метаматериал** с градиентным полем расстояний (SDF), преломлением по закону Снеллиуса, краевыми спекулярными бликами Френеля, хроматической дисперсией и адаптивной яркостью подложки.
+### SwiftUI, WWDC25 и примеры
 
-### 1.1. Сравнительная таблица
+- [Adopting Liquid Glass](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass)
+- [Applying Liquid Glass to custom views](https://developer.apple.com/documentation/swiftui/applying-liquid-glass-to-custom-views)
+- [Meet Liquid Glass](https://developer.apple.com/videos/play/wwdc2025/219/) — материал, поведение, движение и контраст.
+- [Build a SwiftUI app with the new design](https://developer.apple.com/videos/play/wwdc2025/323/)
+- [GlassEffectContainer](https://developer.apple.com/documentation/swiftui/glasseffectcontainer)
+- [Glass button style](https://developer.apple.com/documentation/swiftui/primitivebuttonstyle/glass)
+- [Glass prominent button style](https://developer.apple.com/documentation/swiftui/primitivebuttonstyle/glassprominent)
+- [TabView](https://developer.apple.com/documentation/swiftui/tabview)
+- [NavigationStack](https://developer.apple.com/documentation/swiftui/navigationstack)
+- [SF Symbols](https://developer.apple.com/sf-symbols/)
 
-| Параметр | Классический Glassmorphism | Apple Liquid Glass (iOS 26) |
-|---|---|---|
-| Геометрия | Плоский прямоугольник / скругление | 2D SDF суперэллипса / сквиркла с профилем фаски (bezel height profile) |
-| Искажение фона | Нет (только равномерный blur) | **Преломление (Lensing / Refraction)** у краёв по нормали фаски |
-| Граница элемента | Плоский `stroke(white.opacity(0.2))` | **Динамический блик Френеля (Specular Rim)**, реагирующий на движение/тач |
-| Цвет на фаске | Однородный | Тонкая **хроматическая дисперсия** (сдвиг R/G/B по разным IOR) на границе |
-| Соседние элементы | Независимые карточки, визуальный шум | **Метабол-слияние** (`GlassEffectContainer` / `smin` по SDF) при сближении |
-| Контраст текста | Ручная подстройка, часто теряется | **Адаптивный luma-семплинг фона** (автопереключение light/dark глифов + автотень) |
-| Назначение | Заливка карточек и фонов | **Исключительно навигационный / контрольный слой (floating chrome)** поверх контента |
+## Контракт реализации iDrug
 
-### 1.2. Математическая модель рендеринга (SDF / Оптика)
+| Область | Нативная реализация |
+|---|---|
+| Четыре вкладки | SwiftUI TabView, Tab, NavigationStack, системная панель. |
+| Основное действие VPN | Button с системным glass/glassProminent, buttonBorderShape(.circle). |
+| Импорт и быстрые действия | ToolbarItem, Menu, Button, Label, SF Symbols. |
+| Статус и трафик | Text, Label, ProgressView, семантические стили; без Liquid Glass. |
+| Серверы | List, Section, LazyVGrid, Button, Menu, swipeActions; доступный индикатор выбора. |
+| Маршруты | List, Picker, Toggle, NavigationLink, стандартные поля ввода. |
+| Профиль и настройки | List/Form, Section, Picker, NavigationLink, стандартные кнопки, крупные системные заголовки. |
+| Поддержка | Круглая стеклянная кнопка в safeAreaInset каждой корневой вкладки; одна поверхность glassEffect у панели ввода. |
+| QR-сканер | Нативная камера и системный Material для информационной подложки, без самодельной оптики. |
 
-1. **Signed Distance Field (SDF) и метабол-слияние:** `d_union = min(d1, d2) - h^2 * (k / 4)`, где `h = max(k - |d1 - d2|, 0) / k`.
-2. **Профиль фаски и нормаль:** `h(x) = (1 - (1 - x)^4)^(1/4)`, `N = normalize(grad(SDF(p)) * h'(x) * (thickness / w), 1)`. В центре плоской области (`x = 1`) искажение нулевое — текст идеально чёткий.
-3. **Преломление (Снеллиус, IOR ≈ 1.50):** `T = refract(I, N, 1.0 / 1.5)` концентрируется на фаске.
-4. **Хроматическая дисперсия:** сдвиг R/G/B (`Δn ∈ [0.01, 0.03]`) только на краевой фаске.
-5. **Френель (Шлик):** `F(θ) = F0 + (1 - F0)(1 - max(N·V, 0))^5`, `F0 ≈ 0.04`.
+### Правила проекта
 
-> На iOS 26+ **запрещено** имитировать Liquid Glass ручными Metal/Canvas-хаками там, где работают системные `.glassEffect()`, `GlassEffectContainer`, `.buttonStyle(.glass)` / `.glassProminent` и системные бары.
+1. Системные компоненты и стили имеют приоритет. Не воспроизводить оптику стекла через градиенты, контуры, размытие, тени, Canvas, Metal или веб-интерфейс.
+2. Liquid Glass — прежде всего функциональный слой. Не превращать строки, карточки контента, статистику и сообщения в стеклянные поверхности.
+3. Для прямого действия использовать стандартный стиль Button. Для оправданной отдельной функциональной поверхности — системный glassEffect. Не вкладывать стекло в стекло; для взаимодействующих соседних стеклянных элементов использовать GlassEffectContainer.
+4. Сохранять семантическую иерархию текста, цвета системы, адаптивную фирменную зелёную палитру. Не полагаться исключительно на цвет для обозначения подключения и выбора сервера.
+5. Интерактивная область — не менее 44×44 pt там, где она задаётся приложением. У текста нет фиксированной высоты. Использовать Dynamic Type, VoiceOver labels, ViewThatFits; при accessibility-размерах показывать серверы списком.
+6. Не скрывать/подменять таб-бар вручную; в iDrug он остаётся доступным на четырёх корневых вкладках. Поддержка закреплена выше него через safeAreaInset, а не абсолютные координаты.
+7. iOS 26+ отрисовывает стекло непосредственно системными API. На поддерживаемых предыдущих версиях OS — стандартные bordered/borderedProminent и материалы UIKit/SwiftUI, а не имитация iOS 26.
+8. Не менять сетевые запросы, авторизацию, маршрутизацию, хранение конфигов или VPN-ядро в рамках визуального редизайна.
 
----
+## Проверка на физическом iPhone
 
-## 2. Иерархия, слои и градация поверхностей
+- [ ] Сборка с iOS 26 SDK и установка на физическое устройство.
+- [ ] Светлая и тёмная темы, увеличенный контраст, уменьшение прозрачности и движения.
+- [ ] Dynamic Type, VoiceOver, порядок фокуса и читаемость обозначений.
+- [ ] Все четыре вкладки, системные меню, закреплённая кнопка поддержки и клавиатура.
+- [ ] Соединение/отключение, счётчики трафика, переключение сервера, импорт и удаление.
+- [ ] Маршруты, профиль, оплаты, настройки и реальная отправка сообщений поддержки.
+- [ ] Проверка легаси-стилей на минимальной поддерживаемой iOS.
 
-- **Слой 1 — Floating Chrome (Liquid Glass):** Tab Bar (`.tabBarMinimizeBehavior(.onScrollDown)`), Navigation Toolbar, Floating Action Pills/FAB, главный интерактивный контрол (VPN Power Orb), компактные плавающие пилюли телеметрии, Popover/Menus/Alert.
-- **Слой 2 — Content Layer (БЕЗ Liquid Glass):** `List` / `Form` (`.insetGrouped`), карточки локаций, сообщения чата, формы настроек, логи. Контент скроллится *под* стеклянными панелями с `.scrollEdgeEffectStyle(.soft, for: .all)`.
-- **Градация:** `Small` (28–44 pt: тулбар, чипы, `spacing: 8–16`), `Medium` (капсулы, бары, FAB-меню, `spacing: 16–24`), `Large` (`.sheet`, Hero Orb ≥ 132 pt).
-- **Концентричность скруглений:** `R_inner = max(R_outer - padding, 0)`.
-- **`.regular` vs `.clear` + правило 35% dimming:** по умолчанию `.regular`; `.clear` только поверх медиа-фона, и при не-тёмном фоне обязателен затемняющий слой `Color.black.opacity(0.35)`. Запрещено смешивать `.regular` и `.clear` в одной группе.
-
----
-
-## 3. Физика движения, интерактив и доступность
-
-- `.interactive()` — только на кликабельных/перетаскиваемых элементах.
-- Связанные состояния морфятся внутри общего `GlassEffectContainer` через `@Namespace` + `.glassEffectID(_:in:)` + `.glassEffectTransition(.matchedGeometry)`.
-- Пружины: `.spring(response: 0.30, dampingFraction: 0.78)` / `.smooth(duration: 0.38–0.42)`, тактильность через `.sensoryFeedback(...)`.
-- **Доступность:** все iOS 17–18 фоллбэки обязаны проверять `accessibilityReduceTransparency` и `colorSchemeContrast`; анимации обязаны проверять `accessibilityReduceMotion`; Dynamic Type без фиксированных `.frame(height:)` вокруг текста.
-
----
-
-## 4. Жёсткий список антипаттернов (ЗАПРЕЩЕНО)
-
-1. **Glass-on-Glass:** вложенность `.glassEffect()` внутри `.glassEffect()` (включая `.buttonStyle(.glass/.glassProminent)` внутри стеклянного бара).
-2. **Liquid Glass на контентном слое:** строки `List`, карточки серверов, формы, сообщения, логи.
-3. **Fake Glassmorphism на iOS 26** вместо нативных `.glassEffect()`.
-4. **Плоские `.stroke()` рамки поверх `.glassEffect()`** (ломают системный Френель-блик).
-5. **`.interactive()` на неинтерактивных элементах.**
-6. **`.clear` без 35% dimming на светлом фоне или смешивание `.regular` и `.clear`.**
-7. **2+ соседних `.glassEffect()` без `GlassEffectContainer`.**
-8. **Бесконечные фоновые анимации в простое (`repeatForever` / `TimelineView` в idle).**
-9. **Кастомный `TabBar` / `NavigationBar` вместо системных.**
-10. **Игнорирование `Reduce Transparency` / `Increase Contrast` / `Reduce Motion` в фоллбэках.**
+Статический аудит исходников не заменяет сборку Xcode и проверку системного рендеринга на устройстве.

@@ -49,6 +49,10 @@ final class ParserTests: XCTestCase {
         let config = Data("private-server-key".utf8)
         let binary = Data("iDrugGeo2".utf8) + Data(repeating: 0, count: 8)
         let header = Data("iDrugPkg1\0".utf8) + Data([UInt8(config.count), 0, 0, 0])
+        let compiled = Data("iDrugPkg2\0".utf8) + Data([2, 0, 0, 0, 8, 1]) + binary
+        let compiledEntry = try XCTUnwrap(inputs.makeEntry(package: compiled, config: config))
+        XCTAssertEqual(inputs.cachedGeo(compiledEntry), binary)
+        XCTAssertNil(inputs.makeEntry(package: compiled.dropLast(binary.count), config: config))
         let pkg = header + config + binary
         let entry = try XCTUnwrap(inputs.makeEntry(package: pkg, config: config))
         XCTAssertNil(entry.range(of: config))
@@ -181,13 +185,13 @@ final class ExtendedTests: XCTestCase {
         let runtimeData = try parsed[0].preparedConfig(dns: "1.1.1.1")
         let runtimeDoc = try XCTUnwrap(JSONSerialization.jsonObject(with: runtimeData) as? [String: Any])
         let obs = try XCTUnwrap(runtimeDoc["observatory"] as? [String: Any])
-        XCTAssertEqual(obs["probeInterval"] as? String, "180s")
+        XCTAssertEqual(obs["probeInterval"] as? String, "300s")
         XCTAssertEqual(obs["enableConcurrency"] as? Bool, false)
 
         var burstDoc: ObjectMap = ["burstObservatory": ["pingConfig": ["interval": "30s", "sampling": 10]]]
         Server.clampMobileObservatory(&burstDoc)
         let burstPing = try XCTUnwrap((burstDoc["burstObservatory"] as? ObjectMap)?["pingConfig"] as? ObjectMap)
-        XCTAssertEqual(burstPing["interval"] as? String, "180s")
+        XCTAssertEqual(burstPing["interval"] as? String, "300s")
         XCTAssertEqual(burstPing["sampling"] as? Int, 2)
     }
 

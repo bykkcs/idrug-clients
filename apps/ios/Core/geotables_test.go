@@ -1,3 +1,5 @@
+//go:build !tunnel
+
 package mobilejson
 
 import (
@@ -123,11 +125,13 @@ func testCompactGeoPackage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	offset := len(pkgPrefix) + 4
-	if !bytes.Equal(cold, warm) || !bytes.HasPrefix(cold, []byte(pkgPrefix)) ||
-		int(binary.LittleEndian.Uint32(cold[len(pkgPrefix):])) != len(cfg) ||
-		!bytes.Equal(cold[offset:offset+len(cfg)], cfg) || !bytes.Equal(cold[offset+len(cfg):], blob) {
-		t.Fatal("cached and cold packages differ")
+	offset := len(pkg2Prefix) + 4
+	if !bytes.Equal(cold, warm) || !bytes.HasPrefix(cold, []byte(pkg2Prefix)) {
+		t.Fatal("cached and cold pkg2 packages differ")
+	}
+	pbLen := int(binary.LittleEndian.Uint32(cold[len(pkg2Prefix):]))
+	if pbLen <= 0 || offset+pbLen > len(cold) || !bytes.Equal(cold[offset+pbLen:], blob) {
+		t.Fatal("pkg2 layout or trailing iDrugGeo2 mismatch")
 	}
 	if _, err := CompilePackage([]byte("{"), blob); err == nil || g.ActiveCompactGeo.Load() != previous {
 		t.Fatal("invalid configuration accepted or temporary geo state leaked")

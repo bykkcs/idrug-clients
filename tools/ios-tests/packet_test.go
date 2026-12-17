@@ -123,7 +123,7 @@ func TestMobilePacketBatch(t *testing.T) {
 
 func TestMobilePacketFull(t *testing.T) {
 	p := mobilePacketPort(t)
-	for range 128 {
+	for range 64 {
 		if err := p.WritePacket(nil, []byte{1}); err != nil {
 			t.Fatal(err)
 		}
@@ -351,7 +351,14 @@ func TestMobileSwiftProfiles(t *testing.T) {
 				t.Fatalf("compile compact Smart profile %d: %v", i, err)
 			}
 			if cachedGeo == nil {
-				cachedGeo = bytes.Clone(pkg[len("iDrugPkg1\x00")+4+len(cfgData):])
+				if len(pkg) < 14 || string(pkg[:10]) != "iDrugPkg2\x00" {
+					t.Fatal("missing Smart protobuf package header")
+				}
+				n := int(binary.LittleEndian.Uint32(pkg[10:14]))
+				if n <= 0 || n >= len(pkg)-14 {
+					t.Fatal("invalid Smart protobuf length")
+				}
+				cachedGeo = bytes.Clone(pkg[14+n:])
 				reused, err := mobilejson.CompilePackage(cfgData, cachedGeo)
 				if err != nil || !bytes.Equal(pkg, reused) {
 					t.Fatalf("compiled geo cache round trip: %v", err)
@@ -522,8 +529,8 @@ func TestMobileSmartMemoryBudget(t *testing.T) {
 	t.Logf("Compact Smart package: cfgJSON=%d KB pkg=%d KB", len(cfgJSON)/1024, len(pkg)/1024)
 
 	runtime.GOMAXPROCS(1)
-	debug.SetGCPercent(25)
-	debug.SetMemoryLimit(16 << 20)
+	debug.SetGCPercent(15)
+	debug.SetMemoryLimit(9 << 20)
 
 	defer idrugpath.Physical.Set(true)
 	for cycle := 1; cycle <= 10; cycle++ {
@@ -634,8 +641,8 @@ func TestMobileSmartDNSLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	defer debug.SetGCPercent(debug.SetGCPercent(25))
-	defer debug.SetMemoryLimit(debug.SetMemoryLimit(16 << 20))
+	defer debug.SetGCPercent(debug.SetGCPercent(15))
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(9 << 20))
 	debug.FreeOSMemory()
 	x, err := mobilejson.Start(pkg)
 	if err != nil {

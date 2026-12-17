@@ -136,7 +136,6 @@ struct SupportChat: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                 }
-                .softScrollEdge()
                 .onChange(of: ticket?.messages.last?.id) { last in
                     if let last {
                         if reduceMotion {
@@ -212,41 +211,17 @@ struct SupportChat: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 12)
 
-            VStack(spacing: 0) {
-                ForEach(Array(topics.enumerated()), id: \.element.id) { index, item in
-                    let selected = category == item.id
-                    Button {
-                        category = item.id
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: item.symbol)
-                                .foregroundStyle(selected ? Color.drugLeaf : Color.secondary)
-                                .frame(width: 24)
-                            Text(item.title)
-                                .font(.body.weight(selected ? .semibold : .regular))
-                                .foregroundStyle(selected ? Color.drugLeaf : Color.primary)
-                            Spacer()
-                            if selected {
-                                Image(systemName: "checkmark")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color.drugLeaf)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .adaptiveSelectionHaptic(trigger: category)
-                    if index < topics.count - 1 {
-                        Divider().padding(.leading, 52)
-                    }
+            Picker("Тема", selection: $category) {
+                ForEach(topics) { item in
+                    Label(item.title, systemImage: item.symbol).tag(item.id)
                 }
             }
-            .background(
-                Color(uiColor: .secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
+            .pickerStyle(.menu)
+            .adaptiveSelectionHaptic(trigger: category)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .padding(.vertical, 8)
     }
@@ -277,7 +252,7 @@ struct SupportChat: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .background(
-                        mine ? AnyShapeStyle(Color.drugForest.gradient) : AnyShapeStyle(Color(uiColor: .secondarySystemGroupedBackground)),
+                        mine ? AnyShapeStyle(Color.drugForest) : AnyShapeStyle(Color(uiColor: .secondarySystemGroupedBackground)),
                         in: RoundedRectangle(cornerRadius: 18, style: .continuous)
                     )
             }
@@ -313,7 +288,7 @@ struct SupportChat: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
-                } else {
+                } else if ticket?.messages.isEmpty == false {
                     Menu {
                         Picker("Тема", selection: $category) {
                             ForEach(topics) { item in
@@ -342,40 +317,32 @@ struct SupportChat: View {
             HStack(alignment: .bottom, spacing: 10) {
                 TextField("Сообщение…", text: $draft, axis: .vertical)
                     .lineLimit(1...6)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(
-                        Color(uiColor: .tertiarySystemFill),
-                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body)
+                    .accessibilityLabel("Сообщение")
 
                 if waiting {
                     ProgressView()
-                        .frame(width: 40, height: 40)
+                        .frame(width: 44, height: 44)
                 } else {
                     let canSend = (1...4000).contains(count)
                     Button {
                         Task { await sync(post: true) }
                     } label: {
                         Image(systemName: "arrow.up")
-                            .font(.body.weight(.bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(
-                                canSend ? AnyShapeStyle(Color.drugForest.gradient) : AnyShapeStyle(Color.secondary.opacity(0.35)),
-                                in: Circle()
-                            )
-                            .frame(width: 44, height: 44)
-                            .contentShape(Circle())
+                            .font(.body.weight(.semibold))
+                            .frame(minWidth: 30, minHeight: 30)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderedProminent)
+                    .circularBorderShape()
+                    .tint(Color.drugForest)
                     .disabled(!canSend)
                     .accessibilityLabel("Отправить")
                 }
             }
         }
         .padding(12)
-        .liquidGlassBar(cornerRadius: 24)
+        .chatComposerSurface()
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
         .disabled(waiting)

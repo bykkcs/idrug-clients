@@ -28,7 +28,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     private func coreRecentLogs() -> [String] {
-        var buf = [UInt8](repeating: 0, count: 16384)
+        var buf = [UInt8](repeating: 0, count: 68_000)
         let n = buf.withUnsafeMutableBytes { DrugRecentLogs($0.baseAddress, Int32($0.count)) }
         guard n > 0 else { return [] }
         return String(decoding: buf.prefix(Int(n)), as: UTF8.self)
@@ -44,6 +44,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             .compactMap { $0 }.joined(separator: " ")
         let suffix = note.isEmpty ? "" : " " + note
         logger.notice("#\(id) \(stage.rawValue, privacy: .public) bytes=\(memory) code=\(code ?? 0)\(suffix, privacy: .public)")
+        let ts = Date().formatted(.iso8601.time(includingFractionalSeconds: true))
+        let detail = code.map { " code=\($0)" } ?? ""
+        let extra = note.isEmpty ? "" : " · \(note)"
+        let line = "\(ts) #\(id) \(stage.rawValue) \(memory / 1024) KiB\(detail)\(extra)"
+        line.withCString { DrugAppendTunnelEvent($0) }
         do { try journal.append(stage, attempt: id, memory: memory, code: code, note: note) }
         catch { logger.error("PacketTunnel journal write failed") }
     }
@@ -72,12 +77,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         guard pressureSource != nil else { return }
         let current = DrugFootprint()
         let now = ProcessInfo.processInfo.systemUptime
-        if systemPressure || current >= 34_000_000 {
-            guard now - lastTrim >= 30 else { return }
+        DrugRecordMemoryBeat(0)
+        if systemPressure || current >= 24_000_000 {
+            guard now - lastTrim >= 6 else { return }
             lastTrim = now
             constrained = true
             DrugMemoryPressure(1)
-        } else if constrained && current > 0 && current < 30_000_000 && now - lastTrim >= 30 {
+        } else if constrained && current > 0 && current < 20_000_000 && now - lastTrim >= 10 {
             constrained = false
             DrugMemoryPressure(0)
         }
@@ -189,6 +195,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             let saved = (self.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
             let request = (saved?["attempt"] as? NSNumber)?.intValue ?? 0
             self.attempt.withLock { $0 = request }
+            let verbose = (saved?["coreLogVerbose"] as? NSNumber)?.boolValue == true
+            DrugSetLogLevel(verbose ? 1 : 0)
+            if let ipcPort = (saved?["ipcPort"] as? NSNumber)?.intValue,
+               ipcPort > 0, ipcPort <= 65535,
+               let ipcToken = saved?["ipcToken"] as? String, ipcToken.count >= 16 {
+                ipcToken.withCString { DrugSetIPC(Int32(ipcPort), $0) }
+            } else {
+                DrugSetIPC(0, nil)
+            }
             self.trace(.start)
             guard let (profile, dns, isWire) = autoreleasepool(invoking: {
                 self.startCore(options: input, done: done)
@@ -333,10 +348,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         packetFlow.readPackets { [weak self] packets, _ in
             guard let self else { return }
             guard self.state.withLock({ $0.generation == id && $0.running }) else { return }
-            var totalSent: UInt64 = 0
-            for packet in packets {
-                let n = packet.withUnsafeBytes { DrugFeed($0.baseAddress, Int32($0.count)) }
-                if n > 0 { totalSent += UInt64(n) }
+            let totalSent: UInt64 = autoreleasepool {
+                var sum: UInt64 = 0
+                for packet in packets {
+                    let n = packet.withUnsafeBytes { DrugFeed($0.baseAddress, Int32($0.count)) }
+                    if n > 0 { sum += UInt64(n) }
+                }
+                return sum
             }
             if self.recordTraffic(id, sent: totalSent) {
                 self.read(id)
@@ -423,6 +441,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: (@Sendable (Data?) -> Void)?) {
+        if messageData == Data([4]) || messageData == Data([5]) {
+            DrugSetLogLevel(messageData == Data([4]) ? 1 : 0)
+            completionHandler?(Data("ok".utf8))
+            return
+        }
         if messageData == Data([2]) || messageData == Data([3]) {
             if messageData == Data([3]) {
                 try? self.journal.clear()

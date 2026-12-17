@@ -25,8 +25,8 @@ extension Root {
             }
         }
         .listStyle(.insetGrouped)
-        .softScrollEdge()
         .navigationTitle("Профиль")
+        .navigationBarTitleDisplayMode(.large)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if client.signedIn {
@@ -92,7 +92,7 @@ extension Root {
 
     private var avatarMonogram: some View {
         ZStack {
-            Circle().fill(Color.drugForest.gradient)
+            Circle().fill(Color.drugForest)
             Text(String((client.account.isEmpty ? "I" : client.account).prefix(1)).uppercased())
                 .font(.system(size: 34, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white)
@@ -245,7 +245,7 @@ extension Root {
                         Button("Отменить") {
                             client.cancelLogin()
                         }
-                        .glassSecondaryButton()
+                        .contentSecondaryButton()
                     }
                 } else {
                     Button {
@@ -255,7 +255,7 @@ extension Root {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 4)
                     }
-                    .glassPrimaryButton()
+                    .contentPrimaryButton()
                     .disabled(client.busy)
                 }
             }
@@ -313,21 +313,18 @@ private struct PricingPromoSection: View {
     var body: some View {
         Section {
             if !sortedPlans.isEmpty {
-                Picker("Срок подписки", selection: $selectedDuration) {
+                Picker("Тариф", selection: $selectedDuration) {
                     ForEach(sortedPlans, id: \.days) { plan in
-                        Text(planTitle(plan.days)).tag(plan.days)
+                        Text("\(planTitle(plan.days)) · \(plan.price) ₽")
+                            .tag(plan.days)
                     }
                 }
-                .pickerStyle(.segmented)
+                .pickerStyle(.menu)
                 .adaptiveSelectionHaptic(trigger: selectedDuration)
                 .onChange(of: selectedDuration) { _ in
                     quote = nil
                     promoError = nil
                     payError = nil
-                }
-
-                if let price = currentPrice {
-                    LabeledContent("Стоимость", value: "\(price) ₽")
                 }
 
                 HStack(spacing: 8) {

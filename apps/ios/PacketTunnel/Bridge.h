@@ -13,6 +13,11 @@ void DrugSetSleep(int);
 int DrugLastError(void *, int);
 int DrugRecentLogs(void *, int);
 void DrugClearLogs(void);
+void DrugSetIPC(int port, const char *token);
+void DrugSetLogLevel(int verbose);
+void DrugAppendTunnelEvent(const char *line);
+void DrugRecordMemoryBeat(int force);
+int DrugReadCoreStatsJSON(void *buf, int capBytes);
 
 #include <mach/mach.h>
 void DrugMemoryPressure(int active);

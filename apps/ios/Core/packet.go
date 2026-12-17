@@ -2,8 +2,11 @@ package tun
 
 import (
 	"io"
+	stdnet "net"
 	"sync"
 	"sync/atomic"
+
+	xnet "github.com/xtls/xray-core/common/net"
 )
 
 // Short ACK/DNS packets should not pin a full MTU buffer.
@@ -15,6 +18,45 @@ const (
 
 var shortPool = sync.Pool{New: func() any { return new([shortCap]byte) }}
 var framePool = sync.Pool{New: func() any { return new([frameCap]byte) }}
+
+// In-band TUN IPC hook so the iOS host app can always reach PacketTunnel over
+// the active virtual TUN route (198.18.0.10:<port>) even when Apple's XPC
+// sendProviderMessage or cross-process 127.0.0.1 loopback is blocked.
+type mobileIPCConfig struct {
+	addr    string
+	port    uint16
+	handler func(stdnet.Conn)
+}
+
+var mobileIPC atomic.Pointer[mobileIPCConfig]
+
+func SetMobileIPC(addr string, port uint16, handler func(stdnet.Conn)) {
+	if addr == "" || port == 0 || handler == nil {
+		mobileIPC.Store(nil)
+		return
+	}
+	mobileIPC.Store(&mobileIPCConfig{addr: addr, port: port, handler: handler})
+}
+
+func ClearMobileIPC() {
+	mobileIPC.Store(nil)
+}
+
+func tryHandleMobileIPC(conn stdnet.Conn, src, dst xnet.Destination) bool {
+	cfg := mobileIPC.Load()
+	if cfg == nil || dst.Network != xnet.Network_TCP || uint16(dst.Port) != cfg.port {
+		return false
+	}
+	if dst.Address == nil || dst.Address.String() != cfg.addr {
+		return false
+	}
+	// Restrict in-band IPC strictly to the local iOS TUN endpoint (198.18.0.1).
+	if src.Address == nil || src.Address.String() != "198.18.0.1" {
+		return false
+	}
+	cfg.handler(conn)
+	return true
+}
 
 func AcquirePacket(n int) []byte {
 	switch {
@@ -50,8 +92,8 @@ var Active atomic.Pointer[PacketPort]
 
 func NewTun(*Config) (Tun, error) {
 	p := &PacketPort{
-		in:  make(chan []byte, 128),
-		out: make(chan []byte, 128),
+		in:  make(chan []byte, 64),
+		out: make(chan []byte, 64),
 	}
 	if !Active.CompareAndSwap(nil, p) {
 		return nil, io.ErrClosedPipe
@@ -159,11 +201,6 @@ func (p *PacketPort) ReadBatch(dst []byte, sizes []uint16) int {
 		n := len(v)
 		if n > 0 && n <= 65535 {
 			if n > len(dst) {
-				if count == 0 {
-					// Packet exceeds the entire batch buffer; drop cleanly to avoid livelock.
-					ReleasePacket(v)
-					return 0
-				}
 				p.pendingOut = v
 				return count
 			}

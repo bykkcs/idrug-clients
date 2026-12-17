@@ -120,7 +120,6 @@ struct RoutingView: View {
                 rulesTabSections
             }
         }
-        .softScrollEdge()
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Маршруты")
         .navigationBarTitleDisplayMode(.inline)

@@ -29,10 +29,11 @@ workflows:
 
           "$HOME/.local/tools/go/bin/go" version
           "$HOME/.local/tools/xcodegen/bin/xcodegen" --version
-      - name: Syntax-check Swift sources
+      - name: Syntax-check Swift sources and native UI guard
         script: |
           set -euo pipefail
           cd apps/ios
+          python3 Scripts/check-native-ui.py
           swiftc -frontend -parse {App,PacketTunnel,Tests,UITests,Shared,LiveVPN}/*.swift
       - name: Build Go core (libDrug.a) for iOS arm64
         script: |
@@ -41,9 +42,14 @@ workflows:
           cd apps/ios
           IOS_DEVICE_ONLY=1 bash Core/build.sh
           symbols=$(xcrun nm -gU build/iphoneos/libDrug.a)
-          for sym in _DrugLastError _DrugRecentLogs _DrugClearLogs; do
-            grep -q " T ${sym}$" <<<"$symbols" || { echo "Missing native export: ${sym}" >&2; exit 1; }
+          for sym in _DrugCompile _DrugCompilePackage _DrugGeoTables _DrugLastError _DrugRecentLogs _DrugClearLogs _DrugSetIPC _DrugSetLogLevel; do
+            grep -q " T ${sym}$" <<<"$symbols" || { echo "Missing app export: ${sym}" >&2; exit 1; }
           done
+          tsymbols=$(xcrun nm -gU build/iphoneos/libDrugTunnel.a)
+          for sym in _DrugStart _DrugStop _DrugFeed _DrugReadBatch _DrugLastError _DrugRecentLogs _DrugClearLogs _DrugSetIPC _DrugSetLogLevel _DrugAppendTunnelEvent _DrugRecordMemoryBeat; do
+            grep -q " T ${sym}$" <<<"$tsymbols" || { echo "Missing tunnel export: ${sym}" >&2; exit 1; }
+          done
+          ls -lh build/iphoneos/libDrug.a build/iphoneos/libDrugTunnel.a
       - name: Build and package iOS arm64 IPA
         script: |
           set -euo pipefail

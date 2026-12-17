@@ -7,13 +7,15 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 )
 
-// Limit retained UDP buffers across flows, not just the packet count per flow.
+// Limit retained UDP buffers and concurrent flows across the 50 MiB iOS NE.
 // Leave space for new flows (including DNS) when existing flows are backlogged.
 const (
-	mobileUDPBudget  = 2_000_000
-	mobileUDPReserve = 256_000
-	// Beyond this point a one-shot resolver flow need not wait for UDP idle timeout.
-	mobileDNSHotFlows = 64
+	mobileUDPBudget   = 768_000
+	mobileUDPReserve  = 160_000
+	// Beyond this small hot set, retire single-shot DNS flows immediately on reply.
+	mobileDNSHotFlows = 8
+	// Hard ceiling on concurrent full-cone UDP entries so QUIC/UDP storms cannot leak RAM.
+	mobileMaxUDPFlows = 192
 )
 
 var mobileUDPBytes atomic.Int64
@@ -49,6 +51,30 @@ func (q *packetQueue) discard() {
 		releaseUDP(b.Cap())
 		b.Release()
 	}
+}
+
+// evictIfFull enforces mobileMaxUDPFlows under u.Lock(), preferring DNS flows first.
+func (u *udpConnectionHandler) evictIfFull(isDNS bool) bool {
+	if len(u.udpConns) < mobileMaxUDPFlows {
+		return true
+	}
+	// First try to retire any single-shot DNS or idle DNS flow.
+	for k, existing := range u.udpConns {
+		if existing.singleDNS.Load() != 0 || existing.dst.Port == 53 {
+			delete(u.udpConns, k)
+			existing.queue.discard()
+			return true
+		}
+	}
+	// Reserve room for DNS queries by evicting one arbitrary non-DNS flow if needed.
+	if isDNS {
+		for k, existing := range u.udpConns {
+			delete(u.udpConns, k)
+			existing.queue.discard()
+			return true
+		}
+	}
+	return false
 }
 
 // Only one-shot requests above the reusable hot set qualify for early retirement.

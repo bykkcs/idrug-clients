@@ -169,9 +169,20 @@ enum SmartGeo {
             return geo.starts(with: Self.geoMagic) ? geo : nil
         }
 
-        // Extract just the geo section from our native compiler's iDrugPkg1 container.
+        // Extract just the geo section from our native compiler's iDrugPkg2 (or legacy iDrugPkg1) container.
         // Refuse to cache a new or mismatched format. Vault authenticates the whole entry.
         func makeEntry(package: Data, config: Data) -> Data? {
+            let magic2 = Data("iDrugPkg2\0".utf8)
+            if package.starts(with: magic2), package.count >= magic2.count + 4 {
+                let pbLen = Int(package.withUnsafeBytes {
+                    $0.loadUnaligned(fromByteOffset: magic2.count, as: UInt32.self).littleEndian
+                })
+                let geoStart = magic2.count + 4 + pbLen
+                guard pbLen > 0, geoStart < package.count else { return nil }
+                let geo = package.dropFirst(geoStart)
+                guard geo.starts(with: Self.geoMagic) else { return nil }
+                return key + geo
+            }
             let magic = Data("iDrugPkg1\0".utf8)
             let offset = magic.count + 4
             guard package.starts(with: magic), package.count >= offset + config.count,
@@ -217,12 +228,12 @@ extension Server {
         }
         if var obs = doc["observatory"] as? ObjectMap {
             obs["enableConcurrency"] = false
-            obs["probeInterval"] = clampedInterval(obs["probeInterval"] as? String, minimumSeconds: 180)
+            obs["probeInterval"] = clampedInterval(obs["probeInterval"] as? String, minimumSeconds: 300)
             doc["observatory"] = obs
         }
         if var burst = doc["burstObservatory"] as? ObjectMap {
             var ping = burst["pingConfig"] as? ObjectMap ?? [:]
-            ping["interval"] = clampedInterval(ping["interval"] as? String, minimumSeconds: 180)
+            ping["interval"] = clampedInterval(ping["interval"] as? String, minimumSeconds: 300)
             if let sampling = ping["sampling"] as? Int, sampling > 2 {
                 ping["sampling"] = 2
             } else if let legacy = ping["samplingCount"] as? Int {
@@ -232,6 +243,29 @@ extension Server {
             burst["pingConfig"] = ping
             doc["burstObservatory"] = burst
         }
+    }
+
+    static func clampMobilePolicy(_ doc: inout ObjectMap) {
+        // Clamp desktop Xray defaults (300s connIdle, 16+ KiB pipe bufferSize) so idle TCP/QUIC
+        // flows release memory and goroutines quickly inside the 50 MiB iOS PacketTunnel budget.
+        var policy = doc["policy"] as? ObjectMap ?? [:]
+        var levels = policy["levels"] as? [String: ObjectMap] ?? [:]
+        var lvl0 = levels["0"] ?? [:]
+        func clampInt(_ key: String, maxVal: Int) {
+            if let existing = lvl0[key] as? Int, existing > 0 {
+                lvl0[key] = min(existing, maxVal)
+            } else {
+                lvl0[key] = maxVal
+            }
+        }
+        clampInt("handshake", maxVal: 4)
+        clampInt("connIdle", maxVal: 45)
+        clampInt("uplinkOnly", maxVal: 1)
+        clampInt("downlinkOnly", maxVal: 2)
+        clampInt("bufferSize", maxVal: 4)
+        levels["0"] = lvl0
+        policy["levels"] = levels
+        doc["policy"] = policy
     }
 
     private static func clampedInterval(_ raw: String?, minimumSeconds: Int) -> String {
@@ -366,7 +400,8 @@ extension Server {
         else { throw SubscriptionError.invalid }
 
         Self.clampMobileObservatory(&doc)
-        // Capture Xray warnings & errors into the bounded in-memory ring buffer without access-log spam.
+        Self.clampMobilePolicy(&doc)
+        // Capture Xray warnings/errors (and info when verbose mode is toggled on) without access-log spam.
         doc["log"] = ["loglevel": "warning", "access": "none"] as ObjectMap
 
         var routing = doc["routing"] as? ObjectMap ?? [:]

@@ -31,6 +31,9 @@ final class SmartSnapshotTests: XCTestCase {
         let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
         try Data([2, 1]).write(to: file, options: .atomic)
         XCTAssertThrowsError(try store.read(b))
+        // Same-size corruption must be repaired on resolve.
+        XCTAssertEqual(try store.resolve(b, incoming: Data([1, 2])), Data([1, 2]))
+        XCTAssertEqual(try store.read(b), Data([1, 2]))
         try store.prune(keeping: nil)
         XCTAssertThrowsError(try store.read(b))
     }
@@ -55,5 +58,20 @@ final class TunnelJournalTests: XCTestCase {
         XCTAssertTrue(reopened.lines().last?.contains("#100 coreFailed 4 KiB code=-2 · bad config") == true)
         try reopened.clear()
         XCTAssertTrue(journal.lines().isEmpty)
+    }
+
+    func testMultibyteNotesRemainReadableUnderByteLimit() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let journal = TunnelJournal(file: file)
+        defer { try? journal.clear() }
+        let note = String(repeating: "ж", count: 600)
+        for attempt in 1...TunnelJournal.capacity {
+            try journal.append(.coreFailed, attempt: attempt, memory: 4096, code: -2, note: note)
+        }
+        let data = try Data(contentsOf: file)
+        XCTAssertLessThanOrEqual(data.count, TunnelJournal.byteLimit)
+        let lines = TunnelJournal(file: file).lines()
+        XCTAssertFalse(lines.isEmpty)
+        XCTAssertTrue(lines.last?.contains("#\(TunnelJournal.capacity) coreFailed") == true)
     }
 }

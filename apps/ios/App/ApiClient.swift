@@ -35,10 +35,12 @@ private final class BoundedTransferDelegate: NSObject, URLSessionDataDelegate, @
 
     private let state = OSAllocatedUnfairLock(uncheckedState: TransferState())
 
-    func attach(limit: Int, continuation: CheckedContinuation<(Data, URLResponse), Error>) {
+    func attach(limit: Int, continuation: CheckedContinuation<(Data, URLResponse), Error>) -> Bool {
         state.withLock { s in
+            guard !s.finished else { return false }
             s.limit = limit
             s.continuation = continuation
+            return true
         }
     }
 
@@ -130,6 +132,9 @@ public final class ApiClient {
     public static let shared = ApiClient()
 
     private let baseURL = "https://idrug.pw"
+    private let appVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+        ?? (Bundle.main.object(forInfoDictionaryKey: "IDrugRelease") as? String)
+        ?? "1.1.2"
 
     public init() {}
 
@@ -140,7 +145,7 @@ public final class ApiClient {
         let osVerStr = "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
 
         var headers: [String: String] = [
-            "User-Agent": "iDrugConnections/1.1.2 (iOS; \(model))",
+            "User-Agent": "iDrugConnections/\(appVersion) (iOS; \(model))",
             "X-Hwid": deviceId,
             "X-iDRUG-Device-ID": deviceId,
             "X-Device-Id": deviceId,
@@ -172,7 +177,7 @@ public final class ApiClient {
         let identity = try Vault.identity()
         var fields = SubscriptionIdentity.headers(url: url, installation: identity, os: version, partnerHWID: partnerHWID)
         if mode == 0 {
-            fields = ["User-Agent": "iDrugConnections/1.1.2 (iOS; private)"]
+            fields = ["User-Agent": "iDrugConnections/\(appVersion) (iOS; private)"]
         } else if mode == 2 && fields["X-Hwid"] != nil {
             fields["X-Hwid"] = SubscriptionIdentity.scopedID(url, identity)
             fields["X-Device-Model"] = "iOS"
@@ -185,7 +190,14 @@ public final class ApiClient {
 
     func fetchSubscriptionBytes(url: URL, partnerHWID: Bool) async throws -> (Data, Usage?) {
         let request = try subscriptionRequest(url: url, partnerHWID: partnerHWID)
-        let (data, response) = try await Self.bounded(request, limit: SubscriptionParser.maxImportBytes, cookies: false)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await Self.bounded(request, limit: SubscriptionParser.maxImportBytes, cookies: false)
+        } catch {
+            try Task.checkCancellation()
+            throw error
+        }
         guard let http = response as? HTTPURLResponse else { throw ApiError.invalidResponse }
         let headers = ["X-iDrug-Error-Code", "X-iDrug-Sub-Status", "X-iDrug-Message"].compactMap { http.value(forHTTPHeaderField: $0) }
         if let message = SubscriptionIdentity.problem(headers: headers, data: data) {
@@ -204,7 +216,13 @@ public final class ApiClient {
         token: String? = nil,
         guestToken: String? = nil
     ) async throws -> Data {
-        guard let url = URL(string: "\(baseURL)\(path)") else {
+        guard path.hasPrefix("/"),
+              let url = URL(string: "\(baseURL)\(path)"),
+              url.scheme == "https",
+              url.host == "idrug.pw",
+              url.user == nil,
+              url.password == nil,
+              url.port == nil else {
             throw ApiError.invalidInput
         }
 
@@ -218,7 +236,7 @@ public final class ApiClient {
             req.setValue("ios", forHTTPHeaderField: "X-iDrug-Client")
             req.setValue("ios", forHTTPHeaderField: "X-iDrug-Channel")
             req.setValue("iDrug Connections", forHTTPHeaderField: "X-iDrug-Client-Name")
-            req.setValue("1.1.2", forHTTPHeaderField: "X-App-Version")
+            req.setValue(appVersion, forHTTPHeaderField: "X-App-Version")
         }
         if body != nil {
             req.setValue(contentType, forHTTPHeaderField: "Content-Type")
@@ -250,6 +268,7 @@ public final class ApiClient {
         } catch let err as SubscriptionError {
             throw err
         } catch {
+            try Task.checkCancellation()
             throw ApiError.networkError(error.localizedDescription)
         }
     }
@@ -268,8 +287,11 @@ public final class ApiClient {
         let task = session.dataTask(with: req)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                delegate.attach(limit: limit, continuation: continuation)
-                task.resume()
+                if delegate.attach(limit: limit, continuation: continuation) {
+                    task.resume()
+                } else {
+                    continuation.resume(throwing: CancellationError())
+                }
             }
         } onCancel: {
             task.cancel()
@@ -340,6 +362,36 @@ public final class ApiClient {
             throw ApiError.invalidResponse
         }
         return PromoQuote(code: code, duration: duration, finalPriceRub: finalPrice, discountRub: discount, bonusDays: bonusDays)
+    }
+
+    public func createPayment(duration: UInt32, promoCode: String, token: String?) async throws -> URL {
+        guard let token, !token.isEmpty else { throw ApiError.loginRequired }
+        var components = URLComponents()
+        var items = [
+            URLQueryItem(name: "location", value: "vless_bundle"),
+            URLQueryItem(name: "duration", value: String(duration)),
+            URLQueryItem(name: "source", value: "web")
+        ]
+        let trimmedPromo = promoCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPromo.isEmpty {
+            items.append(URLQueryItem(name: "promo_code", value: trimmedPromo))
+        }
+        components.queryItems = items
+        let body = Data((components.percentEncodedQuery ?? "").utf8)
+        let data = try await request(
+            path: "/api/pay",
+            method: "POST",
+            body: body,
+            contentType: "application/x-www-form-urlencoded;charset=UTF-8",
+            token: token
+        )
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawURL = (json["payment_url"] as? String) ?? (json["paymentUrl"] as? String),
+              let url = URL(string: rawURL),
+              url.scheme?.lowercased() == "https" else {
+            throw ApiError.invalidResponse
+        }
+        return url
     }
 
     nonisolated private static func geoAsset(_ name: String, limit: Int) async throws -> Data {

@@ -23,6 +23,10 @@ final class ClientTests: XCTestCase {
         photo("Empty")
 
         add.tap()
+        let manual = app.buttons["import.manual"]
+        XCTAssertTrue(manual.waitForExistence(timeout: 10))
+        manual.tap()
+
         let submit = app.buttons["import.submit"]
         XCTAssertTrue(submit.waitForExistence(timeout: 20))
         photo("Import")
@@ -34,11 +38,9 @@ final class ClientTests: XCTestCase {
         app.swipeUp()
         photo("Scrolled")
 
-        XCTAssertTrue(app.buttons["tab.support"].exists)
-
+        app.swipeDown()
         app.tabBars.buttons["Профиль"].tap()
         XCTAssertTrue(app.buttons["Войти через Google"].waitForExistence(timeout: 12))
-        XCTAssertTrue(app.buttons["tab.support"].exists)
         photo("Account")
 
         app.tabBars.buttons["Настройки"].tap()

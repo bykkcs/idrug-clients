@@ -24,7 +24,7 @@ jobs:
         working-directory: apps/ios
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - run: swiftc -frontend -parse {App,PacketTunnel,Tests,UITests}/*.swift
+      - run: swiftc -frontend -parse {App,PacketTunnel,Tests,UITests,Shared,LiveVPN}/*.swift
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27.3'
@@ -61,6 +61,12 @@ jobs:
             apps/ios/build/iphone*
             apps/ios/build/module.json
           key: ${{ steps.native.outputs.cache-primary-key }}
+      - name: Verify native diagnostics exports
+        run: |
+          symbols=$(xcrun nm -gU build/iphoneos/libDrug.a)
+          for sym in _DrugLastError _DrugRecentLogs _DrugClearLogs; do
+            grep -q " T ${sym}$" <<<"$symbols" || { echo "Missing native export: ${sym}" >&2; exit 1; }
+          done
       - name: Restore SwiftPM checkouts and binaries
         uses: actions/cache@v4
         with:

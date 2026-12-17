@@ -419,3 +419,13 @@ extension Server {
         )
     }
 }
+
+extension Array where Element == Server {
+    var isExpiryNotice: Bool {
+        guard count == 3, allSatisfy({ $0.kind.components(separatedBy: " · ").first?.lowercased() == "vless" }) else { return false }
+        let labels = map { $0.name.lowercased() }
+        return labels.contains { $0.contains("подписка закончилась") && $0.contains("idrug.pw") }
+            && labels.contains { $0.contains("продлите подписку") }
+            && labels.contains { $0.contains("обновите подписку") }
+    }
+}

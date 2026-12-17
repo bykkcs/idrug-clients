@@ -6,8 +6,24 @@ import UniformTypeIdentifiers
 
 struct LoginBrowser: UIViewControllerRepresentable {
     let url: URL
+    let onFinish: @MainActor @Sendable () -> Void
+
+    final class Coordinator: NSObject, SFSafariViewControllerDelegate {
+        let onFinish: @MainActor @Sendable () -> Void
+        init(onFinish: @escaping @MainActor @Sendable () -> Void) { self.onFinish = onFinish }
+
+        nonisolated func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+            let finish = onFinish
+            Task { @MainActor in finish() }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(onFinish: onFinish) }
+
     func makeUIViewController(context: Context) -> SFSafariViewController {
-        SFSafariViewController(url: url)
+        let controller = SFSafariViewController(url: url)
+        controller.delegate = context.coordinator
+        return controller
     }
     func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
 }
@@ -81,15 +97,15 @@ struct Root: View {
 
     @State var choosingFile = false
     @State var tab = SectionTab.connection
+    @State var tabBarHidden = false
     @State var importing = false
     @State var scanningQR = false
     @State var fabExpanded = false
     @State var heroVisible = true
     @State var inspectingServer: Server?
     @State var raw = ""
-    @State var partnerHWID = false
+    @State var allowedHWIDOrigin: String?
     @State var filter = LocationFilter.all
-    @State var search = ""
     @State var expanded = false
     @State var showDevices = false
     @State var showSupport = false
@@ -111,9 +127,7 @@ struct Root: View {
                 .tag(SectionTab.connection)
 
             NavigationStack {
-                RoutingView(client: client) {
-                    showSupport = true
-                }
+                RoutingView(client: client, tabBarHidden: $tabBarHidden)
             }
             .tabItem { Label("Маршруты", systemImage: "point.3.connected.trianglepath.dotted") }
             .tag(SectionTab.routing)
@@ -131,6 +145,9 @@ struct Root: View {
         .sensoryFeedback(.selection, trigger: tab)
         .onChange(of: tab) { _, _ in
             if fabExpanded { fabExpanded = false }
+            if tabBarHidden {
+                withAnimation(.easeInOut(duration: 0.2)) { tabBarHidden = false }
+            }
         }
         .task {
             await client.restoreVPN()
@@ -169,7 +186,10 @@ struct Root: View {
             )
         ) {
             if let url = client.safariURL {
-                LoginBrowser(url: url).ignoresSafeArea()
+                LoginBrowser(url: url) {
+                    client.cancelLogin()
+                }
+                .ignoresSafeArea()
             }
         }
         .confirmationDialog(
@@ -196,16 +216,6 @@ struct Root: View {
         } message: {
             Text(client.warning ?? "")
         }
-    }
-
-    var supportToolbarButton: some View {
-        Button {
-            showSupport = true
-        } label: {
-            Label("Поддержка", systemImage: "bubble.left.and.bubble.right")
-        }
-        .tint(Color.drugMint)
-        .accessibilityIdentifier("tab.support")
     }
 
     // MARK: - Confirmation Dialogs (Apple HIG Action Sheets)
@@ -265,22 +275,36 @@ struct Root: View {
         client.run {
             try await client.removeAllLocations()
             latency.removeAll()
-            search = ""
             filter = .all
             expanded = false
         }
     }
 
+    private func partnerOrigin(_ url: URL) -> String? {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        return "\(host):\(url.port ?? 443)"
+    }
+
     // MARK: - Importer Sheet
 
     var importer: some View {
-        NavigationStack {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedLink = URL(string: trimmed)
+        let validLink = parsedLink.flatMap { partnerOrigin($0) != nil ? $0 : nil }
+        let origin = validLink.flatMap { partnerOrigin($0) }
+        let partnerConsent = Binding<Bool>(
+            get: { origin != nil && allowedHWIDOrigin == origin },
+            set: { allowedHWIDOrigin = $0 ? origin : nil }
+        )
+
+        return NavigationStack {
             Form {
                 Section {
-                    QRImport(raw: $raw)
                     ZStack(alignment: .topLeading) {
                         if raw.isEmpty {
-                            Text("https://... или vless://... или конфиг JSON / WireGuard")
+                            Text("Ссылка подписки, URI или JSON")
                                 .font(.callout.monospaced())
                                 .foregroundStyle(.tertiary)
                                 .padding(.top, 8)
@@ -288,39 +312,44 @@ struct Root: View {
                                 .allowsHitTesting(false)
                         }
                         TextEditor(text: $raw)
+                            .scrollContentBackground(.hidden)
                             .font(.callout.monospaced())
-                            .frame(minHeight: 148)
+                            .frame(minHeight: 112)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                             .accessibilityIdentifier("subscription.input")
                     }
 
-                    HStack {
-                        PasteButton(payloadType: String.self) { values in
-                            raw = values.first ?? ""
-                        }
-                        Spacer()
-                        Button("Выбрать файл", systemImage: "doc.badge.plus") {
-                            choosingFile = true
-                        }
+                    PasteButton(payloadType: String.self) { values in
+                        raw = values.first ?? ""
                     }
-                } header: {
-                    Text("Ссылка подписки, URI, Base64 или JSON")
+                    .environment(\.locale, Locale(identifier: "ru"))
                 } footer: {
                     Text("Поддерживаются Smart-маршруты iDrug, Xray JSON, VLESS/VMess/Trojan/Shadowsocks, Clash, sing-box, WireGuard и AmneziaWG.")
                 }
 
-                if let link = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-                   link.scheme?.lowercased() == "https" {
+                Section {
+                    QRImport(raw: $raw)
+                    Button("Выбрать файл", systemImage: "doc.badge.plus") {
+                        choosingFile = true
+                    }
+                }
+
+                if let link = validLink,
+                   SubscriptionIdentity.trusted(link) || hwid != 0 {
                     Section("Идентификация устройства") {
                         if SubscriptionIdentity.trusted(link) {
                             Label(
-                                hwid == 0 ? "Передача HWID отключена в настройках" : "Используется защищённый HWID iDrug",
+                                hwid == 0
+                                    ? "Передача HWID отключена в настройках"
+                                    : hwid == 2
+                                        ? "Используется отдельный HWID для домена iDrug"
+                                        : "Используется защищённый HWID iDrug",
                                 systemImage: "checkmark.shield"
                             )
                             .foregroundStyle(.secondary)
                         } else {
-                            Toggle("Передавать HWID этому серверу", isOn: $partnerHWID)
+                            Toggle("Передавать HWID этому серверу", isOn: partnerConsent)
                             Text("Для \(link.host ?? "внешнего сервера") создаётся изолированный идентификатор. Токен аккаунта iDrug не передаётся.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
@@ -328,20 +357,21 @@ struct Root: View {
                     }
                 }
             }
-            .navigationTitle("Импорт профиля")
+            .navigationTitle("Импорт")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Отмена") { importing = false }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Импорт") {
-                        let text = raw, allowed = partnerHWID
+                    Button("Добавить") {
+                        let text = raw
+                        let allowed = hwid != 0 && origin != nil && allowedHWIDOrigin == origin
                         importing = false
                         client.run { try await client.install(text, partnerHWID: allowed) }
                     }
                     .fontWeight(.semibold)
-                    .disabled(raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || cannotEditLocations)
+                    .disabled(trimmed.isEmpty || cannotEditLocations)
                     .accessibilityIdentifier("import.submit")
                 }
             }
@@ -373,7 +403,7 @@ struct Root: View {
         }
         .onDisappear {
             raw = ""
-            partnerHWID = false
+            allowedHWIDOrigin = nil
         }
     }
 
@@ -461,6 +491,7 @@ struct Root: View {
                 } label: {
                     SettingsLabel(title: "Чат с поддержкой", symbol: "bubble.left.and.bubble.right.fill", color: .drugLeaf)
                 }
+                .accessibilityIdentifier("tab.support")
 
                 if client.status == .connected {
                     Button {
@@ -505,12 +536,9 @@ struct Root: View {
             }
         }
         .softScrollEdge()
+        .scrollTabBarVisibility($tabBarHidden)
         .navigationTitle("Настройки")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                supportToolbarButton
-            }
-        }
+        .toolbar(tabBarHidden ? .hidden : .visible, for: .tabBar)
     }
 }
 
@@ -522,7 +550,10 @@ struct TunnelLogView: View {
         List {
             Section {
                 Button {
-                    UIPasteboard.general.string = client.diagnosticsReport
+                    UIPasteboard.general.setItems(
+                        [[UTType.utf8PlainText.identifier: client.diagnosticsReport]],
+                        options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]
+                    )
                     copied = true
                     Task { @MainActor in
                         try? await Task.sleep(for: .seconds(2))
@@ -530,7 +561,7 @@ struct TunnelLogView: View {
                     }
                 } label: {
                     Label(
-                        copied ? "Скопировано в буфер" : "Скопировать весь отчёт",
+                        copied ? "Скопировано на 2 мин" : "Скопировать весь отчёт",
                         systemImage: copied ? "checkmark.circle.fill" : "doc.on.doc"
                     )
                 }

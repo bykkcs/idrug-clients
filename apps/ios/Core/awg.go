@@ -73,6 +73,7 @@ var (
 	wireEndpoints []wireEndpoint
 	resolveMu     sync.Mutex
 	resolveCancel context.CancelFunc
+	resolveGen    uint64
 )
 
 type wireConfig struct {
@@ -113,7 +114,7 @@ func resolveEndpoint(ctx context.Context, raw string) (string, error) {
 }
 
 // prepareWire parses and resolves WireGuard endpoints outside mu.Lock so DrugStop never blocks on DNS.
-func prepareWire(raw []byte) (*preparedWire, error) {
+func prepareWire(raw []byte, gen uint64) (*preparedWire, error) {
 	var c wireConfig
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, fmt.Errorf("wire json parse: %w", err)
@@ -126,15 +127,23 @@ func prepareWire(raw []byte) (*preparedWire, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	resolveMu.Lock()
+	if startGen.Load() != gen {
+		resolveMu.Unlock()
+		cancel()
+		return nil, errors.New("wire start superseded")
+	}
 	if resolveCancel != nil {
 		resolveCancel()
 	}
 	resolveCancel = cancel
+	resolveGen = gen
 	resolveMu.Unlock()
 	defer func() {
 		cancel()
 		resolveMu.Lock()
-		resolveCancel = nil
+		if resolveGen == gen {
+			resolveCancel = nil
+		}
 		resolveMu.Unlock()
 	}()
 
@@ -151,8 +160,12 @@ func prepareWire(raw []byte) (*preparedWire, error) {
 				return nil, fmt.Errorf("wire endpoint resolve %s: %w", trimmed, err)
 			}
 			lines[i] = "endpoint=" + resolved
+			// Clone both fields so long-lived rebind metadata never pins the UAPI string & private key.
 			if epHost, _, splitErr := net.SplitHostPort(trimmed); splitErr == nil && currentPub != "" && net.ParseIP(epHost) == nil {
-				endpoints = append(endpoints, wireEndpoint{pubHex: currentPub, host: trimmed})
+				endpoints = append(endpoints, wireEndpoint{
+					pubHex: strings.Clone(currentPub),
+					host:   strings.Clone(trimmed),
+				})
 			}
 		}
 	}
@@ -163,8 +176,9 @@ func prepareWire(raw []byte) (*preparedWire, error) {
 	}, nil
 }
 
-func cancelPendingResolve() {
+func invalidateStarts() {
 	resolveMu.Lock()
+	startGen.Add(1)
 	if resolveCancel != nil {
 		resolveCancel()
 		resolveCancel = nil

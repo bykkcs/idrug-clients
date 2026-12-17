@@ -21,11 +21,35 @@ struct SmartSnapshot: Sendable {
         guard Self.identifier(incoming) == digest else { throw Failure.corrupt }
         let file = try location(digest)
         if let existingSize = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-           existingSize == incoming.count {
+           existingSize == incoming.count, matches(file, digest: digest) {
             return incoming
         }
         _ = try publish(incoming, expected: digest)
         return incoming
+    }
+
+    // Repair same-size damaged snapshots before a system On-Demand restart.
+    // Hash in 64 KiB chunks so PacketTunnel never allocates a second launch buffer.
+    private func matches(_ file: URL, digest: Data) -> Bool {
+        do {
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            var hash = SHA256()
+            while true {
+                #if canImport(ObjectiveC)
+                let chunk: Data? = try autoreleasepool {
+                    try handle.read(upToCount: 64 * 1024)
+                }
+                #else
+                let chunk = try handle.read(upToCount: 64 * 1024)
+                #endif
+                guard let chunk, !chunk.isEmpty else { break }
+                hash.update(data: chunk)
+            }
+            return Data(hash.finalize()) == digest
+        } catch {
+            return false
+        }
     }
 
     private func location(_ digest: Data) throws -> URL {

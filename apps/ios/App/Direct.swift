@@ -29,14 +29,20 @@ enum SmartGeo {
             .appendingPathComponent("SmartGeo-v2.json")
     }
 
+    private static let cacheLimit = 12 * 1024 * 1024
+
     static func save(_ snapshot: Snapshot) throws {
+        let data = try JSONEncoder().encode(snapshot)
+        guard data.count <= cacheLimit else { throw SubscriptionError.tooLarge }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(snapshot).write(to: file, options: .atomic)
+        try data.write(to: file, options: .atomic)
     }
 
     static func cached() -> Snapshot? {
-        guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
-              data.count <= 12 * 1024 * 1024 else { return nil }
+        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              (1...cacheLimit).contains(size),
+              let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+              data.count <= cacheLimit else { return nil }
         return try? JSONDecoder().decode(Snapshot.self, from: data)
     }
 }

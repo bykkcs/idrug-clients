@@ -56,8 +56,14 @@ import Network
                 guard let self, let peer = self.peers[key] else { return }
                 let data = prefix + (chunk ?? Data())
                 guard data.count <= 24576, error == nil else { self.peers.removeValue(forKey:key)?.cancel(); return }
-                if !ended && data.range(of:Data("\r\n\r\n".utf8)) == nil { self.receive(key,data); return }
-                let jwt = self.flow?.parse(String(decoding:data,as:UTF8.self))
+                // EOF does not complete an HTTP header. Ignore any body or pipelined request.
+                guard let boundary = data.range(of: Data("\r\n\r\n".utf8)) else {
+                    if ended { self.peers.removeValue(forKey: key)?.cancel() }
+                    else { self.receive(key, data) }
+                    return
+                }
+                let header = String(data: data[..<boundary.lowerBound], encoding: .utf8)
+                let jwt = header.flatMap { self.flow?.parse($0) }
                 let code = jwt == nil ? "400 Bad Request" : "200 OK"
                 let body = jwt == nil ? "Invalid request" : "iDrug • Вернитесь в приложение"
                 let response = "HTTP/1.1 \(code)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n\(body)"

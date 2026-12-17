@@ -16,20 +16,28 @@ const (
 )
 
 var (
-	diagMu    sync.Mutex
-	lastErr   string
-	diagRing  [diagRingCap]string
-	diagHead  int
-	diagCount int
+	diagReplacer = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ")
+	diagMu       sync.Mutex
+	lastErr      string
+	diagRing     [diagRingCap]string
+	diagHead     int
+	diagCount    int
 )
 
 func sanitizeDiag(s string, maxLen int) string {
-	s = strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(s))
+	if maxLen <= 0 {
+		return ""
+	}
+	s = strings.TrimSpace(diagReplacer.Replace(s))
 	if len(s) <= maxLen {
 		return s
 	}
 	if maxLen <= 3 {
-		return s[:maxLen]
+		cut := maxLen
+		for cut > 0 && (s[cut]&0xC0) == 0x80 {
+			cut--
+		}
+		return s[:cut]
 	}
 	cut := maxLen - 3
 	for cut > 0 && (s[cut]&0xC0) == 0x80 {
@@ -116,7 +124,7 @@ func (diagLogHandler) Handle(msg clog.Message) {
 	}
 	switch m := msg.(type) {
 	case *clog.GeneralMessage:
-		if m.Severity > clog.Severity_Warning {
+		if m == nil || m.Severity > clog.Severity_Warning {
 			return
 		}
 		appendDiag(m.String())

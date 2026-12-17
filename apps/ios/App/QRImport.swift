@@ -1,3 +1,4 @@
+import AVFoundation
 import ImageIO
 import PhotosUI
 import SwiftUI
@@ -7,6 +8,34 @@ import Vision
 import VisionKit
 #endif
 
+private func decodeQRCodeFromImageData(_ data: Data?) async -> (String?, String?) {
+    await Task.detached(priority: .userInitiated) { () -> (String?, String?) in
+        guard let data else { return (nil, "Не удалось загрузить изображение.") }
+        guard data.count <= 25 * 1024 * 1024 else { return (nil, "Изображение больше 25 МБ.") }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return (nil, "Неподдерживаемый формат изображения.")
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2048
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return (nil, "Не удалось декодировать изображение.")
+        }
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        let payloads = (request.results ?? [])
+            .compactMap { $0.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if payloads.count == 1 { return (payloads[0], nil) }
+        if payloads.count > 1 { return (nil, "На изображении найдено несколько QR-кодов. Обрежьте нужный код.") }
+        return (nil, "Читаемый QR-код не найден.")
+    }.value
+}
+
+/// Separate Form rows so SwiftUI never collides Button and PhotosPicker taps inside a single row.
 struct QRImport: View {
     @Binding var raw: String
     @State private var photo: PhotosPickerItem?
@@ -14,32 +43,32 @@ struct QRImport: View {
     @State private var decodingPhoto = false
     @State private var errorMessage: String?
 
-    private var canScanWithCamera: Bool {
+    private var cameraSupported: Bool {
         #if canImport(VisionKit) && !targetEnvironment(simulator)
-        DataScannerViewController.isSupported && DataScannerViewController.isAvailable
+        DataScannerViewController.isSupported
         #else
         false
         #endif
     }
 
     var body: some View {
-        HStack(spacing: 12) {
-            if canScanWithCamera {
+        Group {
+            if cameraSupported {
                 Button {
                     scanningCamera = true
                 } label: {
-                    Label("Камера QR", systemImage: "qrcode.viewfinder")
+                    Label("Сканировать QR камерой", systemImage: "qrcode.viewfinder")
                 }
             }
 
             PhotosPicker(selection: $photo, matching: .images) {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     if decodingPhoto {
                         ProgressView().controlSize(.small)
                     } else {
                         Image(systemName: "photo.badge.plus")
                     }
-                    Text(decodingPhoto ? "Чтение…" : "QR из фото")
+                    Text(decodingPhoto ? "Чтение QR…" : "Выбрать QR из фото")
                 }
             }
             .disabled(decodingPhoto)
@@ -59,28 +88,7 @@ struct QRImport: View {
             }
             let data = try? await item.loadTransferable(type: Data.self)
             guard !Task.isCancelled else { return }
-            let outcome = await Task.detached(priority: .userInitiated) { () -> (String?, String?) in
-                guard let data else { return (nil, "Не удалось загрузить изображение.") }
-                guard data.count <= 25 * 1024 * 1024 else { return (nil, "Изображение больше 25 МБ.") }
-                guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-                    return (nil, "Неподдерживаемый формат изображения.")
-                }
-                let options: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 2048
-                ]
-                guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-                    return (nil, "Не удалось декодировать изображение.")
-                }
-                let request = VNDetectBarcodesRequest()
-                request.symbologies = [.qr]
-                try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-                let payloads = (request.results ?? []).compactMap(\.payloadStringValue).filter { !$0.isEmpty }
-                if payloads.count == 1 { return (payloads[0], nil) }
-                if payloads.count > 1 { return (nil, "На изображении найдено несколько QR-кодов. Обрежьте нужный код.") }
-                return (nil, "Читаемый QR-код не найден.")
-            }.value
+            let outcome = await decodeQRCodeFromImageData(data)
             guard !Task.isCancelled else { return }
             if let value = outcome.0 {
                 raw = value
@@ -102,12 +110,24 @@ struct QRImport: View {
 struct LiveQRScannerSheet: View {
     let onScan: @MainActor (String) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @State private var cameraState: CameraPermissionState = .checking
+    @State private var photo: PhotosPickerItem?
+    @State private var decodingPhoto = false
+    @State private var errorMessage: String?
+
+    private enum CameraPermissionState {
+        case checking, authorized, denied, unsupported
+    }
 
     var body: some View {
         NavigationStack {
             ZStack {
-                #if canImport(VisionKit) && !targetEnvironment(simulator)
-                if DataScannerViewController.isSupported && DataScannerViewController.isAvailable {
+                switch cameraState {
+                case .checking:
+                    ProgressView("Подготовка камеры…")
+                case .authorized:
+                    #if canImport(VisionKit) && !targetEnvironment(simulator)
                     LiveQRScannerRepresentable(onScan: onScan)
                         .ignoresSafeArea()
                     VStack {
@@ -115,20 +135,34 @@ struct LiveQRScannerSheet: View {
                         cameraHintPill
                             .padding(.bottom, 28)
                     }
-                } else {
-                    ContentUnavailableView(
-                        "Сканер недоступен",
-                        systemImage: "qrcode.viewfinder",
-                        description: Text("Используйте импорт QR-кода из фото или вставьте ссылку вручную.")
-                    )
+                    #else
+                    unsupportedView
+                    #endif
+                case .denied:
+                    ContentUnavailableView {
+                        Label("Нет доступа к камере", systemImage: "camera.fill")
+                    } description: {
+                        Text("Разрешите доступ к камере в настройках iPhone или выберите QR-код из галереи.")
+                    } actions: {
+                        Button("Открыть Настройки") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                openURL(url)
+                            }
+                        }
+                        .contentPrimaryButton()
+
+                        photoPickerButton
+                            .contentSecondaryButton()
+                    }
+                case .unsupported:
+                    unsupportedView
                 }
-                #else
-                ContentUnavailableView(
-                    "Сканер камеры доступен на iPhone",
-                    systemImage: "qrcode.viewfinder",
-                    description: Text("В симуляторе используйте вставку ссылки или выбор файла.")
-                )
-                #endif
+
+                if decodingPhoto {
+                    ProgressView("Распознавание QR…")
+                        .padding(20)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
             }
             .navigationTitle("Сканировать QR")
             .navigationBarTitleDisplayMode(.inline)
@@ -136,8 +170,85 @@ struct LiveQRScannerSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Закрыть") { dismiss() }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    PhotosPicker(selection: $photo, matching: .images) {
+                        Label("Из фото", systemImage: "photo")
+                    }
+                    .disabled(decodingPhoto)
+                }
+            }
+            .task {
+                await resolveCameraPermission()
+            }
+            .task(id: photo) {
+                guard let item = photo else { return }
+                decodingPhoto = true
+                defer {
+                    decodingPhoto = false
+                    photo = nil
+                }
+                let data = try? await item.loadTransferable(type: Data.self)
+                guard !Task.isCancelled else { return }
+                let outcome = await decodeQRCodeFromImageData(data)
+                guard !Task.isCancelled else { return }
+                if let value = outcome.0 {
+                    onScan(value)
+                } else {
+                    errorMessage = outcome.1 ?? "Читаемый QR-код не найден."
+                }
+            }
+            .alert("QR-код", isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            )) {
+                Button("ОК", role: .cancel) {}
+            } message: {
+                Text(errorMessage ?? "")
             }
         }
+    }
+
+    private var unsupportedView: some View {
+        ContentUnavailableView {
+            Label("Сканер камеры недоступен", systemImage: "qrcode.viewfinder")
+        } description: {
+            Text("Вы можете выбрать скриншот с QR-кодом из фото.")
+        } actions: {
+            photoPickerButton
+                .contentPrimaryButton()
+        }
+    }
+
+    private var photoPickerButton: some View {
+        PhotosPicker(selection: $photo, matching: .images) {
+            Label("Выбрать QR из фото", systemImage: "photo.badge.plus")
+        }
+        .disabled(decodingPhoto)
+    }
+
+    private func resolveCameraPermission() async {
+        #if canImport(VisionKit) && !targetEnvironment(simulator)
+        guard DataScannerViewController.isSupported else {
+            cameraState = .unsupported
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            cameraState = DataScannerViewController.isAvailable ? .authorized : .unsupported
+        case .notDetermined:
+            let granted = await AVCaptureDevice.requestAccess(for: .video)
+            guard !Task.isCancelled else { return }
+            cameraState = granted
+                ? (DataScannerViewController.isAvailable ? .authorized : .unsupported)
+                : .denied
+        case .denied, .restricted:
+            cameraState = .denied
+        @unknown default:
+            cameraState = .denied
+        }
+        #else
+        cameraState = .unsupported
+        #endif
     }
 
     @ViewBuilder private var cameraHintPill: some View {
@@ -159,11 +270,13 @@ struct LiveQRScannerSheet: View {
 }
 
 #if canImport(VisionKit) && !targetEnvironment(simulator)
-private struct LiveQRScannerRepresentable: UIViewControllerRepresentable {
-    let onScan: @MainActor (String) -> Void
+@MainActor
+private final class QRScannerHostController: UIViewController {
+    private let scanner: DataScannerViewController
+    private var started = false
 
-    func makeUIViewController(context: Context) -> DataScannerViewController {
-        let controller = DataScannerViewController(
+    init(delegate: DataScannerViewControllerDelegate) {
+        self.scanner = DataScannerViewController(
             recognizedDataTypes: [.barcode(symbologies: [.qr])],
             qualityLevel: .balanced,
             recognizesMultipleItems: false,
@@ -171,19 +284,66 @@ private struct LiveQRScannerRepresentable: UIViewControllerRepresentable {
             isGuidanceEnabled: false,
             isHighlightingEnabled: true
         )
-        controller.delegate = context.coordinator
-        try? controller.startScanning()
-        return controller
+        super.init(nibName: nil, bundle: nil)
+        self.scanner.delegate = delegate
     }
 
-    func updateUIViewController(_ uiViewController: DataScannerViewController, context: Context) {
-        if !uiViewController.isScanning {
-            try? uiViewController.startScanning()
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        addChild(scanner)
+        scanner.view.frame = view.bounds
+        scanner.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(scanner.view)
+        scanner.didMove(toParent: self)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        startIfPossible()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        stop()
+    }
+
+    func startIfPossible() {
+        guard !started, DataScannerViewController.isAvailable else { return }
+        do {
+            try scanner.startScanning()
+            started = true
+        } catch {
+            started = false
         }
     }
 
-    static func dismantleUIViewController(_ uiViewController: DataScannerViewController, coordinator: Coordinator) {
-        uiViewController.stopScanning()
+    func stop() {
+        if scanner.isScanning {
+            scanner.stopScanning()
+        }
+        started = false
+    }
+}
+
+private struct LiveQRScannerRepresentable: UIViewControllerRepresentable {
+    let onScan: @MainActor (String) -> Void
+
+    func makeUIViewController(context: Context) -> QRScannerHostController {
+        QRScannerHostController(delegate: context.coordinator)
+    }
+
+    func updateUIViewController(_ uiViewController: QRScannerHostController, context: Context) {
+        if uiViewController.view.window != nil && !context.coordinator.delivered {
+            uiViewController.startIfPossible()
+        }
+    }
+
+    static func dismantleUIViewController(_ uiViewController: QRScannerHostController, coordinator: Coordinator) {
+        uiViewController.stop()
     }
 
     func makeCoordinator() -> Coordinator {
@@ -193,7 +353,7 @@ private struct LiveQRScannerRepresentable: UIViewControllerRepresentable {
     @MainActor
     final class Coordinator: NSObject, DataScannerViewControllerDelegate {
         private let onScan: @MainActor (String) -> Void
-        private var delivered = false
+        fileprivate var delivered = false
 
         init(onScan: @escaping @MainActor (String) -> Void) {
             self.onScan = onScan
@@ -207,6 +367,7 @@ private struct LiveQRScannerRepresentable: UIViewControllerRepresentable {
                    !payload.isEmpty {
                     delivered = true
                     scanner.stopScanning()
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
                     onScan(payload)
                     return
                 }
@@ -215,6 +376,10 @@ private struct LiveQRScannerRepresentable: UIViewControllerRepresentable {
 
         func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
             deliver(addedItems, from: dataScanner)
+        }
+
+        func dataScanner(_ dataScanner: DataScannerViewController, didUpdate updatedItems: [RecognizedItem], allItems: [RecognizedItem]) {
+            deliver(updatedItems, from: dataScanner)
         }
 
         func dataScanner(_ dataScanner: DataScannerViewController, didTapOn item: RecognizedItem) {

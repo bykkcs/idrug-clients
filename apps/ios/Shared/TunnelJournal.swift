@@ -11,6 +11,7 @@ struct TunnelJournal: Sendable {
     let file: URL
     private static let lock = NSLock()
     static let capacity = 60
+    static let byteLimit = 65_536
 
     #if os(iOS)
     static var local: Self {
@@ -19,8 +20,10 @@ struct TunnelJournal: Sendable {
     #endif
 
     private func readLinesUnlocked() -> [String] {
-        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              size <= 131_072, let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+              let size = (attrs[.size] as? NSNumber)?.intValue,
+              size <= Self.byteLimit,
+              let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
         return text.split(separator: "\n").suffix(Self.capacity).map(String.init)
     }
 
@@ -44,8 +47,10 @@ struct TunnelJournal: Sendable {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if clean.isEmpty {
                 extra = ""
-            } else if clean.count > 240 {
-                extra = " · " + clean.prefix(237) + "..."
+            } else if clean.count > 240 || clean.utf8.count > 960 {
+                var prefix = clean.prefix(237)
+                while prefix.utf8.count > 957 { prefix = prefix.dropLast() }
+                extra = " · " + prefix + "..."
             } else {
                 extra = " · " + clean
             }
@@ -53,7 +58,14 @@ struct TunnelJournal: Sendable {
             extra = ""
         }
         events.append("\(timestamp) #\(attempt) \(stage.rawValue) \(memory / 1024) KiB\(detail)\(extra)")
-        let data = Data(events.suffix(Self.capacity).joined(separator: "\n").utf8)
+        // Bound total UTF-8 bytes as well as line count so multibyte notes never exceed read cap.
+        var retained = events.suffix(Self.capacity)
+        var totalBytes = retained.reduce(0) { $0 + $1.utf8.count + 1 } - 1
+        while totalBytes > Self.byteLimit, let oldest = retained.first {
+            totalBytes -= oldest.utf8.count + 1
+            retained = retained.dropFirst()
+        }
+        let data = Data(retained.joined(separator: "\n").utf8)
         #if os(iOS)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])

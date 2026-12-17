@@ -97,23 +97,33 @@ enum SmartGeo {
 
     private static var file: URL { directory.appendingPathComponent("SmartGeo-v3.plist") }
 
+    private static let cacheLimit = 13 << 20
+
     static func save(_ asset: Asset) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        try encoder.encode(asset).write(to: file, options: .atomic)
+        let encoded = try encoder.encode(asset)
+        guard encoded.count <= cacheLimit else { throw SubscriptionError.tooLarge }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try encoded.write(to: file, options: .atomic)
     }
 
     static func cached() -> Asset? {
         if FileManager.default.fileExists(atPath: file.path) {
-            guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
-                  data.count <= 13 << 20 else { return nil }
+            guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  (1...cacheLimit).contains(size),
+                  let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+                  data.count <= cacheLimit else { return nil }
             return try? Asset.read(data)
         }
         let legacy = directory.appendingPathComponent("SmartGeo-v2.json")
-        guard let bytes = try? Data(contentsOf: legacy, options: .mappedIfSafe),
+        guard let size = try? legacy.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              (1...(12 << 20)).contains(size),
+              let bytes = try? Data(contentsOf: legacy, options: .mappedIfSafe),
               bytes.count <= 12 << 20, let migrated = try? Asset.migrate(bytes) else { return nil }
-        try? save(migrated)
+        if (try? save(migrated)) != nil {
+            try? FileManager.default.removeItem(at: legacy)
+        }
         return migrated
     }
 
@@ -299,8 +309,8 @@ extension Server {
                     let code = String(value.drop(while: { $0 != ":" }).dropFirst()).lowercased()
                     let alias = (kind == "ip" && code == "ru") ? "ru-country" : code
                     if let items = loaded?[kind]?[code]
-                        ?? fallbackResources[kind]?[code]
                         ?? loaded?[kind]?[alias]
+                        ?? fallbackResources[kind]?[code]
                         ?? fallbackResources[kind]?[alias] {
                         guard items.count <= budget else { throw SubscriptionError.tooLarge }
                         budget -= items.count

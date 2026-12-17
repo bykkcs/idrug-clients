@@ -17,6 +17,7 @@ import SwiftUI
     @Published private(set) var geoDate = UserDefaults.standard.object(forKey: "geo.v2.checked") as? Date
     @Published private(set) var geoFailure: String?
     private var lastGeoAttempt = Date.distantPast
+    private var lastAutoRefreshAttempt = Date.distantPast
     private var lastLoggedMemory = Date.distantPast
     private var connectStartedAt: Date?
     private var wasConnecting = false
@@ -88,21 +89,23 @@ import SwiftUI
     }
 
     func refreshTunnelJournal(clear: Bool = false, retry: Bool = true) {
+        let shouldClear = clear || UserDefaults.standard.bool(forKey: "vpn.pendingLogClear")
         guard status == .connected,
               let session = manager?.connection as? NETunnelProviderSession else { return }
         journalRequest += 1
         let request = journalRequest
         do {
-            try session.sendProviderMessage(Data([clear ? 3 : 2])) { [weak self] data in
+            try session.sendProviderMessage(Data([shouldClear ? 3 : 2])) { [weak self] data in
                 let events = data.flatMap { try? JSONDecoder().decode([String].self, from: $0) }
                 Task { @MainActor in
                     guard let self, self.journalRequest == request else { return }
                     if let events {
+                        if shouldClear { UserDefaults.standard.removeObject(forKey: "vpn.pendingLogClear") }
                         self.storeTunnelEvents(events)
                     } else if retry && self.status == .connected {
                         try? await Task.sleep(for: .milliseconds(400))
                         guard self.journalRequest == request, self.status == .connected else { return }
-                        self.refreshTunnelJournal(clear: clear, retry: false)
+                        self.refreshTunnelJournal(clear: shouldClear, retry: false)
                     } else if self.status == .connected {
                         self.record("PacketTunnel · журнал не ответил")
                     }
@@ -146,11 +149,16 @@ import SwiftUI
     }
 
     func clearJournal() {
+        journalRequest += 1
         journal = []
         tunnelEvents = []
         UserDefaults.standard.removeObject(forKey: "vpn.events")
         UserDefaults.standard.removeObject(forKey: "vpn.tunnelEvents")
-        refreshTunnelJournal(clear: true)
+        if status == .connected {
+            refreshTunnelJournal(clear: true)
+        } else {
+            UserDefaults.standard.set(true, forKey: "vpn.pendingLogClear")
+        }
     }
 
     func refreshGeo(manual: Bool = false) async {
@@ -171,6 +179,8 @@ import SwiftUI
             UserDefaults.standard.set(geoDate, forKey: "geo.v2.checked")
             geoFailure = nil
             record((result.changed ? "Базы обновлены" : "Базы актуальны") + " · \(result.count) правил")
+        } catch is CancellationError {
+            return
         } catch {
             let reason: String
             if case ApiError.serverError(let code) = error { reason = "HTTP \(code)" }
@@ -332,6 +342,7 @@ import SwiftUI
             if diagnostics { sampleAppMemory() }
             return
         }
+        if diagnostics { sampleAppMemory() }
         let connectionDate = started
         try? session.sendProviderMessage(Data([1])) { [weak self] data in
             guard let data, let values = try? JSONDecoder().decode([UInt64].self, from: data), values.count >= 2 else { return }
@@ -361,6 +372,7 @@ import SwiftUI
         Task {
             defer { busy = false }
             do { try await action() }
+            catch is CancellationError { return }
             catch let e as ApiError { warning = e.localizedDescription }
             catch let e as SubscriptionError { warning = e.localizedDescription }
             catch { warning = "Операция не выполнена · \((error as NSError).code)" }
@@ -373,6 +385,7 @@ import SwiftUI
         Task {
             defer { vpnBusy = false }
             do { try await action() }
+            catch is CancellationError { return }
             catch let e as ApiError {
                 record("Ошибка VPN: \(e.localizedDescription)")
                 warning = e.localizedDescription
@@ -524,11 +537,17 @@ import SwiftUI
         record("Запуск PacketTunnel #\(attempt)")
         connectStartedAt = Date()
         wasConnecting = true
-        if snapshot != nil {
-            guard let session = m.connection as? NETunnelProviderSession else { throw ApiError.invalidInput }
-            try session.startTunnel(options: ["smartLzfse": prepared as NSData])
-        } else {
-            try m.connection.startVPNTunnel()
+        do {
+            if snapshot != nil {
+                guard let session = m.connection as? NETunnelProviderSession else { throw ApiError.invalidInput }
+                try session.startTunnel(options: ["smartLzfse": prepared as NSData])
+            } else {
+                try m.connection.startVPNTunnel()
+            }
+        } catch {
+            connectStartedAt = nil
+            wasConnecting = false
+            throw error
         }
         sync()
     }
@@ -564,9 +583,9 @@ import SwiftUI
     }
 
     func selectServer(_ id: String, dns: String, killSwitch: Bool = false) {
-        guard library.selected != id, library.servers.contains(where: { $0.id == id }) else { return }
+        guard !vpnBusy, library.selected != id, library.servers.contains(where: { $0.id == id }) else { return }
         edit { $0.selected = id }
-        guard !inactive else { return }
+        guard library.selected == id, !inactive else { return }
         runVPN {
             await self.restoreVPN()
             if let issue = self.vpnIssue { throw ApiError.networkError(issue) }
@@ -616,8 +635,9 @@ import SwiftUI
     }
 
     func install(_ raw: String, official: Bool = false, partnerHWID: Bool = false) async throws {
-        guard inactive else { throw ApiError.networkError("Для обновления подписки отключите VPN.") }
+        guard inactive, !vpnBusy else { throw ApiError.networkError("Для обновления подписки отключите VPN.") }
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw SubscriptionError.invalid }
         let url = text.lowercased().hasPrefix("https://") ? URL(string: text) : nil
         let data: Data
         var usage: Usage?
@@ -626,14 +646,16 @@ import SwiftUI
         } else {
             data = Data(text.utf8)
         }
+        try Task.checkCancellation()
         let (servers, rejected, archive) = try await ProfileWork.shared.perform {
             let parsed = try Server.parseBundle(data)
             return (parsed.servers, parsed.rejected, try ResourceArchive(parsed.resources))
         }
+        guard !servers.isEmpty else { throw SubscriptionError.invalid }
         if servers.isExpiryNotice {
-            throw ApiError.networkError("Подписка закончилась. Продлите её в личном кабинете и обновите ссылку. Сохранённые локации не изменены.")
+            throw ApiError.networkError("Подписка закончилась. Продлите её в профиле и обновите подписку. Сохранённые локации не изменены.")
         }
-        guard inactive else { throw ApiError.stale }
+        guard inactive, !vpnBusy else { throw ApiError.stale }
         var next = library
         next.removedLocally = nil
         let refreshSameSource = (official && next.official) || (url != nil && next.source == url)
@@ -740,20 +762,29 @@ import SwiftUI
 
     func autoRefresh() {
         let prefs = UserDefaults.standard
+        let now = Date()
         guard !busy, !loginActive, !vpnBusy, inactive, library.source != nil,
               prefs.object(forKey: "autoUpdate") as? Bool ?? true,
               !(ProcessInfo.processInfo.isLowPowerModeEnabled && (prefs.object(forKey: "deferLow") as? Bool ?? true)),
-              Date().timeIntervalSince(prefs.object(forKey: "lastRefresh") as? Date ?? .distantPast) >= Double(prefs.object(forKey: "hours") as? Int ?? 6) * 3600
+              now.timeIntervalSince(lastAutoRefreshAttempt) >= 300,
+              now.timeIntervalSince(prefs.object(forKey: "lastRefresh") as? Date ?? .distantPast) >= Double(prefs.object(forKey: "hours") as? Int ?? 6) * 3600
         else { return }
-        prefs.set(Date(), forKey: "lastRefresh")
-        run { try await self.reload() }
+        lastAutoRefreshAttempt = now
+        busy = true
+        Task {
+            defer { busy = false }
+            do { try await self.reload() }
+            catch is CancellationError { return }
+            catch { self.record("Автообновление: \(error.localizedDescription)") }
+        }
     }
 
     func pullToRefresh() async {
-        guard inactive, !busy, !loginActive, library.source != nil else { return }
+        guard inactive, !busy, !vpnBusy, !loginActive, library.source != nil else { return }
         busy = true
         defer { busy = false }
         do { try await reload() }
+        catch is CancellationError { return }
         catch { warning = error.localizedDescription }
     }
 
@@ -772,15 +803,31 @@ import SwiftUI
             root = try await ApiClient.shared.getProfile(token: jwt)
             activeJWT = jwt
         } catch ApiError.expired {
-            if let renewed = try? await renewFirebaseSessionToken() {
+            let renewed: String?
+            do {
+                renewed = try await renewFirebaseSessionToken()
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Keep session intact on transient offline/5xx renewal errors.
+                throw error
+            }
+            guard let renewed else {
+                clearSessionState(removeOfficialProfiles: false)
+                throw ApiError.expired
+            }
+            do {
                 root = try await ApiClient.shared.getProfile(token: renewed)
                 activeJWT = renewed
-            } else {
+            } catch ApiError.expired {
                 clearSessionState(removeOfficialProfiles: false)
                 throw ApiError.expired
             }
         }
-
+        try Task.checkCancellation()
+        if let current = Vault.token, current != jwt, current != activeJWT {
+            throw ApiError.stale
+        }
         try Vault.save("jwt", Data(activeJWT.utf8))
         signedIn = true
         let user = root["user"] as? [String: Any]
@@ -802,10 +849,12 @@ import SwiftUI
 
         var partialError: Error?
         do { try await loadDevices(activeJWT) }
+        catch is CancellationError { throw CancellationError() }
         catch { partialError = error }
 
         let shouldUpdate = UserDefaults.standard.object(forKey: "autoUpdate") as? Bool ?? true
-        if inactive,
+        if inactive, !vpnBusy,
+           Vault.token == activeJWT,
            (restore || (library.removedLocally != true && (library.servers.isEmpty || shouldUpdate))),
            let link = subscription?["subscription_url"] as? String,
            link.hasPrefix("https://"),
@@ -817,6 +866,7 @@ import SwiftUI
 
     func loadDevices(_ jwt: String) async throws {
         let response = try await ApiClient.shared.getDevices(token: jwt)
+        guard Vault.token == jwt else { throw ApiError.stale }
         deviceLimit = response["limit"] as? Int
         deviceCount = response["used"] as? Int
         devices = (response["devices"] as? [[String: Any]] ?? []).compactMap {

@@ -88,27 +88,38 @@ extension Server {
 
 extension Root {
     var home: some View {
-        homeScrollContent
+        ZStack(alignment: .bottomTrailing) {
+            homeScrollContent
+            if fabExpanded {
+                Color.black.opacity(0.001)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(reduceMotion ? .none : .spring(response: 0.30, dampingFraction: 0.82)) {
+                            fabExpanded = false
+                        }
+                    }
+            }
+            floatingImportFAB
+        }
         .navigationTitle("iDrug")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(tabBarHidden ? .hidden : .visible, for: .tabBar)
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button("Добавить", systemImage: "plus") {
-                    importing = true
-                }
-                .disabled(cannotEditLocations)
-                .accessibilityIdentifier("import.add")
-            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if !heroVisible, client.current != nil, !client.library.servers.isExpiryNotice {
                     compactToolbarConnectButton
                 }
-                supportToolbarButton
                 if client.busy {
                     ProgressView()
-                } else {
+                } else if !client.library.servers.isEmpty {
                     locationsMenu
                 }
+            }
+        }
+        .sheet(isPresented: $scanningQR) {
+            LiveQRScannerSheet { scanned in
+                scanningQR = false
+                client.run { try await client.install(scanned) }
             }
         }
         .sheet(item: $inspectingServer) { server in
@@ -125,16 +136,24 @@ extension Root {
     }
 
     @ViewBuilder private var homeScrollContent: some View {
-        let list = List {
+        List {
             if client.library.servers.isExpiryNotice {
                 Section {
                     Label("Подписка закончилась", systemImage: "clock.badge.exclamationmark")
+                        .font(.headline)
                     if client.library.source != nil {
-                        Button("Обновить после продления") { client.run { try await client.reload() } }
-                            .disabled(cannotEditLocations)
-                    }
-                    Button("Удалить с iPhone", role: .destructive) { confirmation = .removeAllLocations }
+                        Button("Обновить после продления") {
+                            client.run { try await client.reload() }
+                        }
                         .disabled(cannotEditLocations)
+                    }
+                    Button("Продлить в профиле") {
+                        tab = .account
+                    }
+                    Button("Удалить с iPhone", role: .destructive) {
+                        confirmation = .removeAllLocations
+                    }
+                    .disabled(cannotEditLocations)
                 }
             } else {
                 Section {
@@ -156,9 +175,9 @@ extension Root {
                     if filteredServers.isEmpty {
                         Section {
                             ContentUnavailableView(
-                                filter == .favorites ? "Нет избранных локаций" : "Ничего не найдено",
-                                systemImage: filter == .favorites ? "star" : "magnifyingglass",
-                                description: Text("Попробуйте изменить фильтр или поисковый запрос.")
+                                filter == .favorites ? "Нет избранных локаций" : "Нет локаций",
+                                systemImage: filter == .favorites ? "star" : "globe",
+                                description: Text("Переключите фильтр выше.")
                             )
                             .listRowBackground(Color.clear)
                         }
@@ -169,22 +188,18 @@ extension Root {
                     }
                 }
             }
+
+            Section {
+                Color.clear
+                    .frame(height: 76)
+                    .listRowBackground(Color.clear)
+            }
         }
         .listStyle(.insetGrouped)
         .softScrollEdge()
-        .scrollDismissesKeyboard(.interactively)
+        .scrollTabBarVisibility($tabBarHidden)
         .refreshable {
             await client.pullToRefresh()
-        }
-
-        if client.library.servers.isEmpty {
-            list
-        } else {
-            list.searchable(
-                text: $search,
-                placement: .navigationBarDrawer(displayMode: .automatic),
-                prompt: "Локация или протокол"
-            )
         }
     }
 
@@ -216,6 +231,91 @@ extension Root {
         }
         .disabled(client.vpnBusy || client.status == .disconnecting)
         .accessibilityLabel(connected ? "Отключить VPN" : "Подключить VPN")
+    }
+
+    // MARK: - Floating Liquid Glass FAB Menu (Single Import Entry Point)
+
+    private var floatingImportFAB: some View {
+        LiquidGlassGroup(spacing: 12) {
+            VStack(alignment: .trailing, spacing: 10) {
+                if fabExpanded {
+                    Button {
+                        fabExpanded = false
+                        let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if clip.isEmpty {
+                            client.warning = "Буфер обмена пуст. Скопируйте ссылку подписки или конфиг."
+                        } else {
+                            client.run { try await client.install(clip) }
+                        }
+                    } label: {
+                        Label("Вставить из буфера", systemImage: "doc.on.clipboard")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .liquidGlassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(cannotEditLocations)
+                    .glassMorphID("fab.paste", in: fabGlass)
+                    .glassMorphTransition(reduceMotion: reduceMotion)
+
+                    Button {
+                        fabExpanded = false
+                        scanningQR = true
+                    } label: {
+                        Label("Сканировать QR", systemImage: "qrcode.viewfinder")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .liquidGlassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(cannotEditLocations)
+                    .glassMorphID("fab.qr", in: fabGlass)
+                    .glassMorphTransition(reduceMotion: reduceMotion)
+
+                    Button {
+                        fabExpanded = false
+                        importing = true
+                    } label: {
+                        Label("Файл или вручную", systemImage: "doc.badge.plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .liquidGlassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(cannotEditLocations)
+                    .glassMorphID("fab.manual", in: fabGlass)
+                    .glassMorphTransition(reduceMotion: reduceMotion)
+                    .accessibilityIdentifier("import.manual")
+                }
+
+                Button {
+                    withAnimation(reduceMotion ? .none : .spring(response: 0.32, dampingFraction: 0.80)) {
+                        fabExpanded.toggle()
+                    }
+                } label: {
+                    Image(systemName: fabExpanded ? "xmark" : "plus")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(fabExpanded ? Color.primary : Color.drugLeaf)
+                        .frame(width: 54, height: 54)
+                        .contentShape(Circle())
+                        .liquidGlassOrb(tint: .drugLeaf, active: fabExpanded)
+                }
+                .buttonStyle(.plain)
+                .disabled(cannotEditLocations)
+                .sensoryFeedback(.selection, trigger: fabExpanded)
+                .glassMorphID("fab.main", in: fabGlass)
+                .accessibilityIdentifier("import.add")
+                .accessibilityLabel(fabExpanded ? "Закрыть меню импорта" : "Добавить подписку")
+            }
+            .padding(.trailing, 18)
+            .padding(.bottom, 14)
+        }
     }
 
     // MARK: - Locations Section Controls (1:1 Android SectionHeader: Ping, Grid/List, Sync)
@@ -280,29 +380,10 @@ extension Root {
 
     private var locationsMenu: some View {
         Menu {
-            Button(testing ? "Остановить замер" : "Измерить задержку", systemImage: testing ? "stop.circle" : "speedometer") {
-                if testing { latencyTask?.cancel() } else { measureAll() }
+            Button("Удалить подписку и локации", systemImage: "trash", role: .destructive) {
+                confirmation = .removeAllLocations
             }
-            .disabled(!testing && filteredServers.isEmpty)
-
-            Button(locationsGrid ? "Вид: Список" : "Вид: Сетка", systemImage: locationsGrid ? "list.bullet" : "square.grid.2x2") {
-                locationsGrid.toggle()
-            }
-
-            if client.library.source != nil {
-                Button("Обновить подписку", systemImage: "arrow.clockwise") {
-                    client.run { try await client.reload() }
-                }
-                .disabled(cannotEditLocations)
-            }
-
-            if !client.library.servers.isEmpty {
-                Divider()
-                Button("Удалить подписку и серверы", systemImage: "trash", role: .destructive) {
-                    confirmation = .removeAllLocations
-                }
-                .disabled(cannotEditLocations)
-            }
+            .disabled(cannotEditLocations)
         } label: {
             Label("Действия", systemImage: "ellipsis.circle")
         }
@@ -383,7 +464,9 @@ extension Root {
                 Button {
                     latencyTask?.cancel()
                     if client.current == nil && client.inactive {
-                        importing = true
+                        withAnimation(reduceMotion ? .none : .spring(response: 0.32, dampingFraction: 0.80)) {
+                            fabExpanded = true
+                        }
                     } else {
                         client.runVPN {
                             try await client.toggle(dns: dns, killSwitch: killSwitch)
@@ -421,33 +504,31 @@ extension Root {
                 .accessibilityValue(client.current?.title ?? "Локация не выбрана")
                 .accessibilityHint(connected ? "Нажмите, чтобы отключить VPN" : "Нажмите, чтобы подключить VPN")
 
-                VStack(spacing: 4) {
-                    Text(actionTitle)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.primary)
-
-                    if let server = client.current {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 6) {
-                                Text(server.title)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                if server.isSmart {
-                                    ContentBadgePill("Smart", symbol: "sparkles", tone: .accent)
-                                }
+                if let server = client.current {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            Text(server.title)
+                                .font(.headline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if server.isSmart {
+                                ContentBadgePill("Smart", symbol: "sparkles", tone: .accent)
                             }
-                            VStack(spacing: 4) {
-                                Text(server.title)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                if server.isSmart {
-                                    ContentBadgePill("Smart", symbol: "sparkles", tone: .accent)
-                                }
+                        }
+                        VStack(spacing: 4) {
+                            Text(server.title)
+                                .font(.headline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.center)
+                            if server.isSmart {
+                                ContentBadgePill("Smart", symbol: "sparkles", tone: .accent)
                             }
                         }
                     }
+                } else {
+                    Text("Нажмите + чтобы добавить подписку")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
 
                 if connected, let start = client.started {
@@ -475,40 +556,29 @@ extension Root {
                     .foregroundStyle(Color.drugLeaf)
 
                 VStack(spacing: 4) {
-                    Text("Добавьте локации VPN")
+                    Text("Нет добавленных локаций")
                         .font(.headline)
-                    Text("Войдите в аккаунт iDrug для автоматической загрузки Smart-маршрутов или импортируйте ссылку вручную.")
+                    Text("Войдите в аккаунт iDrug или нажмите «+» внизу, чтобы вставить ссылку или отсканировать QR.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
 
-                VStack(spacing: 10) {
-                    Button {
-                        if client.signedIn {
-                            client.run { try await client.restoreSubscription() }
-                        } else {
-                            tab = .account
-                        }
-                    } label: {
-                        Label(
-                            client.signedIn ? "Загрузить подписку аккаунта" : "Войти в аккаунт",
-                            systemImage: "person.crop.circle"
-                        )
-                        .frame(maxWidth: .infinity)
+                Button {
+                    if client.signedIn {
+                        client.run { try await client.restoreSubscription() }
+                    } else {
+                        tab = .account
                     }
-                    .contentPrimaryButton()
-                    .disabled(client.signedIn && cannotEditLocations)
-
-                    Button {
-                        importing = true
-                    } label: {
-                        Label("Импортировать профиль", systemImage: "plus.circle")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .contentSecondaryButton()
-                    .disabled(cannotEditLocations)
+                } label: {
+                    Label(
+                        client.signedIn ? "Загрузить подписку аккаунта" : "Войти в аккаунт",
+                        systemImage: "person.crop.circle"
+                    )
+                    .frame(maxWidth: .infinity)
                 }
+                .contentPrimaryButton()
+                .disabled(client.signedIn && cannotEditLocations)
             }
             .padding(.vertical, 10)
         }
@@ -581,14 +651,11 @@ extension Root {
 
     var filteredServers: [Server] {
         client.library.servers.filter { item in
-            let matchesFilter: Bool = switch filter {
+            switch filter {
             case .all: true
             case .smart: item.isSmart
             case .favorites: item.favorite
             }
-            let matchesSearch = search.isEmpty
-                || (item.name + " " + item.title + " " + item.kind).localizedCaseInsensitiveContains(search)
-            return matchesFilter && matchesSearch
         }
     }
 
@@ -610,10 +677,6 @@ extension Root {
             } header: {
                 Label("Умная маршрутизация", systemImage: "sparkles")
                     .font(.footnote.weight(.semibold))
-            } footer: {
-                if filter != .favorites {
-                    Text("Российские сайты напрямую, зарубежные и AI-сервисы через VPN.")
-                }
             }
         }
 
@@ -670,7 +733,7 @@ extension Root {
 
             Text(item.displayNameWithoutFlag)
                 .font(.subheadline.weight(selected ? .semibold : .medium))
-                .foregroundStyle(.primary)
+                .foregroundStyle(connectedHere ? Color.drugLime : selected ? Color.drugLeaf : Color.primary)
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -690,13 +753,9 @@ extension Root {
                 if let ms = latency[item.id] {
                     latencyBadge(ms)
                 } else if connectedHere {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(Color.drugLime)
-                } else if selected {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(Color.drugLeaf)
+                    Circle()
+                        .fill(Color.drugLime)
+                        .frame(width: 7, height: 7)
                 }
             }
         }
@@ -739,10 +798,6 @@ extension Root {
             } header: {
                 Label("Умная маршрутизация", systemImage: "sparkles")
                     .font(.footnote.weight(.semibold))
-            } footer: {
-                if filter != .favorites {
-                    Text("Российские сайты напрямую, зарубежные и AI-сервисы через VPN.")
-                }
             }
         }
 
@@ -763,25 +818,27 @@ extension Root {
     private func serverRow(_ item: Server) -> some View {
         let selected = item.id == client.library.selected
         let connectedHere = selected && client.status == .connected
+        let accent: Color = connectedHere ? .drugLime : .drugLeaf
 
         return Button {
             guard !client.vpnBusy else { return }
             client.selectServer(item.id, dns: dns, killSwitch: killSwitch)
         } label: {
             HStack(spacing: 12) {
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .scaleEffect(reduceMotion || !selected ? 1 : 1.06)
-                    .animation(motion, value: selected)
+                Text(item.flagEmoji)
                     .font(.title3)
-                    .foregroundStyle(connectedHere ? Color.drugLime : selected ? Color.drugLeaf : Color.secondary.opacity(0.35))
-                    .symbolRenderingMode(.hierarchical)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        selected ? accent.opacity(0.18) : Color(uiColor: .tertiarySystemFill),
+                        in: Circle()
+                    )
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(item.title)
+                        Text(item.displayNameWithoutFlag)
                             .font(.body.weight(selected ? .semibold : .regular))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(selected ? accent : Color.primary)
                             .multilineTextAlignment(.leading)
 
                         if item.favorite {
@@ -814,6 +871,10 @@ extension Root {
 
                 if let ms = latency[item.id] {
                     latencyBadge(ms)
+                } else if connectedHere {
+                    Circle()
+                        .fill(Color.drugLime)
+                        .frame(width: 8, height: 8)
                 }
             }
             .padding(.vertical, 3)
@@ -821,6 +882,11 @@ extension Root {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .listRowBackground(
+            selected
+                ? accent.opacity(connectedHere ? 0.16 : 0.11)
+                : Color(uiColor: .secondarySystemGroupedBackground)
+        )
         .sensoryFeedback(.selection, trigger: selected)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .swipeActions(edge: .leading, allowsFullSwipe: true) {

@@ -159,6 +159,11 @@ func (p *PacketPort) ReadBatch(dst []byte, sizes []uint16) int {
 		n := len(v)
 		if n > 0 && n <= 65535 {
 			if n > len(dst) {
+				if count == 0 {
+					// Packet exceeds the entire batch buffer; drop cleanly to avoid livelock.
+					ReleasePacket(v)
+					return 0
+				}
 				p.pendingOut = v
 				return count
 			}

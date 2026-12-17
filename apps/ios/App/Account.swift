@@ -20,14 +20,17 @@ extension Root {
             } else {
                 signInSection
             }
-            if !client.library.official || client.library.servers.isEmpty { importedSection }
+            if !client.library.official && !client.library.servers.isEmpty {
+                importedSection
+            }
         }
         .listStyle(.insetGrouped)
         .softScrollEdge()
+        .scrollTabBarVisibility($tabBarHidden)
         .navigationTitle("Профиль")
+        .toolbar(tabBarHidden ? .hidden : .visible, for: .tabBar)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                supportToolbarButton
                 if client.signedIn {
                     if client.busy {
                         ProgressView()
@@ -218,19 +221,39 @@ extension Root {
         }
     }
 
+    // MARK: - Logged Out Hero (Google Sign-In Only, Clean Liquid Glass CTA)
+
     private var signInSection: some View {
         Section {
-            VStack(spacing: 16) {
-                Text("Войдите, чтобы синхронизировать подписку iDrug.")
-                    .multilineTextAlignment(.center)
-                    .foregroundStyle(.secondary)
+            VStack(spacing: 18) {
+                Image(systemName: "person.crop.circle.badge.checkmark")
+                    .font(.system(size: 56))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(Color.drugMint)
+                    .padding(.top, 8)
+
+                VStack(spacing: 6) {
+                    Text("Аккаунт iDrug")
+                        .font(.title2.weight(.bold))
+                    Text("Войдите, чтобы синхронизировать Smart-подписку, устройства, семью и бонусы.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+
                 if client.loginActive {
-                    ProgressView("Ожидаем подтверждение…")
-                    Button("Отменить") { client.cancelLogin() }
+                    VStack(spacing: 12) {
+                        ProgressView("Ожидаем подтверждение входа…")
+                        Button("Отменить") {
+                            client.cancelLogin()
+                        }
                         .glassSecondaryButton()
+                    }
                 } else {
-                    Button { client.googleLogin() } label: {
-                        Text("Войти через Google")
+                    Button {
+                        client.googleLogin()
+                    } label: {
+                        Label("Войти через Google", systemImage: "person.badge.key.fill")
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 4)
                     }
@@ -239,23 +262,18 @@ extension Root {
                 }
             }
             .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
             .listRowBackground(Color.clear)
         }
     }
 
-    @ViewBuilder private var importedSection: some View {
+    private var importedSection: some View {
         Section("На этом iPhone") {
-            if !client.library.servers.isEmpty && !client.library.official {
-                NavigationLink {
-                    ImportedLocations(client: client)
-                } label: {
-                    LabeledContent("Импортированные локации", value: String(client.library.servers.count))
-                }
+            NavigationLink {
+                ImportedLocations(client: client)
+            } label: {
+                LabeledContent("Импортированные локации", value: String(client.library.servers.count))
             }
-            Button("Импортировать профиль", systemImage: "plus") {
-                importing = true
-            }
-            .disabled(cannotEditLocations || client.loginActive)
         }
     }
 
@@ -275,11 +293,14 @@ extension Root {
 
 private struct PricingPromoSection: View {
     @ObservedObject var client: Client
+    @Environment(\.openURL) private var openURL
     @State private var selectedDuration: UInt32 = 30
     @State private var promoCode = ""
     @State private var promoBusy = false
+    @State private var payBusy = false
     @State private var quote: PromoQuote?
     @State private var promoError: String?
+    @State private var payError: String?
 
     private var sortedPlans: [(days: UInt32, price: Int)] {
         client.prices.keys.sorted().compactMap { d in
@@ -373,12 +394,39 @@ private struct PricingPromoSection: View {
                 }
             }
 
-            Link(destination: URL(string: "https://idrug.pw/pricing")!) {
+            Button {
+                startPayment()
+            } label: {
                 HStack {
                     SettingsLabel(
-                        title: ctaTitle,
+                        title: payBusy ? "Подготовка оплаты…" : ctaTitle,
                         symbol: "creditcard.fill",
                         color: .drugLeaf
+                    )
+                    Spacer()
+                    if payBusy {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .disabled(payBusy || sortedPlans.isEmpty)
+
+            if let payError {
+                Text(payError)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+
+            Link(destination: URL(string: "https://idrug.pw/profile")!) {
+                HStack {
+                    SettingsLabel(
+                        title: "Личный кабинет на сайте",
+                        symbol: "safari.fill",
+                        color: .drugMint
                     )
                     Spacer()
                     Image(systemName: "arrow.up.right")
@@ -398,12 +446,36 @@ private struct PricingPromoSection: View {
 
     private var ctaTitle: String {
         if let quote, quote.duration == selectedDuration {
-            return "Оплатить \(quote.finalPriceRub) ₽ на сайте"
+            return "Оплатить \(quote.finalPriceRub) ₽"
         }
         if let price = currentPrice {
-            return "Продлить за \(price) ₽ на сайте"
+            return "Продлить за \(price) ₽"
         }
-        return "Выбрать тариф и оплатить"
+        return "Оплатить подписку"
+    }
+
+    private func startPayment() {
+        guard !payBusy else { return }
+        let duration = client.prices[selectedDuration] != nil ? selectedDuration : (sortedPlans.first?.days ?? 30)
+        let appliedPromo = (quote?.duration == duration ? quote?.code : nil)
+            ?? promoCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        payBusy = true
+        payError = nil
+        Task {
+            defer { payBusy = false }
+            do {
+                let url = try await ApiClient.shared.createPayment(
+                    duration: duration,
+                    promoCode: appliedPromo,
+                    token: Vault.token
+                )
+                openURL(url)
+            } catch is CancellationError {
+                return
+            } catch {
+                payError = error.localizedDescription
+            }
+        }
     }
 
     private func planTitle(_ days: UInt32) -> String {
@@ -607,8 +679,10 @@ private struct ImportedLocations: View {
         .navigationTitle("Импортированные")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            Button(selected.count == client.library.servers.count ? "Снять выбор" : "Выбрать все") {
-                selected = selected.count == client.library.servers.count ? [] : Set(client.library.servers.map(\.id))
+            if !client.library.servers.isEmpty {
+                Button(selected.count == client.library.servers.count ? "Снять выбор" : "Выбрать все") {
+                    selected = selected.count == client.library.servers.count ? [] : Set(client.library.servers.map(\.id))
+                }
             }
         }
         .onChange(of: client.library.servers.map(\.id)) { _, _ in

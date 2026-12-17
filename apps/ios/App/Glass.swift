@@ -223,10 +223,15 @@ extension View {
 
     @ViewBuilder func adaptiveTabMinimize() -> some View {
         if #available(iOS 26, *) {
-            self.tabBarMinimizeBehavior(.onScrollDown)
+            // Keep the full Liquid Glass bottom tab bar intact instead of collapsing it into a single left icon.
+            self.tabBarMinimizeBehavior(.never)
         } else {
             self
         }
+    }
+
+    func scrollTabBarVisibility(_ hidden: Binding<Bool>) -> some View {
+        modifier(ScrollTabBarVisibilityModifier(hidden: hidden))
     }
 
     @ViewBuilder func softScrollEdge() -> some View {
@@ -250,6 +255,55 @@ extension View {
             self.glassEffectTransition(.matchedGeometry)
         } else {
             self
+        }
+    }
+}
+
+private struct ScrollTabBarMetrics: Equatable, Sendable {
+    let y: CGFloat
+    let maxY: CGFloat
+}
+
+private struct ScrollTabBarVisibilityModifier: ViewModifier {
+    @Binding var hidden: Bool
+    @State private var anchorY: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content.onScrollGeometryChange(for: ScrollTabBarMetrics.self) { geo in
+                ScrollTabBarMetrics(
+                    y: geo.contentOffset.y + geo.contentInsets.top,
+                    maxY: max(0, geo.contentSize.height - geo.containerSize.height)
+                )
+            } action: { _, next in
+                guard next.maxY > 96 else {
+                    if hidden {
+                        withAnimation(.easeInOut(duration: 0.22)) { hidden = false }
+                    }
+                    anchorY = max(0, next.y)
+                    return
+                }
+                let y = max(0, min(next.y, next.maxY))
+                let delta = y - anchorY
+                if y <= 24 {
+                    if hidden {
+                        withAnimation(.easeInOut(duration: 0.22)) { hidden = false }
+                    }
+                    anchorY = y
+                } else if delta > 20, y < next.maxY - 20 {
+                    if !hidden {
+                        withAnimation(.easeInOut(duration: 0.22)) { hidden = true }
+                    }
+                    anchorY = y
+                } else if delta < -14 {
+                    if hidden {
+                        withAnimation(.easeInOut(duration: 0.22)) { hidden = false }
+                    }
+                    anchorY = y
+                }
+            }
+        } else {
+            content
         }
     }
 }
@@ -323,7 +377,7 @@ struct ContentBadgePill: View {
         if labels != formatted { labels = formatted }
     }
 
-    static func formatBytes<T: BinaryInteger>(_ count: T) -> String {
+    nonisolated static func formatBytes<T: BinaryInteger>(_ count: T) -> String {
         if count == 0 { return "0 Б" }
         var n = Double(count), i = 0
         let units = ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"]

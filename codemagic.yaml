@@ -40,6 +40,10 @@ workflows:
           export PATH="$HOME/.local/tools/go/bin:$HOME/.local/tools/xcodegen/bin:$PATH"
           cd apps/ios
           IOS_DEVICE_ONLY=1 bash Core/build.sh
+          symbols=$(xcrun nm -gU build/iphoneos/libDrug.a)
+          for sym in _DrugLastError _DrugRecentLogs _DrugClearLogs; do
+            grep -q " T ${sym}$" <<<"$symbols" || { echo "Missing native export: ${sym}" >&2; exit 1; }
+          done
       - name: Build and package iOS arm64 IPA
         script: |
           set -euo pipefail

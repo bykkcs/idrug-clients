@@ -29,7 +29,7 @@ enum RulesEditorMode: Int, CaseIterable, Identifiable {
 
 struct RoutingView: View {
     @ObservedObject var client: Client
-    let onOpenSupport: () -> Void
+    @Binding var tabBarHidden: Bool
 
     @AppStorage("globalSites") private var globalSites = false
     @AppStorage("directSites") private var directSites = ""
@@ -122,21 +122,14 @@ struct RoutingView: View {
             }
         }
         .softScrollEdge()
+        .scrollTabBarVisibility($tabBarHidden)
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Маршруты")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(tabBarHidden ? .hidden : .visible, for: .tabBar)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    onOpenSupport()
-                } label: {
-                    Label("Поддержка", systemImage: "bubble.left.and.bubble.right")
-                }
-                .tint(Color.drugMint)
-                .accessibilityIdentifier("tab.support")
-            }
             if activeTab == .rules && !globalSites {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .topBarTrailing) {
                     presetsMenu
                 }
             }

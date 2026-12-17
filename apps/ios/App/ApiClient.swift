@@ -140,7 +140,7 @@ public final class ApiClient {
         let osVerStr = "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
 
         var headers: [String: String] = [
-            "User-Agent": "iDrugConnections/1.1.1 (iOS; \(model))",
+            "User-Agent": "iDrugConnections/1.1.2 (iOS; \(model))",
             "X-Hwid": deviceId,
             "X-iDRUG-Device-ID": deviceId,
             "X-Device-Id": deviceId,
@@ -172,7 +172,7 @@ public final class ApiClient {
         let identity = try Vault.identity()
         var fields = SubscriptionIdentity.headers(url: url, installation: identity, os: version, partnerHWID: partnerHWID)
         if mode == 0 {
-            fields = ["User-Agent": "iDrugConnections/1.1.1 (iOS; private)"]
+            fields = ["User-Agent": "iDrugConnections/1.1.2 (iOS; private)"]
         } else if mode == 2 && fields["X-Hwid"] != nil {
             fields["X-Hwid"] = SubscriptionIdentity.scopedID(url, identity)
             fields["X-Device-Model"] = "iOS"
@@ -218,7 +218,7 @@ public final class ApiClient {
             req.setValue("ios", forHTTPHeaderField: "X-iDrug-Client")
             req.setValue("ios", forHTTPHeaderField: "X-iDrug-Channel")
             req.setValue("iDrug Connections", forHTTPHeaderField: "X-iDrug-Client-Name")
-            req.setValue("1.1.1", forHTTPHeaderField: "X-App-Version")
+            req.setValue("1.1.2", forHTTPHeaderField: "X-App-Version")
         }
         if body != nil {
             req.setValue(contentType, forHTTPHeaderField: "Content-Type")
@@ -336,7 +336,7 @@ public final class ApiClient {
 
     nonisolated static func fetchGeo() async throws -> ResourceTable {
         var request = URLRequest(url: URL(string: "https://idrug.pw/api/v1/routing/rules")!, timeoutInterval: 25)
-        request.setValue("iDrugConnections/1.1.1 (iOS)", forHTTPHeaderField: "User-Agent")
+        request.setValue("iDrugConnections/1.1.2 (iOS)", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await bounded(request, limit: 12 * 1024 * 1024, cookies: false)
         guard let http = response as? HTTPURLResponse else { throw ApiError.invalidResponse }
         guard http.statusCode == 200 else { throw ApiError.serverError(http.statusCode) }

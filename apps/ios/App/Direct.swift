@@ -28,13 +28,25 @@ enum SmartGeo {
         guard !reply.version.isEmpty, (1000...250000).contains(rules.domainSuffixes.count),
               (100...250000).contains(rules.ipv4Cidrs.count), keywords.count <= 10000,
               v6.count <= 250000 else { throw SubscriptionError.invalid }
-        var domains = [String]()
+        var suffixes = Set<String>()
         for raw in rules.domainSuffixes {
             let name = raw.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
             guard (1...253).contains(name.utf8.count),
                   name.allSatisfy({ $0.isLetter || $0.isNumber || ".-_".contains($0) })
             else { throw SubscriptionError.invalid }
-            domains.append("domain:" + name)
+            suffixes.insert(name)
+        }
+        // Remove descendants already covered by a parent suffix, on label boundaries.
+        var domains = [String]()
+        domains.reserveCapacity(suffixes.count + keywords.count)
+        for name in suffixes {
+            var tail = name[...]
+            var covered = false
+            while let dot = tail.firstIndex(of: ".") {
+                tail = tail[tail.index(after: dot)...]
+                if suffixes.contains(String(tail)) { covered = true; break }
+            }
+            if !covered { domains.append("domain:" + name) }
         }
         for word in keywords {
             guard (1...128).contains(word.utf8.count),
@@ -45,8 +57,7 @@ enum SmartGeo {
         guard ips.allSatisfy({ (AllowedNetwork($0)?.prefix ?? 0) > 0 }) else { throw SubscriptionError.invalid }
         let unique = Array(Set(domains)).sorted()
         let nets = Array(Set(ips)).sorted()
-        guard unique.count >= 1000, nets.count >= 100,
-              2 * unique.count + nets.count <= 110000 else { throw SubscriptionError.tooLarge }
+        guard suffixes.count >= 1000, nets.count >= 100 else { throw SubscriptionError.invalid }
         return ["domain": ["ru-proxy": unique], "ip": ["ru-proxy": nets]]
     }
 
@@ -142,7 +153,10 @@ extension Server {
     }()
 
     static func expand(_ doc: inout ObjectMap, resources: ResourceTable, allowUnresolvedWhenNoBundle: Bool = false) throws {
+        // The API table is reused for DNS and routing. Allow both
+        // lookups while retaining an independent expansion bound.
         var budget = maxExpandedRuleEntries
+        var proxyBudget = 2 * (250_000 + 10_000) + 2 * 250_000
 
         func expandEntries(_ values: [String], kind: String) throws -> [String] {
             var rows = [String]()
@@ -152,8 +166,13 @@ extension Server {
                 if value.hasPrefix("geoip:") || value.hasPrefix("geosite:") {
                     let code = String(value.drop(while: { $0 != ":" }).dropFirst())
                     if let items = resources[kind]?[code] ?? fallbackResources[kind]?[code] {
-                        guard items.count <= budget else { throw SubscriptionError.tooLarge }
-                        budget -= items.count
+                        if code == "ru-proxy" {
+                            guard items.count <= proxyBudget else { throw SubscriptionError.tooLarge }
+                            proxyBudget -= items.count
+                        } else {
+                            guard items.count <= budget else { throw SubscriptionError.tooLarge }
+                            budget -= items.count
+                        }
                         rows.append(contentsOf: items)
                     } else if allowUnresolvedWhenNoBundle && fallbackResources.isEmpty {
                         rows.append(value)

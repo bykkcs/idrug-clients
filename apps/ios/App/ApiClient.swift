@@ -140,7 +140,7 @@ public final class ApiClient {
         let osVerStr = "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
 
         var headers: [String: String] = [
-            "User-Agent": "iDrugConnections/1.1.1 (iOS; \(model))",
+            "User-Agent": "iDrugConnections/1.1.2 (iOS; \(model))",
             "X-Hwid": deviceId,
             "X-iDRUG-Device-ID": deviceId,
             "X-Device-Id": deviceId,
@@ -172,7 +172,7 @@ public final class ApiClient {
         let identity = try Vault.identity()
         var fields = SubscriptionIdentity.headers(url: url, installation: identity, os: version, partnerHWID: partnerHWID)
         if mode == 0 {
-            fields = ["User-Agent": "iDrugConnections/1.1.1 (iOS; private)"]
+            fields = ["User-Agent": "iDrugConnections/1.1.2 (iOS; private)"]
         } else if mode == 2 && fields["X-Hwid"] != nil {
             fields["X-Hwid"] = SubscriptionIdentity.scopedID(url, identity)
             fields["X-Device-Model"] = "iOS"
@@ -218,7 +218,7 @@ public final class ApiClient {
             req.setValue("ios", forHTTPHeaderField: "X-iDrug-Client")
             req.setValue("ios", forHTTPHeaderField: "X-iDrug-Channel")
             req.setValue("iDrug Connections", forHTTPHeaderField: "X-iDrug-Client-Name")
-            req.setValue("1.1.1", forHTTPHeaderField: "X-App-Version")
+            req.setValue("1.1.2", forHTTPHeaderField: "X-App-Version")
         }
         if body != nil {
             req.setValue(contentType, forHTTPHeaderField: "Content-Type")
@@ -337,6 +337,7 @@ public final class ApiClient {
     nonisolated private static func geoAsset(_ name: String, limit: Int) async throws -> Data {
         let base = URL(string: "https://idrug.pw/api/v1/routing/incy-direct/")!
         var request = URLRequest(url: base.appendingPathComponent(name), timeoutInterval: 25)
+        request.setValue("iDrugConnections/1.1.2 (iOS)", forHTTPHeaderField: "User-Agent")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         let (data, response) = try await bounded(request, limit: limit, cookies: false)
         guard let http = response as? HTTPURLResponse, http.url == request.url else { throw ApiError.invalidResponse }

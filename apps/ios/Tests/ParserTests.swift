@@ -25,6 +25,43 @@ final class ParserTests: XCTestCase {
         XCTAssertTrue(text.contains("192.0.2.0"))
     }
 
+    func testSmartTransfer509KiB() throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let source = Data(repeating: 0x37, count: 509 * 1024)
+        let upload = try SmartTransfer.Upload(source)
+        let prefs: [String: Any] = ["smartDigest": upload.digest, "smartKey": upload.key, "wire": false, "dns": "1.1.1.1"]
+        let size = try PropertyListSerialization.data(fromPropertyList: prefs, format: .binary, options: 0).count
+        print("Smart preference bytes: \(size)")
+        XCTAssertLessThan(size, 512)
+        XCTAssertThrowsError(try SmartTransfer.receive(upload.message(at: SmartTransfer.chunk), in: temp))
+        for offset in stride(from: 0, to: upload.sealed.count, by: SmartTransfer.chunk) {
+            let ack = try SmartTransfer.receive(upload.message(at: offset), in: temp)
+            XCTAssertEqual(ack, offset + SmartTransfer.chunk >= upload.sealed.count ? upload.digest : Data([SmartTransfer.command]))
+        }
+        XCTAssertEqual(try SmartTransfer.read(key: upload.key, digest: upload.digest, in: temp), source)
+        let other = try SmartTransfer.Upload(Data([1, 2, 3]))
+        XCTAssertThrowsError(try SmartTransfer.read(key: other.key, digest: upload.digest, in: temp))
+        var bad = other.message(at: 0)
+        bad[41] ^= 1
+        XCTAssertThrowsError(try SmartTransfer.receive(bad, in: temp))
+        XCTAssertEqual(try SmartTransfer.read(key: upload.key, digest: upload.digest, in: temp), source)
+        XCTAssertEqual(try SmartTransfer.read(key: other.key, digest: other.digest, in: temp, fallback: other.sealed), Data([1, 2, 3]))
+        XCTAssertEqual(try SmartTransfer.read(key: other.key, digest: other.digest, in: temp), Data([1, 2, 3]))
+    }
+
+    func testLargeGeoReused() throws {
+        let names = (0..<60000).map { "domain:s\($0).example.org" }
+        let table: ResourceTable = ["domain": ["ru-proxy": names]]
+        var doc: ObjectMap = ["routing": ["rules": [["domain": ["geosite:ru-proxy"]]]],
+                              "dns": ["servers": [["domains": ["geosite:ru-proxy"]]]]]
+        try Server.expand(&doc, resources: table)
+        let rows = try XCTUnwrap(((doc["routing"] as? ObjectMap)?["rules"] as? [ObjectMap])?.first?["domain"] as? [String])
+        XCTAssertEqual(rows, names)
+        let dns = try XCTUnwrap(((doc["dns"] as? ObjectMap)?["servers"] as? [ObjectMap])?.first?["domains"] as? [String])
+        XCTAssertEqual(rows, dns)
+    }
+
     func testImport() throws {
         for data in [Data(sample.utf8), Data(sample.utf8).base64EncodedData()] {
             let servers = try Server.parse(data).0

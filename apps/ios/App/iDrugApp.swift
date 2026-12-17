@@ -481,8 +481,8 @@ struct Root: View {
                         if client.journal.isEmpty {
                             Text("Событий пока нет")
                         } else {
-                            ForEach(client.journal.indices.reversed(), id: \.self) { i in
-                                Text(client.journal[i]).font(.caption.monospaced()).textSelection(.enabled)
+                            ForEach(Array(client.journal.enumerated().reversed()), id: \.offset) { entry in
+                                Text(entry.element).font(.caption.monospaced()).textSelection(.enabled)
                             }
                             Button("Очистить журнал", role: .destructive) { client.clearJournal() }
                         }
@@ -504,7 +504,7 @@ struct Root: View {
                     }
                 }
                 ShareLink(
-                    item: "iDrug Connections iOS 1.1.1 · Xray 26.10.21 · AmneziaWG 3.1.20260814 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)" + "\n" + client.journal.joined(separator: "\n")
+                    item: "iDrug Connections iOS 1.1.2 · Xray 26.10.21 · AmneziaWG 3.1.20260814 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)" + "\n" + client.journal.joined(separator: "\n")
                 ) {
                     SettingsLabel(title: "Поделиться диагностикой", symbol: "square.and.arrow.up", color: .gray)
                 }
@@ -513,7 +513,7 @@ struct Root: View {
             Section("Ядро и версии") {
                 HStack {
                     Image("VPNMark").resizable().frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 8))
-                    LabeledContent("Версия приложения", value: "1.1.1")
+                    LabeledContent("Версия приложения", value: "1.1.2")
                 }
                 LabeledContent("Xray-core", value: "26.10.21")
                 LabeledContent("AmneziaWG", value: "3.1.20260814")

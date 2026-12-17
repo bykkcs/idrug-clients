@@ -97,10 +97,8 @@ struct Root: View {
 
     @State var choosingFile = false
     @State var tab = SectionTab.connection
-    @State var tabBarHidden = false
     @State var importing = false
     @State var scanningQR = false
-    @State var fabExpanded = false
     @State var heroVisible = true
     @State var inspectingServer: Server?
     @State var raw = ""
@@ -114,10 +112,7 @@ struct Root: View {
     @State var testing = false
     @State var latencyTask: Task<Void, Never>?
 
-    @Namespace var heroGlass
-    @Namespace var fabGlass
-
-    var motion: Animation? { reduceMotion ? nil : .smooth(duration: 0.38) }
+    var motion: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.30) }
     var cannotEditLocations: Bool { client.busy || client.vpnBusy || !client.inactive }
 
     var body: some View {
@@ -127,7 +122,7 @@ struct Root: View {
                 .tag(SectionTab.connection)
 
             NavigationStack {
-                RoutingView(client: client, tabBarHidden: $tabBarHidden)
+                RoutingView(client: client)
             }
             .tabItem { Label("Маршруты", systemImage: "point.3.connected.trianglepath.dotted") }
             .tag(SectionTab.routing)
@@ -142,13 +137,7 @@ struct Root: View {
         }
         .adaptiveTabMinimize()
         .tint(Color.drugLeaf)
-        .sensoryFeedback(.selection, trigger: tab)
-        .onChange(of: tab) { _, _ in
-            if fabExpanded { fabExpanded = false }
-            if tabBarHidden {
-                withAnimation(.easeInOut(duration: 0.2)) { tabBarHidden = false }
-            }
-        }
+        .adaptiveSelectionHaptic(trigger: tab)
         .task {
             await client.restoreVPN()
             if let token = Vault.token {
@@ -158,10 +147,10 @@ struct Root: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             Server.releaseBundledGeo()
         }
-        .onChange(of: phase) { _, next in
+        .onChange(of: phase) { next in
             if next == .background { Server.releaseBundledGeo() }
         }
-        .onChange(of: liveVPN) { client.updateLiveStatus(force: true) }
+        .onChange(of: liveVPN) { _ in client.updateLiveStatus(force: true) }
         .task(id: phase) {
             if phase == .active { await client.refreshGeo() }
         }
@@ -466,8 +455,8 @@ struct Root: View {
                 Toggle(isOn: $analytics) {
                     SettingsLabel(title: "Аналитика Firebase", symbol: "chart.bar.fill", color: .orange)
                 }
-                .onChange(of: analytics) {
-                    AppDelegate.changeAnalytics(analytics)
+                .onChange(of: analytics) { enabled in
+                    AppDelegate.changeAnalytics(enabled)
                 }
             } header: {
                 Text("Конфиденциальность")
@@ -541,9 +530,7 @@ struct Root: View {
             }
         }
         .softScrollEdge()
-        .scrollTabBarVisibility($tabBarHidden)
         .navigationTitle("Настройки")
-        .toolbar(tabBarHidden ? .hidden : .visible, for: .tabBar)
     }
 }
 

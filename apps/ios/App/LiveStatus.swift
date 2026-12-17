@@ -6,6 +6,7 @@ import UIKit
     private var pending: Task<Void, Never>?
     private var cleaned = false
 
+    @available(iOS 16.2, *)
     private nonisolated static func dismiss(_ id: String) async {
         for item in Activity<VPNActivity>.activities where item.id == id {
             await item.end(nil, dismissalPolicy: .immediate)
@@ -13,6 +14,7 @@ import UIKit
     }
 
     func sync(start: Date?, enabled: Bool, force: Bool = false) {
+        guard #available(iOS 16.2, *) else { return }
         let session = enabled ? start : nil
         guard !cleaned || last != session || force else { return }
         cleaned = true

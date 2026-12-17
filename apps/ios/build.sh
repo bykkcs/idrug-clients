@@ -28,11 +28,21 @@ case "${1:-all}" in
     test -s "$app/Routing.json"
     ext=$app/PlugIns/PacketTunnel.appex
     live=$app/PlugIns/LiveVPN.appex
+    # Strip unlinked static XCFramework stub bundles (Firebase SPM ships MinimumOSVersion=100.0 stubs that break IPA install).
+    if [ -d "$app/Frameworks" ]; then
+      if ! otool -L "$app/iDrug" "$ext/PacketTunnel" "$live/LiveVPN" | grep -q '@rpath/'; then
+        rm -rf "$app/Frameworks"
+      fi
+    fi
+    test ! -d "$app/Frameworks"
     test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$live/Info.plist")" = com.apple.widgetkit-extension
     test "$(plutil -extract NSSupportsLiveActivities raw "$app/Info.plist")" = true
     for binary in "$live/LiveVPN" "$app/iDrug" "$ext/PacketTunnel"; do
       lipo "$binary" -verify_arch arm64
       xcrun vtool -show-build "$binary" | grep -E 'platform IOS$'
+    done
+    for plist in "$app/Info.plist" "$ext/Info.plist"; do
+      test "$(plutil -extract MinimumOSVersion raw "$plist")" = "16.0"
     done
     test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$app/Info.plist")" = idrug
     test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$ext/Info.plist")" = com.apple.networkextension.packet-tunnel

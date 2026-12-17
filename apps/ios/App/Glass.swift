@@ -38,10 +38,10 @@ enum StatusTone {
     }
 }
 
-// MARK: - Native iOS 26 Liquid Glass Container & Primitives (LIQUID_GLASS_SPEC.md)
-// Rule 1: Floating chrome / navigation / primary interactive controls ONLY — never content rows.
+// MARK: - Native iOS 26 Liquid Glass Container & Primitives (Apple HIG)
+// Rule 1: Floating chrome & primary interactive controls ONLY — never content rows or cards.
 // Rule 2: Zero glass-on-glass nesting and zero manual .stroke() over .glassEffect().
-// Rule 3: Every iOS 17–18 fallback adapts to Reduce Transparency & Increased Contrast.
+// Rule 3: Every iOS 16–18 fallback adapts to Reduce Transparency & Increased Contrast.
 
 struct LiquidGlassGroup<Content: View>: View {
     var spacing: CGFloat = 16
@@ -67,7 +67,7 @@ private struct LiquidGlassOrbModifier: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26, *) {
             content.glassEffect(
-                .regular.tint(tint.opacity(active ? 0.36 : 0.16)).interactive(),
+                .regular.tint(tint.opacity(active ? 0.34 : 0.16)).interactive(),
                 in: .circle
             )
         } else if reduceTransparency {
@@ -83,57 +83,15 @@ private struct LiquidGlassOrbModifier: ViewModifier {
         } else {
             content
                 .background(.ultraThinMaterial, in: Circle())
-                .background(tint.opacity(active ? 0.24 : 0.08), in: Circle())
+                .background(tint.opacity(active ? 0.22 : 0.08), in: Circle())
                 .overlay(
                     Circle().strokeBorder(
-                        active ? tint.opacity(contrast == .increased ? 0.85 : 0.48)
+                        active ? tint.opacity(contrast == .increased ? 0.85 : 0.45)
                                : Color.primary.opacity(contrast == .increased ? 0.35 : 0.12),
                         lineWidth: contrast == .increased ? 1.5 : 1
                     )
                 )
-                .shadow(color: Color.black.opacity(0.08), radius: 16, y: 6)
-        }
-    }
-}
-
-private struct LiquidGlassCapsuleModifier: ViewModifier {
-    let tint: Color?
-    let interactive: Bool
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    func body(content: Content) -> some View {
-        if #available(iOS 26, *) {
-            if let tint {
-                if interactive {
-                    content.glassEffect(.regular.tint(tint.opacity(0.22)).interactive(), in: .capsule)
-                } else {
-                    content.glassEffect(.regular.tint(tint.opacity(0.18)), in: .capsule)
-                }
-            } else if interactive {
-                content.glassEffect(.regular.interactive(), in: .capsule)
-            } else {
-                content.glassEffect(.regular, in: .capsule)
-            }
-        } else if reduceTransparency {
-            content
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder(
-                        (tint ?? Color(uiColor: .separator)).opacity(contrast == .increased ? 0.9 : 0.45),
-                        lineWidth: contrast == .increased ? 1.5 : 1
-                    )
-                )
-        } else {
-            content
-                .background(.regularMaterial, in: Capsule())
-                .background((tint ?? .clear).opacity(0.12), in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder(
-                        Color.primary.opacity(contrast == .increased ? 0.35 : 0.09),
-                        lineWidth: contrast == .increased ? 1 : 0.5
-                    )
-                )
+                .shadow(color: Color.black.opacity(0.08), radius: 14, y: 6)
         }
     }
 }
@@ -187,10 +145,6 @@ extension View {
         modifier(LiquidGlassOrbModifier(tint: tint, active: active))
     }
 
-    func liquidGlassCapsule(tint: Color? = nil, interactive: Bool = false) -> some View {
-        modifier(LiquidGlassCapsuleModifier(tint: tint, interactive: interactive))
-    }
-
     func liquidGlassBar(tint: Color? = nil, cornerRadius: CGFloat = 24) -> some View {
         modifier(LiquidGlassBarModifier(tint: tint, cornerRadius: cornerRadius))
     }
@@ -223,15 +177,11 @@ extension View {
 
     @ViewBuilder func adaptiveTabMinimize() -> some View {
         if #available(iOS 26, *) {
-            // Keep the full Liquid Glass bottom tab bar intact instead of collapsing it into a single left icon.
+            // Keep the full native Liquid Glass Tab Bar intact without collapsing into a single left icon.
             self.tabBarMinimizeBehavior(.never)
         } else {
             self
         }
-    }
-
-    func scrollTabBarVisibility(_ hidden: Binding<Bool>) -> some View {
-        modifier(ScrollTabBarVisibilityModifier(hidden: hidden))
     }
 
     @ViewBuilder func softScrollEdge() -> some View {
@@ -257,53 +207,83 @@ extension View {
             self
         }
     }
+
+    @ViewBuilder func adaptiveSelectionHaptic<T: Equatable>(trigger: T) -> some View {
+        if #available(iOS 17, *) {
+            self.sensoryFeedback(.selection, trigger: trigger)
+        } else {
+            self.onChange(of: trigger) { _ in
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
+        }
+    }
+
+    @ViewBuilder func adaptiveImpactHaptic<T: Equatable>(trigger: T) -> some View {
+        if #available(iOS 17, *) {
+            self.sensoryFeedback(.impact(flexibility: .soft), trigger: trigger)
+        } else {
+            self.onChange(of: trigger) { _ in
+                UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+            }
+        }
+    }
+
+    @ViewBuilder func numericTextTransition(reduceMotion: Bool) -> some View {
+        if #available(iOS 16.1, *), !reduceMotion {
+            self.contentTransition(.numericText())
+        } else {
+            self
+        }
+    }
 }
 
-private struct ScrollTabBarMetrics: Equatable, Sendable {
-    let y: CGFloat
-    let maxY: CGFloat
-}
+// MARK: - iOS 16+ Native Empty State Helper
 
-private struct ScrollTabBarVisibilityModifier: ViewModifier {
-    @Binding var hidden: Bool
-    @State private var anchorY: CGFloat = 0
+struct EmptyStateView<Actions: View>: View {
+    let title: String
+    let systemImage: String
+    let description: String
+    @ViewBuilder var actions: () -> Actions
 
-    func body(content: Content) -> some View {
-        if #available(iOS 18, *) {
-            content.onScrollGeometryChange(for: ScrollTabBarMetrics.self) { geo in
-                ScrollTabBarMetrics(
-                    y: geo.contentOffset.y + geo.contentInsets.top,
-                    maxY: max(0, geo.contentSize.height - geo.containerSize.height)
-                )
-            } action: { _, next in
-                guard next.maxY > 96 else {
-                    if hidden {
-                        withAnimation(.easeInOut(duration: 0.22)) { hidden = false }
-                    }
-                    anchorY = max(0, next.y)
-                    return
-                }
-                let y = max(0, min(next.y, next.maxY))
-                let delta = y - anchorY
-                if y <= 24 {
-                    if hidden {
-                        withAnimation(.easeInOut(duration: 0.22)) { hidden = false }
-                    }
-                    anchorY = y
-                } else if delta > 20, y < next.maxY - 20 {
-                    if !hidden {
-                        withAnimation(.easeInOut(duration: 0.22)) { hidden = true }
-                    }
-                    anchorY = y
-                } else if delta < -14 {
-                    if hidden {
-                        withAnimation(.easeInOut(duration: 0.22)) { hidden = false }
-                    }
-                    anchorY = y
-                }
+    init(
+        _ title: String,
+        systemImage: String,
+        description: String,
+        @ViewBuilder actions: @escaping () -> Actions = { EmptyView() }
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.description = description
+        self.actions = actions
+    }
+
+    var body: some View {
+        if #available(iOS 17, *) {
+            ContentUnavailableView {
+                Label(title, systemImage: systemImage)
+            } description: {
+                Text(description)
+            } actions: {
+                actions()
             }
         } else {
-            content
+            VStack(spacing: 12) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 40))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                Text(description)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                actions()
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+            .padding(.horizontal, 16)
         }
     }
 }
@@ -393,6 +373,7 @@ struct ContentBadgePill: View {
     }
 }
 
+/// Content-layer session metrics (zero Liquid Glass inside scrolling list content).
 struct SessionMetrics: View {
     let start: Date
     @ObservedObject var traffic: SessionTraffic
@@ -417,14 +398,20 @@ struct SessionMetrics: View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 14) { values }
                 .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .liquidGlassCapsule(tint: .drugLeaf)
-            VStack(alignment: .leading, spacing: 8) { values }
-                .padding(.horizontal, 16).padding(.vertical, 12)
-                .liquidGlassBar(tint: .drugLeaf, cornerRadius: 20)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+            VStack(alignment: .leading, spacing: 6) { values }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(
+                    Color(uiColor: .secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                )
         }
         .font(.subheadline.monospacedDigit().weight(.medium))
-        .contentTransition(reduceMotion ? .identity : .numericText())
-        .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: counters)
+        .foregroundStyle(.secondary)
+        .numericTextTransition(reduceMotion: reduceMotion)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: counters)
     }
 }

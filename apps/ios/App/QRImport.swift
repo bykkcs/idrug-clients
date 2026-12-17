@@ -139,11 +139,11 @@ struct LiveQRScannerSheet: View {
                     unsupportedView
                     #endif
                 case .denied:
-                    ContentUnavailableView {
-                        Label("Нет доступа к камере", systemImage: "camera.fill")
-                    } description: {
-                        Text("Разрешите доступ к камере в настройках iPhone или выберите QR-код из галереи.")
-                    } actions: {
+                    EmptyStateView(
+                        "Нет доступа к камере",
+                        systemImage: "camera.fill",
+                        description: "Разрешите доступ к камере в настройках iPhone или выберите QR-код из галереи."
+                    ) {
                         Button("Открыть Настройки") {
                             if let url = URL(string: UIApplication.openSettingsURLString) {
                                 openURL(url)
@@ -209,11 +209,11 @@ struct LiveQRScannerSheet: View {
     }
 
     private var unsupportedView: some View {
-        ContentUnavailableView {
-            Label("Сканер камеры недоступен", systemImage: "qrcode.viewfinder")
-        } description: {
-            Text("Вы можете выбрать скриншот с QR-кодом из фото.")
-        } actions: {
+        EmptyStateView(
+            "Сканер камеры недоступен",
+            systemImage: "qrcode.viewfinder",
+            description: "Вы можете выбрать скриншот с QR-кодом из фото."
+        ) {
             photoPickerButton
                 .contentPrimaryButton()
         }

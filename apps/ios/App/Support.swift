@@ -137,12 +137,12 @@ struct SupportChat: View {
                     .padding(.vertical, 12)
                 }
                 .softScrollEdge()
-                .onChange(of: ticket?.messages.last?.id) { _, last in
+                .onChange(of: ticket?.messages.last?.id) { last in
                     if let last {
                         if reduceMotion {
                             reader.scrollTo(last, anchor: .bottom)
                         } else {
-                            withAnimation(.smooth(duration: 0.25)) {
+                            withAnimation(.easeInOut(duration: 0.25)) {
                                 reader.scrollTo(last, anchor: .bottom)
                             }
                         }
@@ -212,8 +212,8 @@ struct SupportChat: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 12)
 
-            VStack(spacing: 8) {
-                ForEach(topics) { item in
+            VStack(spacing: 0) {
+                ForEach(Array(topics.enumerated()), id: \.element.id) { index, item in
                     let selected = category == item.id
                     Button {
                         category = item.id
@@ -224,22 +224,29 @@ struct SupportChat: View {
                                 .frame(width: 24)
                             Text(item.title)
                                 .font(.body.weight(selected ? .semibold : .regular))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(selected ? Color.drugLeaf : Color.primary)
                             Spacer()
-                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(selected ? Color.drugLeaf : Color.secondary.opacity(0.35))
+                            if selected {
+                                Image(systemName: "checkmark")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.drugLeaf)
+                            }
                         }
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 16)
                         .padding(.vertical, 12)
-                        .background(
-                            selected ? Color.drugLeaf.opacity(0.14) : Color(uiColor: .secondarySystemGroupedBackground),
-                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        )
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .sensoryFeedback(.selection, trigger: category)
+                    .adaptiveSelectionHaptic(trigger: category)
+                    if index < topics.count - 1 {
+                        Divider().padding(.leading, 52)
+                    }
                 }
             }
+            .background(
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
         }
         .padding(.vertical, 8)
     }

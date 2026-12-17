@@ -88,51 +88,65 @@ extension Server {
 
 extension Root {
     var home: some View {
-        ZStack(alignment: .bottomTrailing) {
-            homeScrollContent
-            if fabExpanded {
-                Color.black.opacity(0.001)
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        withAnimation(reduceMotion ? .none : .spring(response: 0.30, dampingFraction: 0.82)) {
-                            fabExpanded = false
-                        }
-                    }
+        homeScrollContent
+            .overlay(alignment: .bottomTrailing) {
+                floatingImportMenu
+                    .padding(.trailing, 18)
+                    .padding(.bottom, 16)
             }
-            floatingImportFAB
-        }
-        .navigationTitle("iDrug")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(tabBarHidden ? .hidden : .visible, for: .tabBar)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            .navigationTitle("iDrug")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
                 if !heroVisible, client.current != nil, !client.library.servers.isExpiryNotice {
-                    compactToolbarConnectButton
+                    ToolbarItem(placement: .topBarLeading) {
+                        compactToolbarConnectButton
+                    }
                 }
-                if client.busy {
-                    ProgressView()
-                } else if !client.library.servers.isEmpty {
-                    locationsMenu
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if !client.library.servers.isEmpty, !client.library.servers.isExpiryNotice {
+                        Button {
+                            if testing { latencyTask?.cancel() } else { measureAll() }
+                        } label: {
+                            Image(systemName: testing ? "stop.circle.fill" : "speedometer")
+                        }
+                        .tint(testing ? .orange : .drugLeaf)
+                        .disabled(!testing && filteredServers.isEmpty)
+                        .accessibilityLabel(testing ? "Остановить замер задержки" : "Измерить задержку")
+
+                        Button {
+                            withAnimation(reduceMotion ? .none : .easeInOut(duration: 0.22)) {
+                                locationsGrid.toggle()
+                            }
+                        } label: {
+                            Image(systemName: locationsGrid ? "list.bullet" : "square.grid.2x2")
+                        }
+                        .adaptiveSelectionHaptic(trigger: locationsGrid)
+                        .accessibilityLabel(locationsGrid ? "Переключить на список" : "Переключить на сетку")
+                    }
+                    if client.busy {
+                        ProgressView()
+                    } else if !client.library.servers.isEmpty {
+                        locationsMenu
+                    }
                 }
             }
-        }
-        .sheet(isPresented: $scanningQR) {
-            LiveQRScannerSheet { scanned in
-                scanningQR = false
-                client.run { try await client.install(scanned) }
+            .sheet(isPresented: $scanningQR) {
+                LiveQRScannerSheet { scanned in
+                    scanningQR = false
+                    client.run { try await client.install(scanned) }
+                }
             }
-        }
-        .sheet(item: $inspectingServer) { server in
-            ServerInspectorSheet(server: server)
-        }
-        .onChange(of: client.library.servers.map(\.id)) { _, ids in
-            let existing = Set(ids)
-            latency = latency.filter { existing.contains($0.key) }
-            sanitizeActiveFilter()
-        }
-        .onChange(of: client.library.servers.map(\.favorite)) { _, _ in
-            sanitizeActiveFilter()
-        }
+            .sheet(item: $inspectingServer) { server in
+                ServerInspectorSheet(server: server)
+            }
+            .onChange(of: client.library.servers.map(\.id)) { ids in
+                let existing = Set(ids)
+                latency = latency.filter { existing.contains($0.key) }
+                sanitizeActiveFilter()
+            }
+            .onChange(of: client.library.servers.map(\.favorite)) { _ in
+                sanitizeActiveFilter()
+            }
     }
 
     @ViewBuilder private var homeScrollContent: some View {
@@ -170,14 +184,13 @@ extension Root {
                     if client.library.source != nil {
                         subscriptionSection
                     }
-                    locationsControlBarSection
                     filterSection
                     if filteredServers.isEmpty {
                         Section {
-                            ContentUnavailableView(
+                            EmptyStateView(
                                 filter == .favorites ? "Нет избранных локаций" : "Нет локаций",
                                 systemImage: filter == .favorites ? "star" : "globe",
-                                description: Text("Переключите фильтр выше.")
+                                description: "Переключите фильтр выше."
                             )
                             .listRowBackground(Color.clear)
                         }
@@ -197,7 +210,6 @@ extension Root {
         }
         .listStyle(.insetGrouped)
         .softScrollEdge()
-        .scrollTabBarVisibility($tabBarHidden)
         .refreshable {
             await client.pullToRefresh()
         }
@@ -211,7 +223,7 @@ extension Root {
         }
     }
 
-    // MARK: - Compact Connection Action in Toolbar (1:1 Android CompactConnectionAction)
+    // MARK: - Compact Connection Action in Toolbar
 
     private var compactToolbarConnectButton: some View {
         let connected = client.status == .connected
@@ -233,153 +245,56 @@ extension Root {
         .accessibilityLabel(connected ? "Отключить VPN" : "Подключить VPN")
     }
 
-    // MARK: - Floating Liquid Glass FAB Menu (Single Import Entry Point)
+    // MARK: - Native Floating Liquid Glass Import Menu (Single Import Entry Point)
 
-    private var floatingImportFAB: some View {
-        LiquidGlassGroup(spacing: 12) {
-            VStack(alignment: .trailing, spacing: 10) {
-                if fabExpanded {
-                    Button {
-                        fabExpanded = false
-                        let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        if clip.isEmpty {
-                            client.warning = "Буфер обмена пуст. Скопируйте ссылку подписки или конфиг."
-                        } else {
-                            client.run { try await client.install(clip) }
-                        }
-                    } label: {
-                        Label("Вставить из буфера", systemImage: "doc.on.clipboard")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .liquidGlassCapsule(interactive: true)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(cannotEditLocations)
-                    .glassMorphID("fab.paste", in: fabGlass)
-                    .glassMorphTransition(reduceMotion: reduceMotion)
-
-                    Button {
-                        fabExpanded = false
-                        scanningQR = true
-                    } label: {
-                        Label("Сканировать QR", systemImage: "qrcode.viewfinder")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .liquidGlassCapsule(interactive: true)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(cannotEditLocations)
-                    .glassMorphID("fab.qr", in: fabGlass)
-                    .glassMorphTransition(reduceMotion: reduceMotion)
-
-                    Button {
-                        fabExpanded = false
-                        importing = true
-                    } label: {
-                        Label("Файл или вручную", systemImage: "doc.badge.plus")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .liquidGlassCapsule(interactive: true)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(cannotEditLocations)
-                    .glassMorphID("fab.manual", in: fabGlass)
-                    .glassMorphTransition(reduceMotion: reduceMotion)
-                    .accessibilityIdentifier("import.manual")
+    private var floatingImportMenu: some View {
+        Menu {
+            Button {
+                let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if clip.isEmpty {
+                    client.warning = "Буфер обмена пуст. Скопируйте ссылку подписки или конфиг."
+                } else {
+                    client.run { try await client.install(clip) }
                 }
-
-                Button {
-                    withAnimation(reduceMotion ? .none : .spring(response: 0.32, dampingFraction: 0.80)) {
-                        fabExpanded.toggle()
-                    }
-                } label: {
-                    Image(systemName: fabExpanded ? "xmark" : "plus")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(fabExpanded ? Color.primary : Color.drugLeaf)
-                        .frame(width: 54, height: 54)
-                        .contentShape(Circle())
-                        .liquidGlassOrb(tint: .drugLeaf, active: fabExpanded)
-                }
-                .buttonStyle(.plain)
-                .disabled(cannotEditLocations)
-                .sensoryFeedback(.selection, trigger: fabExpanded)
-                .glassMorphID("fab.main", in: fabGlass)
-                .accessibilityIdentifier("import.add")
-                .accessibilityLabel(fabExpanded ? "Закрыть меню импорта" : "Добавить подписку")
+            } label: {
+                Label("Вставить из буфера", systemImage: "doc.on.clipboard")
             }
-            .padding(.trailing, 18)
-            .padding(.bottom, 14)
-        }
-    }
 
-    // MARK: - Locations Section Controls (1:1 Android SectionHeader: Ping, Grid/List, Sync)
-
-    private var locationsControlBarSection: some View {
-        Section {
-            HStack(spacing: 10) {
-                Text("Локации")
-                    .font(.title3.weight(.bold))
-                Spacer()
-                Button {
-                    if testing {
-                        latencyTask?.cancel()
-                    } else {
-                        measureAll()
-                    }
-                } label: {
-                    Image(systemName: testing ? "stop.circle.fill" : "speedometer")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(testing ? Color.orange : Color.drugLeaf)
-                        .frame(width: 36, height: 36)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(filteredServers.isEmpty)
-                .accessibilityLabel(testing ? "Остановить замер задержки" : "Измерить задержку")
-
-                Button {
-                    withAnimation(reduceMotion ? .none : .snappy(duration: 0.25)) {
-                        locationsGrid.toggle()
-                    }
-                } label: {
-                    Image(systemName: locationsGrid ? "list.bullet" : "square.grid.2x2")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(Color.primary)
-                        .frame(width: 36, height: 36)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .sensoryFeedback(.selection, trigger: locationsGrid)
-                .accessibilityLabel(locationsGrid ? "Переключить на список" : "Переключить на сетку")
-
-                if client.library.source != nil {
-                    Button {
-                        client.run { try await client.reload() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(cannotEditLocations ? Color.secondary : Color.primary)
-                            .frame(width: 36, height: 36)
-                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(cannotEditLocations)
-                    .accessibilityLabel("Обновить подписку")
-                }
+            Button {
+                scanningQR = true
+            } label: {
+                Label("Сканировать QR", systemImage: "qrcode.viewfinder")
             }
-            .listRowBackground(Color.clear)
-            .listRowInsets(EdgeInsets(top: 2, leading: 4, bottom: 2, trailing: 4))
+
+            Divider()
+
+            Button {
+                importing = true
+            } label: {
+                Label("Файл или вручную", systemImage: "doc.badge.plus")
+            }
+            .accessibilityIdentifier("import.manual")
+        } label: {
+            Image(systemName: "plus")
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(Color.drugLeaf)
+                .frame(width: 52, height: 52)
+                .contentShape(Circle())
+                .liquidGlassOrb(tint: .drugLeaf, active: false)
         }
+        .disabled(cannotEditLocations)
+        .accessibilityIdentifier("import.add")
+        .accessibilityLabel("Добавить подписку")
     }
 
     private var locationsMenu: some View {
         Menu {
+            if client.library.source != nil {
+                Button("Обновить подписку", systemImage: "arrow.clockwise") {
+                    client.run { try await client.reload() }
+                }
+                .disabled(cannotEditLocations)
+            }
             Button("Удалить подписку и локации", systemImage: "trash", role: .destructive) {
                 confirmation = .removeAllLocations
             }
@@ -433,116 +348,104 @@ extension Root {
         }
     }
 
-    // MARK: - Liquid Glass Hero VPN Control (Zero Manual Stroke, Matched Geometry Morph)
+    // MARK: - Hero VPN Control (Single Liquid Glass Orb, Clean Content Status)
 
     private var connectionHero: some View {
         let connected = client.status == .connected
         let transitioning = client.vpnBusy || (!client.inactive && !connected)
         let statusTint: Color = connected ? .drugLime : transitioning ? .drugMint : .drugLeaf
         let actionTitle: String = {
-            if client.current == nil && client.inactive { return "Добавить профиль" }
+            if client.current == nil && client.inactive { return "Добавить подписку" }
             if client.inactive { return "Подключить" }
             if client.status == .connecting { return "Отмена" }
             return "Отключить"
         }()
 
-        return LiquidGlassGroup(spacing: 16) {
-            VStack(spacing: 16) {
-                HStack(spacing: 6) {
-                    Image(systemName: connected ? "checkmark.shield.fill" : transitioning ? "arrow.triangle.2.circlepath" : "shield")
-                        .symbolRenderingMode(.hierarchical)
-                    Text(client.label)
-                        .contentTransition(reduceMotion ? .identity : .opacity)
-                }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(connected ? Color.drugLime : transitioning ? Color.drugMint : Color.secondary)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .liquidGlassCapsule(tint: connected ? .drugMint : nil)
-                .glassMorphID("hero.status", in: heroGlass)
+        return VStack(spacing: 14) {
+            Label(
+                client.label,
+                systemImage: connected ? "checkmark.shield.fill" : transitioning ? "arrow.triangle.2.circlepath" : "shield"
+            )
+            .font(.subheadline.weight(.semibold))
+            .symbolRenderingMode(.hierarchical)
+            .foregroundStyle(connected ? Color.drugLime : transitioning ? Color.drugMint : Color.secondary)
 
-                Button {
-                    latencyTask?.cancel()
-                    if client.current == nil && client.inactive {
-                        withAnimation(reduceMotion ? .none : .spring(response: 0.32, dampingFraction: 0.80)) {
-                            fabExpanded = true
-                        }
-                    } else {
-                        client.runVPN {
-                            try await client.toggle(dns: dns, killSwitch: killSwitch)
-                        }
-                    }
-                } label: {
-                    ZStack {
-                        if transitioning {
-                            ProgressView()
-                                .controlSize(.large)
-                                .tint(Color.drugMint)
-                                .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.90)))
-                        } else {
-                            Image(systemName: "power")
-                                .font(.system(size: 46, weight: .semibold, design: .rounded))
-                                .foregroundStyle(LinearGradient(
-                                    colors: connected ? [Color.drugLime, .drugLeaf] : [Color.drugLeaf, .drugMint],
-                                    startPoint: .topLeading, endPoint: .bottomTrailing
-                                ))
-                                .scaleEffect(reduceMotion || !connected ? 1 : 1.05)
-                                .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.86)))
-                        }
-                    }
-                    .frame(width: 136, height: 136)
-                    .contentShape(Circle())
-                    .liquidGlassOrb(tint: statusTint, active: connected)
-                    .scaleEffect(reduceMotion || !transitioning ? 1 : 0.95)
-                    .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.80), value: transitioning)
-                }
-                .buttonStyle(.plain)
-                .disabled(client.vpnBusy || client.status == .disconnecting)
-                .sensoryFeedback(.impact(flexibility: .soft), trigger: client.status)
-                .glassMorphID("hero.orb", in: heroGlass)
-                .accessibilityLabel(actionTitle)
-                .accessibilityValue(client.current?.title ?? "Локация не выбрана")
-                .accessibilityHint(connected ? "Нажмите, чтобы отключить VPN" : "Нажмите, чтобы подключить VPN")
-
-                if let server = client.current {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 6) {
-                            Text(server.title)
-                                .font(.headline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            if server.isSmart {
-                                ContentBadgePill("Smart", symbol: "sparkles", tone: .accent)
-                            }
-                        }
-                        VStack(spacing: 4) {
-                            Text(server.title)
-                                .font(.headline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .multilineTextAlignment(.center)
-                            if server.isSmart {
-                                ContentBadgePill("Smart", symbol: "sparkles", tone: .accent)
-                            }
-                        }
-                    }
+            Button {
+                latencyTask?.cancel()
+                if client.current == nil && client.inactive {
+                    importing = true
                 } else {
-                    Text("Нажмите + чтобы добавить подписку")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                    client.runVPN {
+                        try await client.toggle(dns: dns, killSwitch: killSwitch)
+                    }
                 }
-
-                if connected, let start = client.started {
-                    SessionMetrics(start: start, traffic: client.traffic)
-                        .glassMorphID("hero.metrics", in: heroGlass)
-                        .glassMorphTransition(reduceMotion: reduceMotion)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.95)))
+            } label: {
+                ZStack {
+                    if transitioning {
+                        ProgressView()
+                            .controlSize(.large)
+                            .tint(Color.drugMint)
+                            .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.90)))
+                    } else {
+                        Image(systemName: "power")
+                            .font(.system(size: 46, weight: .semibold, design: .rounded))
+                            .foregroundStyle(LinearGradient(
+                                colors: connected ? [Color.drugLime, .drugLeaf] : [Color.drugLeaf, .drugMint],
+                                startPoint: .topLeading, endPoint: .bottomTrailing
+                            ))
+                            .scaleEffect(reduceMotion || !connected ? 1 : 1.04)
+                            .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.88)))
+                    }
                 }
+                .frame(width: 136, height: 136)
+                .contentShape(Circle())
+                .liquidGlassOrb(tint: statusTint, active: connected)
+                .scaleEffect(reduceMotion || !transitioning ? 1 : 0.95)
+                .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.80), value: transitioning)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
-            .animation(motion, value: client.status)
-            .animation(motion, value: client.vpnBusy)
+            .buttonStyle(.plain)
+            .disabled(client.vpnBusy || client.status == .disconnecting)
+            .adaptiveImpactHaptic(trigger: client.status)
+            .accessibilityLabel(actionTitle)
+            .accessibilityValue(client.current?.title ?? "Локация не выбрана")
+            .accessibilityHint(connected ? "Нажмите, чтобы отключить VPN" : "Нажмите, чтобы подключить VPN")
+
+            if let server = client.current {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        Text(server.title)
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if server.isSmart {
+                            ContentBadgePill("Smart", symbol: "sparkles", tone: .accent)
+                        }
+                    }
+                    VStack(spacing: 4) {
+                        Text(server.title)
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.center)
+                        if server.isSmart {
+                            ContentBadgePill("Smart", symbol: "sparkles", tone: .accent)
+                        }
+                    }
+                }
+            } else {
+                Text("Нажмите «+» внизу, чтобы добавить подписку")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            if connected, let start = client.started {
+                SessionMetrics(start: start, traffic: client.traffic)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
+            }
         }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+        .animation(motion, value: client.status)
+        .animation(motion, value: client.vpnBusy)
     }
 
     // MARK: - Empty State & Subscription Usage
@@ -626,7 +529,7 @@ extension Root {
         }
     }
 
-    // MARK: - Filter & Location Sections (Grid & List)
+    // MARK: - Filter & Location Sections (Pure Native Grid & List)
 
     @ViewBuilder private var filterSection: some View {
         let hasSmart = client.library.servers.contains(where: \.isSmart)
@@ -701,88 +604,69 @@ extension Root {
     private func serverGridCard(_ item: Server) -> some View {
         let selected = item.id == client.library.selected
         let connectedHere = selected && client.status == .connected
+        let accent: Color = connectedHere ? .drugLime : .drugLeaf
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top) {
-                Text(item.flagEmoji)
-                    .font(.title2)
-                    .frame(width: 32, height: 32)
-                    .background(Color(uiColor: .tertiarySystemFill), in: Circle())
-                    .accessibilityHidden(true)
+        return Button {
+            guard !client.vpnBusy else { return }
+            client.selectServer(item.id, dns: dns, killSwitch: killSwitch)
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center) {
+                    Text(item.flagEmoji)
+                        .font(.title2)
+                        .accessibilityHidden(true)
 
-                Spacer(minLength: 4)
+                    Spacer(minLength: 4)
 
-                HStack(spacing: 4) {
                     if item.favorite {
                         Image(systemName: "star.fill")
                             .font(.caption2)
                             .foregroundStyle(.yellow)
                     }
-                    Menu {
-                        serverMenuButtons(item)
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
+                    if connectedHere {
+                        Circle()
+                            .fill(Color.drugLime)
+                            .frame(width: 7, height: 7)
                     }
-                    .accessibilityLabel("Меню \(item.displayNameWithoutFlag)")
+                }
+
+                Text(item.displayNameWithoutFlag)
+                    .font(.subheadline.weight(selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? accent : Color.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 4) {
+                    Text(item.family)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(item.isSmart ? Color.drugMint : Color.secondary)
+                    if let detail = item.metadataDetail {
+                        Text("·").font(.caption2).foregroundStyle(.tertiary)
+                        Text(detail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 2)
+                    if let ms = latency[item.id] {
+                        latencyBadge(ms)
+                    }
                 }
             }
-
-            Text(item.displayNameWithoutFlag)
-                .font(.subheadline.weight(selected ? .semibold : .medium))
-                .foregroundStyle(connectedHere ? Color.drugLime : selected ? Color.drugLeaf : Color.primary)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 4) {
-                Text(item.family)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(item.isSmart ? Color.drugMint : Color.secondary)
-                if let detail = item.metadataDetail {
-                    Text("·").font(.caption2).foregroundStyle(.tertiary)
-                    Text(detail)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 2)
-                if let ms = latency[item.id] {
-                    latencyBadge(ms)
-                } else if connectedHere {
-                    Circle()
-                        .fill(Color.drugLime)
-                        .frame(width: 7, height: 7)
-                }
-            }
+            .padding(12)
+            .frame(maxWidth: .infinity, minHeight: 106, alignment: .topLeading)
+            .background(
+                selected ? accent.opacity(connectedHere ? 0.16 : 0.12) : Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
-        .background(
-            selected ? Color.drugLeaf.opacity(0.14) : Color(uiColor: .secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(
-                    connectedHere ? Color.drugLime : selected ? Color.drugLeaf.opacity(0.65) : Color.clear,
-                    lineWidth: selected ? 1.5 : 0
-                )
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .onTapGesture {
-            guard !client.vpnBusy else { return }
-            client.selectServer(item.id, dns: dns, killSwitch: killSwitch)
-        }
+        .buttonStyle(.plain)
         .contextMenu {
             serverMenuButtons(item)
         }
-        .sensoryFeedback(.selection, trigger: selected)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .adaptiveSelectionHaptic(trigger: selected)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     @ViewBuilder private var groupedLocationsListSections: some View {
@@ -827,14 +711,9 @@ extension Root {
             HStack(spacing: 12) {
                 Text(item.flagEmoji)
                     .font(.title3)
-                    .frame(width: 34, height: 34)
-                    .background(
-                        selected ? accent.opacity(0.18) : Color(uiColor: .tertiarySystemFill),
-                        in: Circle()
-                    )
                     .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(item.displayNameWithoutFlag)
                             .font(.body.weight(selected ? .semibold : .regular))
@@ -848,7 +727,7 @@ extension Root {
                         }
                     }
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         if item.isSmart {
                             Text("Smart")
                                 .font(.caption2.weight(.semibold))
@@ -887,7 +766,7 @@ extension Root {
                 ? accent.opacity(connectedHere ? 0.16 : 0.11)
                 : Color(uiColor: .secondarySystemGroupedBackground)
         )
-        .sensoryFeedback(.selection, trigger: selected)
+        .adaptiveSelectionHaptic(trigger: selected)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {

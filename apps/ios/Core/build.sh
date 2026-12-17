@@ -87,7 +87,7 @@ export GOOS=ios GOARCH=arm64 CGO_ENABLED=1
 for sdk in iphoneos iphonesimulator; do
   if [[ ${IOS_SIMULATOR_ONLY:-0} == 1 && $sdk == iphoneos ]]; then continue; fi
   if [[ ${IOS_DEVICE_ONLY:-0} == 1 && $sdk == iphonesimulator ]]; then continue; fi
-  target=arm64-apple-ios17.0
+  target=arm64-apple-ios16.0
   if [[ $sdk == iphonesimulator ]]; then target=$target-simulator; fi
   export CC="$(xcrun --sdk "$sdk" -f clang)"
   export CGO_CFLAGS="-isysroot $(xcrun --sdk "$sdk" --show-sdk-path) -target $target"

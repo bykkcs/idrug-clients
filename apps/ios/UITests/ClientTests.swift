@@ -23,7 +23,7 @@ final class ClientTests: XCTestCase {
         photo("Empty")
 
         add.tap()
-        let manual = app.buttons["import.manual"]
+        let manual = app.buttons["Файл или вручную"]
         XCTAssertTrue(manual.waitForExistence(timeout: 10))
         manual.tap()
 

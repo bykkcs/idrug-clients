@@ -26,9 +26,7 @@ extension Root {
         }
         .listStyle(.insetGrouped)
         .softScrollEdge()
-        .scrollTabBarVisibility($tabBarHidden)
         .navigationTitle("Профиль")
-        .toolbar(tabBarHidden ? .hidden : .visible, for: .tabBar)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if client.signedIn {
@@ -315,35 +313,21 @@ private struct PricingPromoSection: View {
     var body: some View {
         Section {
             if !sortedPlans.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(sortedPlans, id: \.days) { plan in
-                            let chosen = selectedDuration == plan.days
-                            Button {
-                                selectedDuration = plan.days
-                                quote = nil
-                                promoError = nil
-                            } label: {
-                                VStack(spacing: 3) {
-                                    Text(planTitle(plan.days))
-                                        .font(.subheadline.weight(.semibold))
-                                    Text("\(plan.price) ₽")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(chosen ? Color.white.opacity(0.9) : Color.secondary)
-                                }
-                                .foregroundStyle(chosen ? Color.white : Color.primary)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(
-                                    chosen ? AnyShapeStyle(Color.drugForest.gradient) : AnyShapeStyle(Color(uiColor: .tertiarySystemFill)),
-                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .sensoryFeedback(.selection, trigger: selectedDuration)
-                        }
+                Picker("Срок подписки", selection: $selectedDuration) {
+                    ForEach(sortedPlans, id: \.days) { plan in
+                        Text(planTitle(plan.days)).tag(plan.days)
                     }
-                    .padding(.vertical, 2)
+                }
+                .pickerStyle(.segmented)
+                .adaptiveSelectionHaptic(trigger: selectedDuration)
+                .onChange(of: selectedDuration) { _ in
+                    quote = nil
+                    promoError = nil
+                    payError = nil
+                }
+
+                if let price = currentPrice {
+                    LabeledContent("Стоимость", value: "\(price) ₽")
                 }
 
                 HStack(spacing: 8) {
@@ -518,10 +502,10 @@ private struct DevicesSheetView: View {
             List {
                 Section {
                     if client.devices.isEmpty {
-                        ContentUnavailableView(
+                        EmptyStateView(
                             "Нет активных устройств",
                             systemImage: "iphone.slash",
-                            description: Text("Подключённые устройства появятся здесь после использования подписки.")
+                            description: "Подключённые устройства появятся здесь после использования подписки."
                         )
                     } else {
                         ForEach(client.devices, id: \.self) { entry in
@@ -685,7 +669,7 @@ private struct ImportedLocations: View {
                 }
             }
         }
-        .onChange(of: client.library.servers.map(\.id)) { _, _ in
+        .onChange(of: client.library.servers.map(\.id)) { _ in
             selected.removeAll()
             confirming = false
         }

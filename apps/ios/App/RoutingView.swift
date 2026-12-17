@@ -29,7 +29,6 @@ enum RulesEditorMode: Int, CaseIterable, Identifiable {
 
 struct RoutingView: View {
     @ObservedObject var client: Client
-    @Binding var tabBarHidden: Bool
 
     @AppStorage("globalSites") private var globalSites = false
     @AppStorage("directSites") private var directSites = ""
@@ -122,11 +121,9 @@ struct RoutingView: View {
             }
         }
         .softScrollEdge()
-        .scrollTabBarVisibility($tabBarHidden)
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Маршруты")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(tabBarHidden ? .hidden : .visible, for: .tabBar)
         .toolbar {
             if activeTab == .rules && !globalSites {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -155,7 +152,7 @@ struct RoutingView: View {
                 Text("Всё через VPN").tag(true)
             }
             .pickerStyle(.segmented)
-            .sensoryFeedback(.selection, trigger: globalSites)
+            .adaptiveSelectionHaptic(trigger: globalSites)
         } header: {
             Text("Маршрутизация сайтов")
         } footer: {
@@ -192,7 +189,7 @@ struct RoutingView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .sensoryFeedback(.selection, trigger: dns)
+                .adaptiveSelectionHaptic(trigger: dns)
             }
 
             HStack(spacing: 10) {
@@ -204,7 +201,7 @@ struct RoutingView: View {
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .focused($dnsFieldFocused)
-                    .onChange(of: customDnsDraft) { _, next in
+                    .onChange(of: customDnsDraft) { next in
                         let cleaned = next.trimmingCharacters(in: .whitespacesAndNewlines)
                         if IPv4Address(cleaned) != nil || IPv6Address(cleaned) != nil {
                             dns = cleaned
@@ -272,10 +269,10 @@ struct RoutingView: View {
     @ViewBuilder private var rulesTabSections: some View {
         if globalSites {
             Section {
-                ContentUnavailableView(
+                EmptyStateView(
                     "Режим «Всё через VPN»",
                     systemImage: "globe.badge.chevron.backward",
-                    description: Text("Переключите режим на «Smart / По профилю» выше, чтобы управлять списками доменов напрямую и через VPN.")
+                    description: "Переключите режим на «Smart / По профилю» выше, чтобы управлять списками доменов напрямую и через VPN."
                 )
             }
         } else {

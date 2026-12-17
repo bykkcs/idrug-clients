@@ -70,6 +70,7 @@ cp "$root/Core/awg.go" mobile/awg.go
 go get github.com/amnezia-vpn/amneziawg-go/v3/device@v3.1.20260814
 export GOOS=ios GOARCH=arm64 CGO_ENABLED=1
 for sdk in iphoneos iphonesimulator; do
+  if [[ ${IOS_SIMULATOR_ONLY:-0} == 1 && $sdk == iphoneos ]]; then continue; fi
   if [[ ${IOS_DEVICE_ONLY:-0} == 1 && $sdk == iphonesimulator ]]; then continue; fi
   target=arm64-apple-ios17.0
   if [[ $sdk == iphonesimulator ]]; then target=$target-simulator; fi

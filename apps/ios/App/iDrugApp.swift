@@ -481,8 +481,8 @@ struct Root: View {
                         if client.journal.isEmpty {
                             Text("Событий пока нет")
                         } else {
-                            ForEach(client.journal.indices.reversed(), id: \.self) { i in
-                                Text(client.journal[i]).font(.caption.monospaced()).textSelection(.enabled)
+                            ForEach(Array(client.journal.enumerated().reversed()), id: \.offset) { entry in
+                                Text(entry.element).font(.caption.monospaced()).textSelection(.enabled)
                             }
                             Button("Очистить журнал", role: .destructive) { client.clearJournal() }
                         }

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct Benefits: View {
     @ObservedObject var client: Client
+    @State private var unavailable = false
     @State private var members = [String]()
     @State private var canInvite = false
     @State private var invitation: URL?
@@ -10,10 +11,14 @@ struct Benefits: View {
     func update() {
         guard let token = Vault.token else { return }
         client.run {
-            let family = (try? await ApiClient.shared.getFamily(token: token)) ?? [:]
+            let response = try? await ApiClient.shared.getFamily(token: token)
+            guard Vault.token == token else { return }
+            unavailable = response == nil
+            let family = response ?? [:]
             members = (family["members"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
             canInvite = family["can_invite"] as? Bool == true
             let referrals = (try? await ApiClient.shared.getReferrals(token: token)) ?? [:]
+            guard Vault.token == token else { return }
             referralCount = referrals["referrals_count"] as? Int ?? 0
             referral = secureLink(referrals["url"])
         }
@@ -37,7 +42,9 @@ struct Benefits: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section {
-                if members.isEmpty {
+                if unavailable {
+                    Text("Семейный доступ сейчас недоступен. Повторите обновление позже.")
+                } else if members.isEmpty {
                     Text("Участники семейного доступа пока не добавлены.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)

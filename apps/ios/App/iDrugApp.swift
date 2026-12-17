@@ -81,8 +81,8 @@ enum PendingConfirmation: Identifiable {
 
 struct Root: View {
     @ObservedObject var client: Client
-    @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(\.scenePhase) var phase
+    @Environment(\.dynamicTypeSize) var dynamicTypeSize
 
     @AppStorage("appearance") var appearance = 0
     @AppStorage("dns") var dns = "1.1.1.1"
@@ -97,10 +97,8 @@ struct Root: View {
 
     @State var choosingFile = false
     @State var tab = SectionTab.connection
-    @State var tabBarHidden = false
     @State var importing = false
     @State var scanningQR = false
-    @State var fabExpanded = false
     @State var heroVisible = true
     @State var inspectingServer: Server?
     @State var raw = ""
@@ -114,41 +112,55 @@ struct Root: View {
     @State var testing = false
     @State var latencyTask: Task<Void, Never>?
 
-    @Namespace var heroGlass
-    @Namespace var fabGlass
-
-    var motion: Animation? { reduceMotion ? nil : .smooth(duration: 0.38) }
     var cannotEditLocations: Bool { client.busy || client.vpnBusy || !client.inactive }
 
-    var body: some View {
-        TabView(selection: $tab) {
-            NavigationStack { home }
-                .tabItem { Label("VPN", systemImage: "shield.lefthalf.filled") }
-                .tag(SectionTab.connection)
-
-            NavigationStack {
-                RoutingView(client: client, tabBarHidden: $tabBarHidden)
-            }
-            .tabItem { Label("Маршруты", systemImage: "point.3.connected.trianglepath.dotted") }
-            .tag(SectionTab.routing)
-
-            NavigationStack { account }
-                .tabItem { Label("Профиль", systemImage: "person.crop.circle") }
-                .tag(SectionTab.account)
-
-            NavigationStack { settings }
-                .tabItem { Label("Настройки", systemImage: "gearshape") }
-                .tag(SectionTab.settings)
+    // The safe-area inset reserves space for the one floating support action.
+    // The standard tab bar and navigation stacks own all other chrome.
+    private func withSupport<Content: View>(_ content: Content) -> some View {
+        content.safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
+            GlobalSupportButton { showSupport = true }
         }
-        .adaptiveTabMinimize()
+    }
+
+    @ViewBuilder private var systemTabs: some View {
+        if #available(iOS 18, *) {
+            TabView(selection: $tab) {
+                Tab("VPN", systemImage: "shield.lefthalf.filled", value: SectionTab.connection) {
+                    NavigationStack { withSupport(home) }
+                }
+                Tab("Маршруты", systemImage: "point.3.connected.trianglepath.dotted", value: SectionTab.routing) {
+                    NavigationStack { withSupport(RoutingView(client: client)) }
+                }
+                Tab("Профиль", systemImage: "person.crop.circle", value: SectionTab.account) {
+                    NavigationStack { withSupport(account) }
+                }
+                Tab("Настройки", systemImage: "gearshape", value: SectionTab.settings) {
+                    NavigationStack { withSupport(settings) }
+                }
+            }
+        } else {
+            TabView(selection: $tab) {
+                NavigationStack { withSupport(home) }
+                    .tabItem { Label("VPN", systemImage: "shield.lefthalf.filled") }
+                    .tag(SectionTab.connection)
+                NavigationStack { withSupport(RoutingView(client: client)) }
+                    .tabItem { Label("Маршруты", systemImage: "point.3.connected.trianglepath.dotted") }
+                    .tag(SectionTab.routing)
+                NavigationStack { withSupport(account) }
+                    .tabItem { Label("Профиль", systemImage: "person.crop.circle") }
+                    .tag(SectionTab.account)
+                NavigationStack { withSupport(settings) }
+                    .tabItem { Label("Настройки", systemImage: "gearshape") }
+                    .tag(SectionTab.settings)
+            }
+        }
+    }
+
+    var body: some View {
+        systemTabs
+        .fixedTabBar()
         .tint(Color.drugLeaf)
         .sensoryFeedback(.selection, trigger: tab)
-        .onChange(of: tab) { _, _ in
-            if fabExpanded { fabExpanded = false }
-            if tabBarHidden {
-                withAnimation(.easeInOut(duration: 0.2)) { tabBarHidden = false }
-            }
-        }
         .task {
             await client.restoreVPN()
             if let token = Vault.token {
@@ -535,10 +547,8 @@ struct Root: View {
                 }
             }
         }
-        .softScrollEdge()
-        .scrollTabBarVisibility($tabBarHidden)
         .navigationTitle("Настройки")
-        .toolbar(tabBarHidden ? .hidden : .visible, for: .tabBar)
+        .navigationBarTitleDisplayMode(.large)
     }
 }
 
@@ -616,7 +626,6 @@ struct TunnelLogView: View {
                 }
             }
         }
-        .softScrollEdge()
         .navigationTitle("Журнал VPN")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {

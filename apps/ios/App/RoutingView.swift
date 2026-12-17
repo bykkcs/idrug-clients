@@ -29,7 +29,6 @@ enum RulesEditorMode: Int, CaseIterable, Identifiable {
 
 struct RoutingView: View {
     @ObservedObject var client: Client
-    @Binding var tabBarHidden: Bool
 
     @AppStorage("globalSites") private var globalSites = false
     @AppStorage("directSites") private var directSites = ""
@@ -122,12 +121,9 @@ struct RoutingView: View {
                 rulesTabSections
             }
         }
-        .softScrollEdge()
-        .scrollTabBarVisibility($tabBarHidden)
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Маршруты")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(tabBarHidden ? .hidden : .visible, for: .tabBar)
         .toolbar {
             if activeTab == .rules && !globalSites {
                 ToolbarItem(placement: .topBarTrailing) {

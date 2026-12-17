@@ -25,10 +25,8 @@ extension Root {
             }
         }
         .listStyle(.insetGrouped)
-        .softScrollEdge()
-        .scrollTabBarVisibility($tabBarHidden)
         .navigationTitle("Профиль")
-        .toolbar(tabBarHidden ? .hidden : .visible, for: .tabBar)
+        .navigationBarTitleDisplayMode(.large)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if client.signedIn {
@@ -94,7 +92,7 @@ extension Root {
 
     private var avatarMonogram: some View {
         ZStack {
-            Circle().fill(Color.drugForest.gradient)
+            Circle().fill(Color.drugForest)
             Text(String((client.account.isEmpty ? "I" : client.account).prefix(1)).uppercased())
                 .font(.system(size: 34, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white)
@@ -247,7 +245,7 @@ extension Root {
                         Button("Отменить") {
                             client.cancelLogin()
                         }
-                        .glassSecondaryButton()
+                        .contentSecondaryButton()
                     }
                 } else {
                     Button {
@@ -257,7 +255,7 @@ extension Root {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 4)
                     }
-                    .glassPrimaryButton()
+                    .contentPrimaryButton()
                     .disabled(client.busy)
                 }
             }
@@ -315,35 +313,17 @@ private struct PricingPromoSection: View {
     var body: some View {
         Section {
             if !sortedPlans.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(sortedPlans, id: \.days) { plan in
-                            let chosen = selectedDuration == plan.days
-                            Button {
-                                selectedDuration = plan.days
-                                quote = nil
-                                promoError = nil
-                            } label: {
-                                VStack(spacing: 3) {
-                                    Text(planTitle(plan.days))
-                                        .font(.subheadline.weight(.semibold))
-                                    Text("\(plan.price) ₽")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(chosen ? Color.white.opacity(0.9) : Color.secondary)
-                                }
-                                .foregroundStyle(chosen ? Color.white : Color.primary)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(
-                                    chosen ? AnyShapeStyle(Color.drugForest.gradient) : AnyShapeStyle(Color(uiColor: .tertiarySystemFill)),
-                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .sensoryFeedback(.selection, trigger: selectedDuration)
-                        }
+                Picker("Тариф", selection: $selectedDuration) {
+                    ForEach(sortedPlans, id: \.days) { plan in
+                        Text("\(planTitle(plan.days)) · \(plan.price) ₽")
+                            .tag(plan.days)
                     }
-                    .padding(.vertical, 2)
+                }
+                .pickerStyle(.menu)
+                .sensoryFeedback(.selection, trigger: selectedDuration)
+                .onChange(of: selectedDuration) { _, _ in
+                    quote = nil
+                    promoError = nil
                 }
 
                 HStack(spacing: 8) {

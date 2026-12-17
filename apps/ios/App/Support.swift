@@ -2,33 +2,51 @@ import SwiftUI
 
 struct SupportChat: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var draft = ""
     @State private var category = "connection"
     @State private var ticket: SupportTicket?
     @State private var waiting = false
     @State private var notice = ""
+    @State private var noticeIsError = false
     @State private var guest: String?
     @State private var owner = Vault.token
+    @State private var confirmDiscard = false
+
+    private struct TopicOption: Identifiable {
+        let id: String
+        let title: String
+        let symbol: String
+    }
+
+    private let topics: [TopicOption] = [
+        TopicOption(id: "connection", title: "Подключение", symbol: "bolt.shield"),
+        TopicOption(id: "payment", title: "Оплата", symbol: "creditcard"),
+        TopicOption(id: "devices", title: "Устройства", symbol: "laptopcomputer.and.iphone"),
+        TopicOption(id: "account", title: "Аккаунт", symbol: "person.crop.circle"),
+        TopicOption(id: "other", title: "Другое", symbol: "ellipsis.bubble")
+    ]
 
     private var count: Int {
         draft.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count
     }
 
     private var categoryTitle: String {
-        switch category {
-        case "connection": "Подключение"
-        case "payment": "Оплата"
-        case "account": "Аккаунт"
-        case "devices": "Устройства"
-        default: "Другое"
-        }
+        topics.first(where: { $0.id == category })?.title ?? "Другое"
     }
 
-    @MainActor private func sync(post: Bool = false) async {
+    private var hasActiveTicket: Bool {
+        ticket?.status == "open"
+    }
+
+    @MainActor private func sync(post: Bool = false, silent: Bool = false) async {
         guard !waiting else { return }
-        waiting = true
-        defer { waiting = false }
-        notice = ""
+        if !silent {
+            waiting = true
+            notice = ""
+            noticeIsError = false
+        }
+        defer { if !silent { waiting = false } }
         let api = ApiClient.shared
         do {
             guard owner == Vault.token else { throw ApiError.stale }
@@ -50,7 +68,8 @@ struct SupportChat: View {
                 next = try await api.send(draft, category: category, token: owner, guest: guest, current: active)
                 draft = ""
                 if next == nil {
-                    notice = "Сообщение отправлено. Обновите чат через минуту."
+                    notice = "Сообщение отправлено. Обновляем чат…"
+                    noticeIsError = false
                     if let updated = try? await api.conversation(owner, guest), owner == Vault.token {
                         ticket = updated
                     }
@@ -61,11 +80,20 @@ struct SupportChat: View {
             }
             guard owner == Vault.token else { throw ApiError.stale }
             ticket = next
+            if let cat = next?.category, !cat.isEmpty {
+                category = cat
+            }
         } catch ApiError.expired where owner == nil {
             guest = nil
-            notice = "Гостевая сессия истекла. Нажмите «Обновить»."
+            if !silent {
+                notice = "Гостевая сессия истекла. Нажмите «Обновить»."
+                noticeIsError = true
+            }
         } catch {
-            notice = error.localizedDescription
+            if !silent {
+                notice = error.localizedDescription
+                noticeIsError = true
+            }
         }
     }
 
@@ -73,27 +101,41 @@ struct SupportChat: View {
         NavigationStack {
             ScrollViewReader { reader in
                 ScrollView {
-                    LazyVStack(spacing: 10) {
-                        if ticket?.messages.isEmpty != false && !waiting {
-                            ContentUnavailableView(
-                                "Поддержка iDrug",
-                                systemImage: "bubble.left.and.bubble.right",
-                                description: Text("Выберите тему обращения и опишите вопрос — оператор ответит прямо в этом чате.")
-                            )
-                            .padding(.top, 40)
-                        }
-                        ForEach(ticket?.messages ?? []) { entry in
-                            messageBubble(entry)
-                                .id(entry.id)
+                    LazyVStack(spacing: 12) {
+                        if ticket?.messages.isEmpty != false {
+                            if waiting {
+                                ProgressView("Загрузка чата…")
+                                    .padding(.top, 56)
+                            } else {
+                                topicOnboardingCard
+                            }
+                        } else {
+                            if let status = ticket?.status, !status.isEmpty {
+                                ContentBadgePill(
+                                    status == "open" ? "Диалог открыт · \(categoryTitle)" : "Обращение закрыто",
+                                    symbol: status == "open" ? "bubble.left.and.bubble.right.fill" : "checkmark.seal",
+                                    tone: status == "open" ? .accent : .neutral
+                                )
+                                .padding(.top, 4)
+                            }
+                            ForEach(ticket?.messages ?? []) { entry in
+                                messageBubble(entry)
+                                    .id(entry.id)
+                            }
                         }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                 }
+                .softScrollEdge()
                 .onChange(of: ticket?.messages.last?.id) { _, last in
                     if let last {
-                        withAnimation(.smooth(duration: 0.25)) {
+                        if reduceMotion {
                             reader.scrollTo(last, anchor: .bottom)
+                        } else {
+                            withAnimation(.smooth(duration: 0.25)) {
+                                reader.scrollTo(last, anchor: .bottom)
+                            }
                         }
                     }
                 }
@@ -105,30 +147,112 @@ struct SupportChat: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Закрыть") { dismiss() }
-                        .disabled(waiting)
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button("Обновить", systemImage: "arrow.clockwise") {
-                        Task { await sync() }
+                    Button("Закрыть") {
+                        if count > 0 {
+                            confirmDiscard = true
+                        } else {
+                            dismiss()
+                        }
                     }
                     .disabled(waiting)
                 }
+                ToolbarItem(placement: .primaryAction) {
+                    if waiting {
+                        ProgressView()
+                    } else {
+                        Button("Обновить", systemImage: "arrow.clockwise") {
+                            Task { await sync() }
+                        }
+                    }
+                }
+            }
+            .confirmationDialog("Сбросить черновик?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                Button("Закрыть без отправки", role: .destructive) { dismiss() }
+                Button("Продолжить", role: .cancel) {}
+            } message: {
+                Text("Неотправленное сообщение будет потеряно.")
             }
             .task { await sync() }
+            .task(id: hasActiveTicket) {
+                guard hasActiveTicket else { return }
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                    await sync(post: false, silent: true)
+                }
+            }
         }
-        .interactiveDismissDisabled(waiting && !draft.isEmpty)
+        .interactiveDismissDisabled(waiting || count > 0)
     }
+
+    // MARK: - Topic Picker Onboarding (1:1 Android SupportSheet Topics)
+
+    private var topicOnboardingCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(spacing: 6) {
+                Image(systemName: "bubble.left.and.bubble.right.fill")
+                    .font(.system(size: 38))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(Color.drugMint)
+                Text("Поддержка iDrug")
+                    .font(.title3.weight(.bold))
+                Text("Выберите тему и опишите вопрос — оператор ответит прямо здесь.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 12)
+
+            VStack(spacing: 8) {
+                ForEach(topics) { item in
+                    let selected = category == item.id
+                    Button {
+                        category = item.id
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: item.symbol)
+                                .foregroundStyle(selected ? Color.drugLeaf : Color.secondary)
+                                .frame(width: 24)
+                            Text(item.title)
+                                .font(.body.weight(selected ? .semibold : .regular))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(selected ? Color.drugLeaf : Color.secondary.opacity(0.35))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(
+                            selected ? Color.drugLeaf.opacity(0.14) : Color(uiColor: .secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .sensoryFeedback(.selection, trigger: category)
+                }
+            }
+        }
+        .padding(.vertical, 8)
+    }
+
+    // MARK: - Message Bubbles with Local Timestamps
 
     private func messageBubble(_ entry: ChatMessage) -> some View {
         let mine = ["user", "client"].contains(entry.sender)
+        let timeText = formatTimestamp(entry.createdAt)
         return HStack {
             if mine { Spacer(minLength: 48) }
             VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
-                Text(mine ? "Вы" : "Поддержка")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4)
+                HStack(spacing: 6) {
+                    Text(mine ? "Вы" : "Поддержка")
+                        .font(.caption2.weight(.semibold))
+                    if !timeText.isEmpty {
+                        Text(timeText)
+                            .font(.caption2.monospacedDigit())
+                    }
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
 
                 Text(entry.body)
                     .font(.body)
@@ -145,75 +269,99 @@ struct SupportChat: View {
         }
     }
 
-    private var composerBar: some View {
-        LiquidGlassGroup(spacing: 8) {
-            VStack(alignment: .leading, spacing: 8) {
-                if !notice.isEmpty {
-                    Text(notice)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                }
+    private func formatTimestamp(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let date = iso.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
+        guard let date else { return "" }
+        return date.formatted(date: .omitted, time: .shortened)
+    }
 
-                HStack(spacing: 8) {
+    // MARK: - Single-Layer Liquid Glass Composer (ZERO Glass-on-Glass)
+
+    private var composerBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !notice.isEmpty {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(noticeIsError ? .red : .secondary)
+                    .padding(.horizontal, 6)
+            }
+
+            HStack(spacing: 8) {
+                if hasActiveTicket {
+                    Label(categoryTitle, systemImage: "tag.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                } else {
                     Menu {
                         Picker("Тема", selection: $category) {
-                            Text("Подключение").tag("connection")
-                            Text("Оплата").tag("payment")
-                            Text("Аккаунт").tag("account")
-                            Text("Устройства").tag("devices")
-                            Text("Другое").tag("other")
+                            ForEach(topics) { item in
+                                Text(item.title).tag(item.id)
+                            }
                         }
                     } label: {
                         Label(categoryTitle, systemImage: "tag")
                             .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .liquidGlassCapsule(interactive: true)
-                    }
-
-                    Spacer()
-
-                    if count > 3800 {
-                        Text("\(count) / 4000")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(count > 4000 ? .red : .secondary)
+                            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
                     }
                 }
 
-                HStack(alignment: .bottom, spacing: 10) {
-                    TextField("Сообщение…", text: $draft, axis: .vertical)
-                        .lineLimit(1...6)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(
-                            Color(uiColor: .tertiarySystemFill),
-                            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        )
+                Spacer()
 
-                    if waiting {
-                        ProgressView()
-                            .frame(width: 36, height: 36)
-                    } else {
-                        Button {
-                            Task { await sync(post: true) }
-                        } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.body.weight(.bold))
-                                .frame(width: 20, height: 20)
-                        }
-                        .glassPrimaryButton()
-                        .clipShape(Circle())
-                        .disabled(!(1...4000).contains(count))
-                        .accessibilityLabel("Отправить")
-                    }
+                if count > 3600 {
+                    Text("\(count) / 4000")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(count > 4000 ? .red : .secondary)
                 }
             }
-            .padding(12)
-            .liquidGlassBar()
-            .padding(.horizontal, 12)
-            .padding(.bottom, 6)
-            .disabled(waiting)
+
+            HStack(alignment: .bottom, spacing: 10) {
+                TextField("Сообщение…", text: $draft, axis: .vertical)
+                    .lineLimit(1...6)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(
+                        Color(uiColor: .tertiarySystemFill),
+                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    )
+
+                if waiting {
+                    ProgressView()
+                        .frame(width: 40, height: 40)
+                } else {
+                    let canSend = (1...4000).contains(count)
+                    Button {
+                        Task { await sync(post: true) }
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.body.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background(
+                                canSend ? AnyShapeStyle(Color.drugForest.gradient) : AnyShapeStyle(Color.secondary.opacity(0.35)),
+                                in: Circle()
+                            )
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .accessibilityLabel("Отправить")
+                }
+            }
         }
+        .padding(12)
+        .liquidGlassBar(cornerRadius: 24)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 6)
+        .disabled(waiting)
     }
 }

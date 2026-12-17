@@ -5,8 +5,10 @@ extension Root {
         List {
             if client.signedIn {
                 profileHeaderSection
-                subscriptionOverviewSection
-                renewalSection
+                subscriptionSummarySection
+                PricingPromoSection(client: client)
+                accessAndDevicesSection
+                linkedAccountsSection
                 accountSupportSection
                 Section {
                     Button(role: .destructive) {
@@ -20,16 +22,20 @@ extension Root {
             }
         }
         .listStyle(.insetGrouped)
+        .softScrollEdge()
         .navigationTitle("Профиль")
-        .disabled(client.busy)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 supportToolbarButton
                 if client.signedIn {
-                    Button("Обновить", systemImage: "arrow.clockwise") {
-                        client.run {
-                            if let jwt = Vault.token {
-                                try await client.refresh(jwt)
+                    if client.busy {
+                        ProgressView()
+                    } else {
+                        Button("Обновить", systemImage: "arrow.clockwise") {
+                            client.run {
+                                if let jwt = Vault.token {
+                                    try await client.refresh(jwt)
+                                }
                             }
                         }
                     }
@@ -38,30 +44,14 @@ extension Root {
         }
     }
 
+    // MARK: - Header
+
     private var profileHeaderSection: some View {
         Section {
             VStack(spacing: 10) {
-                Group {
-                    if let url = client.photo {
-                        AsyncImage(url: url) { image in
-                            image.resizable().scaledToFill()
-                        } placeholder: {
-                            Image(systemName: "person.crop.circle.fill")
-                                .resizable()
-                                .symbolRenderingMode(.hierarchical)
-                                .foregroundStyle(Color.drugMint)
-                        }
-                    } else {
-                        ZStack {
-                            Circle().fill(Color.drugForest.gradient)
-                            Text(String((client.account.isEmpty ? "I" : client.account).prefix(1)).uppercased())
-                                .font(.system(size: 34, weight: .semibold, design: .rounded))
-                                .foregroundStyle(.white)
-                        }
-                    }
-                }
-                .frame(width: 78, height: 78)
-                .clipShape(Circle())
+                profileAvatar
+                    .frame(width: 80, height: 80)
+                    .clipShape(Circle())
 
                 VStack(spacing: 3) {
                     Text(client.account.isEmpty ? "iDrug" : client.account)
@@ -73,7 +63,7 @@ extension Root {
                     }
                 }
 
-                statusBadge
+                profileStatusPill
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 6)
@@ -81,49 +71,82 @@ extension Root {
         }
     }
 
-    @ViewBuilder private var statusBadge: some View {
-        let active = client.subscriptionStatus == "active"
-        let expired = client.subscriptionStatus == "expired"
-        let color: Color = active ? .drugLime : expired ? .orange : .secondary
-        let title = active ? "Подписка активна" : expired ? "Подписка истекла" : "Статус подписки"
-        HStack(spacing: 5) {
-            Image(systemName: active ? "checkmark.seal.fill" : expired ? "clock.badge.exclamationmark" : "person.badge.shield.checkmark")
-            Text(title)
-            if let days = client.daysLeft, days >= 0 {
-                Text("· \(days) дн.").monospacedDigit()
+    @ViewBuilder private var profileAvatar: some View {
+        if let url = client.photo {
+            AsyncImage(url: url) { phase in
+                switch phase {
+                case .success(let image):
+                    image.resizable().scaledToFill()
+                case .failure, .empty:
+                    avatarMonogram
+                @unknown default:
+                    avatarMonogram
+                }
             }
+        } else {
+            avatarMonogram
         }
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(color)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 5)
-        .liquidGlassCapsule(tint: color)
     }
 
-    @ViewBuilder private var subscriptionOverviewSection: some View {
-        Section("Доступ и устройства") {
-            if !client.expiry.isEmpty {
-                LabeledContent {
-                    Text(String(client.expiry.prefix(10))).monospacedDigit()
-                } label: {
-                    SettingsLabel(title: "Действует до", symbol: "calendar", color: .drugLime)
-                }
-            }
+    private var avatarMonogram: some View {
+        ZStack {
+            Circle().fill(Color.drugForest.gradient)
+            Text(String((client.account.isEmpty ? "I" : client.account).prefix(1)).uppercased())
+                .font(.system(size: 34, weight: .semibold, design: .rounded))
+                .foregroundStyle(.white)
+        }
+    }
 
-            Button {
-                showDevices = true
-            } label: {
-                HStack {
-                    SettingsLabel(title: "Мои устройства", symbol: "laptopcomputer.and.iphone", color: .drugMint)
-                    Spacer()
-                    Text(deviceSummary)
-                        .foregroundStyle(.secondary)
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+    @ViewBuilder private var profileStatusPill: some View {
+        let active = client.subscriptionStatus == "active"
+        let expired = client.subscriptionStatus == "expired"
+        let tone: StatusTone = active ? .success : expired ? .warning : .neutral
+        let title = active ? "Подписка активна" : expired ? "Подписка истекла" : "Без подписки"
+        let symbol = active ? "checkmark.seal.fill" : expired ? "clock.badge.exclamationmark" : "person.badge.shield.checkmark"
+        ContentBadgePill(title, symbol: symbol, tone: tone)
+    }
+
+    // MARK: - Subscription Summary Card (1:1 Android SubscriptionSummary)
+
+    private var subscriptionSummarySection: some View {
+        let active = client.subscriptionStatus == "active"
+        return Section {
+            HStack(alignment: .center, spacing: 14) {
+                Image(systemName: active ? "checkmark.shield.fill" : "shield.slash")
+                    .font(.title2)
+                    .foregroundStyle(active ? Color.drugLime : Color.orange)
+                    .frame(width: 44, height: 44)
+                    .background((active ? Color.drugLime : Color.orange).opacity(0.14), in: Circle())
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(active ? "Защита активна" : "Требуется продление")
+                        .font(.headline)
+                    if !client.expiry.isEmpty {
+                        Text("До \(formatISODate(client.expiry))")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Выберите тариф ниже")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if let days = client.daysLeft, days >= 0 {
+                    VStack(alignment: .trailing, spacing: 0) {
+                        Text("\(days)")
+                            .font(.title.weight(.bold).monospacedDigit())
+                            .foregroundStyle(active ? Color.drugLeaf : Color.orange)
+                        Text("дн.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
-            .buttonStyle(.plain)
+            .padding(.vertical, 4)
 
             if client.library.servers.isEmpty && client.inactive {
                 Button {
@@ -133,28 +156,53 @@ extension Root {
                 }
             }
         }
+    }
 
-        if client.google || !client.telegram.isEmpty {
-            Section("Способы входа") {
-                if client.google {
-                    LabeledContent("Google", value: "Подключён")
+    // MARK: - Devices, Family & Referrals
+
+    private var accessAndDevicesSection: some View {
+        Section("Доступ и бонусы") {
+            Button {
+                showDevices = true
+            } label: {
+                HStack {
+                    SettingsLabel(title: "Мои устройства", symbol: "laptopcomputer.and.iphone", color: .drugMint)
+                    Spacer()
+                    Text(deviceSummary)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
                 }
-                if !client.telegram.isEmpty {
-                    LabeledContent("Telegram", value: client.telegram)
-                }
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                Benefits(client: client)
+            } label: {
+                SettingsLabel(title: "Семья и рефералы", symbol: "person.2.fill", color: .drugLeaf)
             }
         }
     }
 
-    private var renewalSection: some View {
-        Section("Управление тарифом") {
-            Link(destination: URL(string: "https://idrug.pw/pricing")!) {
-                SettingsLabel(title: "Выбрать тариф и оплатить", symbol: "creditcard.fill", color: .drugMint)
-            }
-            NavigationLink {
-                Benefits(client: client)
-            } label: {
-                SettingsLabel(title: "Семья и приглашения", symbol: "person.2.fill", color: .drugMint)
+    @ViewBuilder private var linkedAccountsSection: some View {
+        if client.google || !client.telegram.isEmpty {
+            Section("Способы входа") {
+                if client.google {
+                    LabeledContent {
+                        ContentBadgePill("Подключён", symbol: "checkmark", tone: .success)
+                    } label: {
+                        SettingsLabel(title: "Google", symbol: "person.badge.key.fill", color: .drugMint)
+                    }
+                }
+                if !client.telegram.isEmpty {
+                    LabeledContent {
+                        ContentBadgePill(client.telegram, symbol: "paperplane.fill", tone: .accent)
+                    } label: {
+                        SettingsLabel(title: "Telegram", symbol: "paperplane.fill", color: .blue)
+                    }
+                }
             }
         }
     }
@@ -169,25 +217,28 @@ extension Root {
         }
     }
 
+    // MARK: - Logged Out Hero (Floating Glass CTAs on Clear Background — Zero Glass-on-Card)
+
     private var signInSection: some View {
         Section {
-            VStack(spacing: 16) {
+            VStack(spacing: 18) {
                 Image(systemName: "person.crop.circle.badge.checkmark")
-                    .font(.system(size: 48))
+                    .font(.system(size: 56))
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(Color.drugMint)
+                    .padding(.top, 8)
 
-                VStack(spacing: 5) {
+                VStack(spacing: 6) {
                     Text("Аккаунт iDrug")
-                        .font(.title3.weight(.bold))
-                    Text("Войдите, чтобы автоматически синхронизировать Smart-профили, управлять устройствами и семейным доступом.")
+                        .font(.title2.weight(.bold))
+                    Text("Войдите, чтобы автоматически синхронизировать Smart-профили, управлять устройствами, семьёй и реферальными бонусами.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
 
                 if client.loginActive {
-                    VStack(spacing: 10) {
+                    VStack(spacing: 12) {
                         ProgressView("Ожидаем подтверждение входа…")
                         Button("Отменить") {
                             client.cancelLogin()
@@ -202,6 +253,7 @@ extension Root {
                             } label: {
                                 Label("Войти через Google", systemImage: "person.badge.key.fill")
                                     .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 4)
                             }
                             .glassPrimaryButton()
 
@@ -210,23 +262,36 @@ extension Root {
                             } label: {
                                 Label("Войти через браузер", systemImage: "safari")
                                     .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 4)
                             }
                             .glassSecondaryButton()
 
-                            Button {
-                                importing = true
-                            } label: {
-                                Label("Импортировать ссылку вручную", systemImage: "link.badge.plus")
-                                    .frame(maxWidth: .infinity)
+                            HStack(spacing: 16) {
+                                Button {
+                                    importing = true
+                                } label: {
+                                    Label("Импорт вручную", systemImage: "link.badge.plus")
+                                        .font(.subheadline)
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(cannotEditLocations)
+
+                                Button {
+                                    showSupport = true
+                                } label: {
+                                    Label("Поддержка", systemImage: "bubble.left.and.bubble.right")
+                                        .font(.subheadline)
+                                }
+                                .buttonStyle(.borderless)
                             }
-                            .buttonStyle(.borderless)
-                            .padding(.top, 4)
-                            .disabled(cannotEditLocations)
+                            .padding(.top, 6)
                         }
                     }
                 }
             }
+            .frame(maxWidth: .infinity)
             .padding(.vertical, 12)
+            .listRowBackground(Color.clear)
         }
     }
 
@@ -238,6 +303,181 @@ extension Root {
     }
 
     var deviceSheet: some View {
+        DevicesSheetView(client: client, deviceSummary: deviceSummary)
+    }
+}
+
+// MARK: - Pricing & Promo Code Section (1:1 Android PaymentSection)
+
+private struct PricingPromoSection: View {
+    @ObservedObject var client: Client
+    @State private var selectedDuration: UInt32 = 30
+    @State private var promoCode = ""
+    @State private var promoBusy = false
+    @State private var quote: PromoQuote?
+    @State private var promoError: String?
+
+    private var sortedPlans: [(days: UInt32, price: Int)] {
+        client.prices.keys.sorted().compactMap { d in
+            client.prices[d].map { (d, $0) }
+        }
+    }
+
+    private var currentPrice: Int? {
+        client.prices[selectedDuration] ?? sortedPlans.first?.price
+    }
+
+    var body: some View {
+        Section {
+            if !sortedPlans.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(sortedPlans, id: \.days) { plan in
+                            let chosen = selectedDuration == plan.days
+                            Button {
+                                selectedDuration = plan.days
+                                quote = nil
+                                promoError = nil
+                            } label: {
+                                VStack(spacing: 3) {
+                                    Text(planTitle(plan.days))
+                                        .font(.subheadline.weight(.semibold))
+                                    Text("\(plan.price) ₽")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(chosen ? Color.white.opacity(0.9) : Color.secondary)
+                                }
+                                .foregroundStyle(chosen ? Color.white : Color.primary)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(
+                                    chosen ? AnyShapeStyle(Color.drugForest.gradient) : AnyShapeStyle(Color(uiColor: .tertiarySystemFill)),
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .sensoryFeedback(.selection, trigger: selectedDuration)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Промокод", text: $promoCode)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                    Button {
+                        applyPromo()
+                    } label: {
+                        if promoBusy {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Применить")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                    }
+                    .contentSecondaryButton()
+                    .disabled(promoBusy || promoCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if let quote, quote.duration == selectedDuration {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            if let original = currentPrice, original > Int(quote.finalPriceRub) {
+                                Text("\(original) ₽")
+                                    .font(.subheadline.monospacedDigit())
+                                    .strikethrough()
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("Итого: \(quote.finalPriceRub) ₽")
+                                .font(.headline.monospacedDigit())
+                                .foregroundStyle(Color.drugLeaf)
+                        }
+                        HStack(spacing: 8) {
+                            if quote.discountRub > 0 {
+                                ContentBadgePill("−\(quote.discountRub) ₽", tone: .success)
+                            }
+                            if quote.bonusDays > 0 {
+                                ContentBadgePill("+\(quote.bonusDays) дн.", symbol: "gift.fill", tone: .accent)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                } else if let promoError {
+                    Text(promoError)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            Link(destination: URL(string: "https://idrug.pw/pricing")!) {
+                HStack {
+                    SettingsLabel(
+                        title: ctaTitle,
+                        symbol: "creditcard.fill",
+                        color: .drugLeaf
+                    )
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("Управление тарифом")
+        }
+        .onAppear {
+            if client.prices[selectedDuration] == nil, let first = sortedPlans.first?.days {
+                selectedDuration = first
+            }
+        }
+    }
+
+    private var ctaTitle: String {
+        if let quote, quote.duration == selectedDuration {
+            return "Оплатить \(quote.finalPriceRub) ₽ на сайте"
+        }
+        if let price = currentPrice {
+            return "Продлить за \(price) ₽ на сайте"
+        }
+        return "Выбрать тариф и оплатить"
+    }
+
+    private func planTitle(_ days: UInt32) -> String {
+        switch days {
+        case 30: "1 мес."
+        case 90: "3 мес."
+        case 180: "6 мес."
+        case 365: "1 год"
+        default: "\(days) дн."
+        }
+    }
+
+    private func applyPromo() {
+        let code = promoCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else { return }
+        promoBusy = true
+        promoError = nil
+        Task {
+            defer { promoBusy = false }
+            do {
+                quote = try await ApiClient.shared.validatePromo(duration: selectedDuration, code: code, token: Vault.token)
+            } catch {
+                quote = nil
+                promoError = error.localizedDescription
+            }
+        }
+    }
+}
+
+// MARK: - Dedicated Devices Sheet (Eliminates Sheet + ConfirmationDialog Collision)
+
+private struct DevicesSheetView: View {
+    @ObservedObject var client: Client
+    let deviceSummary: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var pendingUnlink: (id: String, name: String)?
+
+    var body: some View {
         NavigationStack {
             List {
                 Section {
@@ -263,9 +503,42 @@ extension Root {
             .navigationTitle("Устройства")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Готово") { showDevices = false }
+                ToolbarItem(placement: .topBarLeading) {
+                    if client.busy {
+                        ProgressView()
+                    } else {
+                        Button("Обновить", systemImage: "arrow.clockwise") {
+                            client.run {
+                                guard let jwt = Vault.token else { throw ApiError.loginRequired }
+                                try await client.loadDevices(jwt)
+                            }
+                        }
+                    }
                 }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { dismiss() }
+                }
+            }
+            .confirmationDialog(
+                "Отвязать «\(pendingUnlink?.name ?? "")»?",
+                isPresented: Binding(
+                    get: { pendingUnlink != nil },
+                    set: { if !$0 { pendingUnlink = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let target = pendingUnlink {
+                    Button("Отвязать устройство", role: .destructive) {
+                        client.run {
+                            guard let jwt = Vault.token else { throw ApiError.loginRequired }
+                            try await ApiClient.shared.deleteDevice(id: target.id, token: jwt)
+                            try await client.loadDevices(jwt)
+                        }
+                    }
+                }
+                Button("Отмена", role: .cancel) {}
+            } message: {
+                Text("Устройство освободит место в лимите вашей подписки.")
             }
             .alert(
                 "Устройства",
@@ -305,15 +578,14 @@ extension Root {
             Spacer()
 
             Button(role: .destructive) {
-                showDevices = false
-                confirmation = .unlinkDevice(id: id, name: name)
+                pendingUnlink = (id, name)
             } label: {
                 Image(systemName: "trash")
             }
             .buttonStyle(.borderless)
+            .disabled(client.busy)
             .accessibilityLabel("Отвязать \(name)")
         }
-        .disabled(client.busy)
     }
 
     private func deviceSymbol(for osName: String) -> String {

@@ -31,7 +31,7 @@ struct LoginBrowser: UIViewControllerRepresentable {
 }
 
 enum SectionTab: Hashable {
-    case connection, account, settings
+    case connection, routing, account, settings
 }
 
 enum LocationFilter: Int, CaseIterable, Identifiable {
@@ -52,14 +52,12 @@ enum LocationFilter: Int, CaseIterable, Identifiable {
 enum PendingConfirmation: Identifiable {
     case deleteServer(Server)
     case removeAllLocations
-    case unlinkDevice(id: String, name: String)
     case logout
 
     var id: String {
         switch self {
         case .deleteServer(let s): "server:\(s.id)"
         case .removeAllLocations: "removeAll"
-        case .unlinkDevice(let id, _): "device:\(id)"
         case .logout: "logout"
         }
     }
@@ -79,10 +77,15 @@ struct Root: View {
     @AppStorage("autoUpdate") var autoUpdate = true
     @AppStorage("deferLow") var deferLow = true
     @AppStorage("hours") var hours = 6
+    @AppStorage("locationsGrid") var locationsGrid = true
 
     @State var choosingFile = false
     @State var tab = SectionTab.connection
     @State var importing = false
+    @State var scanningQR = false
+    @State var fabExpanded = false
+    @State var heroVisible = true
+    @State var inspectingServer: Server?
     @State var raw = ""
     @State var partnerHWID = false
     @State var filter = LocationFilter.all
@@ -95,7 +98,10 @@ struct Root: View {
     @State var testing = false
     @State var latencyTask: Task<Void, Never>?
 
-    var motion: Animation? { reduceMotion ? nil : .smooth(duration: 0.42) }
+    @Namespace var heroGlass
+    @Namespace var fabGlass
+
+    var motion: Animation? { reduceMotion ? nil : .smooth(duration: 0.38) }
     var cannotEditLocations: Bool { client.busy || client.vpnBusy || !client.inactive }
 
     var body: some View {
@@ -103,6 +109,14 @@ struct Root: View {
             NavigationStack { home }
                 .tabItem { Label("VPN", systemImage: "shield.lefthalf.filled") }
                 .tag(SectionTab.connection)
+
+            NavigationStack {
+                RoutingView(client: client) {
+                    showSupport = true
+                }
+            }
+            .tabItem { Label("Маршруты", systemImage: "point.3.connected.trianglepath.dotted") }
+            .tag(SectionTab.routing)
 
             NavigationStack { account }
                 .tabItem { Label("Профиль", systemImage: "person.crop.circle") }
@@ -115,6 +129,9 @@ struct Root: View {
         .adaptiveTabMinimize()
         .tint(Color.drugLeaf)
         .sensoryFeedback(.selection, trigger: tab)
+        .onChange(of: tab) { _, _ in
+            if fabExpanded { fabExpanded = false }
+        }
         .task {
             await client.restoreVPN()
             if let token = Vault.token {
@@ -171,7 +188,7 @@ struct Root: View {
         .alert(
             "iDrug Connections",
             isPresented: Binding(
-                get: { client.warning != nil && !showDevices && !showSupport },
+                get: { client.warning != nil && !showDevices && !showSupport && !importing },
                 set: { if !$0 { client.warning = nil } }
             )
         ) {
@@ -197,7 +214,6 @@ struct Root: View {
         switch confirmation {
         case .deleteServer(let s): "Удалить «\(s.title)»?"
         case .removeAllLocations: "Удалить подписку и локации?"
-        case .unlinkDevice(_, let name): "Отвязать «\(name)»?"
         case .logout: "Выйти из аккаунта?"
         case nil: ""
         }
@@ -209,8 +225,6 @@ struct Root: View {
             "Профиль будет удалён с этого iPhone."
         case .removeAllLocations:
             "С iPhone будут удалены ссылка подписки, локации и избранное. Аккаунт и оплаченный срок сохранятся."
-        case .unlinkDevice:
-            "Устройство освободит место в лимите вашей подписки."
         case .logout:
             "Подписка аккаунта будет отключена на этом iPhone."
         }
@@ -236,14 +250,6 @@ struct Root: View {
         case .removeAllLocations:
             Button("Удалить всё с iPhone", role: .destructive) {
                 performRemoveAll()
-            }
-        case .unlinkDevice(let id, _):
-            Button("Отвязать устройство", role: .destructive) {
-                client.run {
-                    guard let jwt = Vault.token else { throw ApiError.loginRequired }
-                    try await ApiClient.shared.deleteDevice(id: id, token: jwt)
-                    try await client.loadDevices(jwt)
-                }
             }
         case .logout:
             Button("Выйти", role: .destructive) {
@@ -272,12 +278,22 @@ struct Root: View {
             Form {
                 Section {
                     QRImport(raw: $raw)
-                    TextEditor(text: $raw)
-                        .font(.callout.monospaced())
-                        .frame(minHeight: 148)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .accessibilityIdentifier("subscription.input")
+                    ZStack(alignment: .topLeading) {
+                        if raw.isEmpty {
+                            Text("https://... или vless://... или конфиг JSON / WireGuard")
+                                .font(.callout.monospaced())
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 8)
+                                .padding(.leading, 4)
+                                .allowsHitTesting(false)
+                        }
+                        TextEditor(text: $raw)
+                            .font(.callout.monospaced())
+                            .frame(minHeight: 148)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .accessibilityIdentifier("subscription.input")
+                    }
 
                     HStack {
                         PasteButton(payloadType: String.self) { values in
@@ -342,7 +358,10 @@ struct Root: View {
                 raw = try String(contentsOf: url, encoding: .utf8)
             } catch {
                 importing = false
-                client.warning = "Не удалось прочитать файл конфигурации."
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    client.warning = "Не удалось прочитать файл конфигурации."
+                }
             }
         }
         .onAppear {
@@ -358,11 +377,11 @@ struct Root: View {
         }
     }
 
-    // MARK: - Settings Tab (Apple HIG Settings Form)
+    // MARK: - Settings Tab (1:1 Android SettingsScreen + Apple HIG Form)
 
     var settings: some View {
         Form {
-            Section("Оформление") {
+            Section("Оформление и интерфейс") {
                 Picker(selection: $appearance) {
                     Text("Системное").tag(0)
                     Text("Светлое").tag(1)
@@ -370,46 +389,19 @@ struct Root: View {
                 } label: {
                     SettingsLabel(title: "Тема", symbol: "circle.lefthalf.filled", color: .drugMint)
                 }
+                Toggle(isOn: $locationsGrid) {
+                    SettingsLabel(title: "Локации сеткой", symbol: "square.grid.2x2.fill", color: .drugLeaf)
+                }
             }
 
             Section {
-                NavigationLink {
-                    SiteSettings()
-                } label: {
-                    SettingsLabel(title: "Маршруты сайтов", symbol: "globe", color: .drugMint)
-                }
                 Toggle(isOn: $liveVPN) {
-                    SettingsLabel(title: "Показывать подключение 10 секунд", symbol: "livephoto", color: .drugLeaf)
-                }
-                Menu {
-                    Button("Cloudflare · 1.1.1.1") { dns = "1.1.1.1" }
-                    Button("Google · 8.8.8.8") { dns = "8.8.8.8" }
-                    Button("Quad9 · 9.9.9.9") { dns = "9.9.9.9" }
-                } label: {
-                    HStack {
-                        SettingsLabel(title: "Быстрый выбор DNS", symbol: "network", color: .drugLeaf)
-                        Spacer()
-                        Text(dnsPresetName).foregroundStyle(.secondary)
-                    }
-                }
-
-                HStack {
-                    Text("IP-адрес DNS")
-                    Spacer()
-                    TextField("1.1.1.1", text: $dns)
-                        .multilineTextAlignment(.trailing)
-                        .keyboardType(.numbersAndPunctuation)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                }
-
-                Toggle(isOn: $killSwitch) {
-                    SettingsLabel(title: "Строгий туннель (Kill Switch)", symbol: "lock.shield.fill", color: .drugLime)
+                    SettingsLabel(title: "Live Activity и Dynamic Island", symbol: "livephoto", color: .drugLeaf)
                 }
             } header: {
-                Text("Сеть и маршрутизация")
+                Text("Индикация статуса")
             } footer: {
-                Text("Статус VPN доступен на экране блокировки и в Dynamic Island. Правила сайтов действуют для Xray. Изменения сети применяются при следующем подключении.")
+                Text("Отображает таймер активного VPN на экране блокировки и в Dynamic Island. Настройки DNS, Kill Switch и доменов находятся во вкладке «Маршруты».")
             }
 
             Section {
@@ -458,24 +450,6 @@ struct Root: View {
                 }
             }
 
-            Section("Smart · GeoIP и GeoSite") {
-                if let date = client.geoDate {
-                    LabeledContent("Обновлено", value: date.formatted(date: .numeric, time: .shortened))
-                } else {
-                    Text("Встроенные базы приложения")
-                }
-                Button {
-                    Task { await client.refreshGeo(manual: true) }
-                } label: {
-                    Label(client.geoBusy ? "Проверка…" : "Обновить правила", systemImage: "arrow.triangle.2.circlepath")
-                }.disabled(client.geoBusy)
-                if let failure = client.geoFailure {
-                    Text(failure).foregroundStyle(.secondary).font(.footnote)
-                }
-                Text("Проверка раз в сутки. Новые правила применятся при следующем подключении Smart.")
-                    .foregroundStyle(.secondary).font(.footnote)
-            }
-
             Section("Помощь и диагностика") {
                 NavigationLink {
                     TunnelLogView(client: client)
@@ -489,23 +463,28 @@ struct Root: View {
                 }
 
                 if client.status == .connected {
-                    Button("Измерить память VPN", systemImage: "memorychip") { client.poll(diagnostics: true) }
+                    Button {
+                        client.poll(diagnostics: true)
+                    } label: {
+                        SettingsLabel(title: "Измерить память VPN", symbol: "memorychip", color: .drugMint)
+                    }
                     if let sample = client.memorySample {
                         Text(sample).font(.body.monospacedDigit())
                         Text("Максимум среди замеров за сеанс, включая запуск.").font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                ShareLink(
-                    item: client.diagnosticsReport
-                ) {
+
+                ShareLink(item: client.diagnosticsReport) {
                     SettingsLabel(title: "Поделиться диагностикой", symbol: "square.and.arrow.up", color: .gray)
-                }.onAppear { client.refreshTunnelJournal() }
+                }
+                .onAppear { client.refreshTunnelJournal() }
             }
 
-            Section("Ядро и версии") {
-                HStack {
-                    Image("VPNMark").resizable().frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 8))
-                    LabeledContent("Версия приложения", value: "1.1.2")
+            Section("Ядро и о приложении") {
+                NavigationLink {
+                    AboutView()
+                } label: {
+                    SettingsLabel(title: "О приложении", symbol: "info.circle.fill", color: .drugMint)
                 }
                 LabeledContent("Xray-core", value: "26.10.21")
                 LabeledContent("AmneziaWG", value: "3.1.20260814")
@@ -526,20 +505,12 @@ struct Root: View {
                 }
             }
         }
+        .softScrollEdge()
         .navigationTitle("Настройки")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 supportToolbarButton
             }
-        }
-    }
-
-    private var dnsPresetName: String {
-        switch dns {
-        case "1.1.1.1", "1.0.0.1": "Cloudflare"
-        case "8.8.8.8", "8.8.4.4": "Google"
-        case "9.9.9.9": "Quad9"
-        default: "Свой"
         }
     }
 }
@@ -615,6 +586,7 @@ struct TunnelLogView: View {
                 }
             }
         }
+        .softScrollEdge()
         .navigationTitle("Журнал VPN")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {

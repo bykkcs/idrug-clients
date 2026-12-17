@@ -1,26 +1,48 @@
 import SwiftUI
 import UIKit
 
+// MARK: - Brand Palette (Adaptive Dark/Light + High Contrast AAA)
+
 extension Color {
-    // Sampled from the top, center and base of the brand cloud.
-    private static func leaf(_ original: Int, light: Int) -> Color {
+    private static func leaf(dark: Int, light: Int, darkHC: Int, lightHC: Int) -> Color {
         Color(uiColor: UIColor { traits in
-            let rgb = traits.userInterfaceStyle == .dark ? original : light
-            return UIColor(red: CGFloat((rgb >> 16) & 255) / 255,
-                           green: CGFloat((rgb >> 8) & 255) / 255,
-                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
+            let isDark = traits.userInterfaceStyle == .dark
+            let isHigh = traits.accessibilityContrast == .high
+            let rgb = isDark ? (isHigh ? darkHC : dark) : (isHigh ? lightHC : light)
+            return UIColor(
+                red: CGFloat((rgb >> 16) & 255) / 255,
+                green: CGFloat((rgb >> 8) & 255) / 255,
+                blue: CGFloat(rgb & 255) / 255,
+                alpha: 1
+            )
         })
     }
 
-    static let drugLime = leaf(0x89D27A, light: 0x346E27)
-    static let drugLeaf = leaf(0x77C985, light: 0x236D39)
-    static let drugMint = leaf(0x62BE91, light: 0x166844)
-    static let drugForest = Color(red: 0.09, green: 0.39, blue: 0.23)
+    static let drugLime = leaf(dark: 0x89D27A, light: 0x26611B, darkHC: 0xA8F099, lightHC: 0x16460E)
+    static let drugLeaf = leaf(dark: 0x77C985, light: 0x1F6533, darkHC: 0x99E8A7, lightHC: 0x114922)
+    static let drugMint = leaf(dark: 0x62BE91, light: 0x145E3E, darkHC: 0x86E0B4, lightHC: 0x0B442B)
+    static let drugForest = leaf(dark: 0x1E6B42, light: 0x175E38, darkHC: 0x278855, lightHC: 0x0D4527)
 }
 
-/// Native iOS 26 Liquid Glass helpers with graceful iOS 17–18 system material fallbacks.
-/// Follows Apple HIG: Liquid Glass is reserved for interactive controls, floating bars, and hero surfaces,
-/// never stacked glass-on-glass inside list content rows.
+enum StatusTone {
+    case neutral, accent, success, warning, error
+
+    var color: Color {
+        switch self {
+        case .neutral: .secondary
+        case .accent: .drugMint
+        case .success: .drugLime
+        case .warning: .orange
+        case .error: .red
+        }
+    }
+}
+
+// MARK: - Native iOS 26 Liquid Glass Container & Primitives (LIQUID_GLASS_SPEC.md)
+// Rule 1: Floating chrome / navigation / primary interactive controls ONLY — never content rows.
+// Rule 2: Zero glass-on-glass nesting and zero manual .stroke() over .glassEffect().
+// Rule 3: Every iOS 17–18 fallback adapts to Reduce Transparency & Increased Contrast.
+
 struct LiquidGlassGroup<Content: View>: View {
     var spacing: CGFloat = 16
     @ViewBuilder var content: () -> Content
@@ -36,58 +58,144 @@ struct LiquidGlassGroup<Content: View>: View {
     }
 }
 
-extension View {
-    @ViewBuilder func liquidGlassOrb(tint: Color, active: Bool) -> some View {
+private struct LiquidGlassOrbModifier: ViewModifier {
+    let tint: Color
+    let active: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
         if #available(iOS 26, *) {
-            self.glassEffect(
-                .regular.tint(tint.opacity(active ? 0.44 : 0.19)).interactive(),
+            content.glassEffect(
+                .regular.tint(tint.opacity(active ? 0.36 : 0.16)).interactive(),
                 in: .circle
             )
-        } else {
-            self.background(.ultraThinMaterial, in: Circle())
-                .background(tint.opacity(active ? 0.22 : 0.08), in: Circle())
+        } else if reduceTransparency {
+            content
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
+                .background(tint.opacity(active ? 0.24 : 0.10), in: Circle())
                 .overlay(
                     Circle().strokeBorder(
-                        active ? tint.opacity(0.45) : Color.primary.opacity(0.1),
-                        lineWidth: 1
+                        active ? tint : Color(uiColor: .separator),
+                        lineWidth: contrast == .increased ? 2 : 1.25
+                    )
+                )
+        } else {
+            content
+                .background(.ultraThinMaterial, in: Circle())
+                .background(tint.opacity(active ? 0.24 : 0.08), in: Circle())
+                .overlay(
+                    Circle().strokeBorder(
+                        active ? tint.opacity(contrast == .increased ? 0.85 : 0.48)
+                               : Color.primary.opacity(contrast == .increased ? 0.35 : 0.12),
+                        lineWidth: contrast == .increased ? 1.5 : 1
                     )
                 )
                 .shadow(color: Color.black.opacity(0.08), radius: 16, y: 6)
         }
     }
+}
 
-    @ViewBuilder func liquidGlassCapsule(tint: Color? = nil, interactive: Bool = false) -> some View {
+private struct LiquidGlassCapsuleModifier: ViewModifier {
+    let tint: Color?
+    let interactive: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
         if #available(iOS 26, *) {
             if let tint {
                 if interactive {
-                    self.glassEffect(.regular.tint(tint.opacity(0.22)).interactive(), in: .capsule)
+                    content.glassEffect(.regular.tint(tint.opacity(0.22)).interactive(), in: .capsule)
                 } else {
-                    self.glassEffect(.regular.tint(tint.opacity(0.18)), in: .capsule)
+                    content.glassEffect(.regular.tint(tint.opacity(0.18)), in: .capsule)
                 }
             } else if interactive {
-                self.glassEffect(.regular.interactive(), in: .capsule)
+                content.glassEffect(.regular.interactive(), in: .capsule)
             } else {
-                self.glassEffect(.regular, in: .capsule)
+                content.glassEffect(.regular, in: .capsule)
             }
-        } else {
-            self.background(.regularMaterial, in: Capsule())
-                .background((tint ?? .clear).opacity(0.12), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-        }
-    }
-
-    @ViewBuilder func liquidGlassBar() -> some View {
-        if #available(iOS 26, *) {
-            self.glassEffect(.regular, in: .rect(cornerRadius: 24))
-        } else {
-            self.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        } else if reduceTransparency {
+            content
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
                 .overlay(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                    Capsule().strokeBorder(
+                        (tint ?? Color(uiColor: .separator)).opacity(contrast == .increased ? 0.9 : 0.45),
+                        lineWidth: contrast == .increased ? 1.5 : 1
+                    )
+                )
+        } else {
+            content
+                .background(.regularMaterial, in: Capsule())
+                .background((tint ?? .clear).opacity(0.12), in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(
+                        Color.primary.opacity(contrast == .increased ? 0.35 : 0.09),
+                        lineWidth: contrast == .increased ? 1 : 0.5
+                    )
                 )
         }
     }
+}
 
+private struct LiquidGlassBarModifier: ViewModifier {
+    let tint: Color?
+    let cornerRadius: CGFloat
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            if let tint {
+                content.glassEffect(.regular.tint(tint.opacity(0.16)), in: .rect(cornerRadius: cornerRadius))
+            } else {
+                content.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
+            }
+        } else if reduceTransparency {
+            content
+                .background(
+                    Color(uiColor: .secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(
+                            Color(uiColor: .separator),
+                            lineWidth: contrast == .increased ? 1.5 : 1
+                        )
+                )
+        } else {
+            content
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .background(
+                    (tint ?? .clear).opacity(0.10),
+                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(
+                            Color.primary.opacity(contrast == .increased ? 0.35 : 0.09),
+                            lineWidth: contrast == .increased ? 1 : 0.5
+                        )
+                )
+        }
+    }
+}
+
+extension View {
+    func liquidGlassOrb(tint: Color, active: Bool) -> some View {
+        modifier(LiquidGlassOrbModifier(tint: tint, active: active))
+    }
+
+    func liquidGlassCapsule(tint: Color? = nil, interactive: Bool = false) -> some View {
+        modifier(LiquidGlassCapsuleModifier(tint: tint, interactive: interactive))
+    }
+
+    func liquidGlassBar(tint: Color? = nil, cornerRadius: CGFloat = 24) -> some View {
+        modifier(LiquidGlassBarModifier(tint: tint, cornerRadius: cornerRadius))
+    }
+
+    /// Floating chrome CTA buttons (use ONLY on clear/floating backgrounds, never inside opaque grouped cards).
     @ViewBuilder func glassPrimaryButton() -> some View {
         if #available(iOS 26, *) {
             self.buttonStyle(.glassProminent).tint(Color.drugForest).foregroundStyle(.white)
@@ -104,6 +212,15 @@ extension View {
         }
     }
 
+    /// Content-layer CTA buttons (safe inside opaque `.insetGrouped` cards without violating HIG chrome rules).
+    func contentPrimaryButton() -> some View {
+        self.buttonStyle(.borderedProminent).tint(Color.drugForest)
+    }
+
+    func contentSecondaryButton() -> some View {
+        self.buttonStyle(.bordered)
+    }
+
     @ViewBuilder func adaptiveTabMinimize() -> some View {
         if #available(iOS 26, *) {
             self.tabBarMinimizeBehavior(.onScrollDown)
@@ -111,9 +228,34 @@ extension View {
             self
         }
     }
+
+    @ViewBuilder func softScrollEdge() -> some View {
+        if #available(iOS 26, *) {
+            self.scrollEdgeEffectStyle(.soft, for: .all)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder func glassMorphID<ID: Hashable & Sendable>(_ id: ID, in namespace: Namespace.ID) -> some View {
+        if #available(iOS 26, *) {
+            self.glassEffectID(id, in: namespace)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder func glassMorphTransition(reduceMotion: Bool = false) -> some View {
+        if #available(iOS 26, *), !reduceMotion {
+            self.glassEffectTransition(.matchedGeometry)
+        } else {
+            self
+        }
+    }
 }
 
-/// Standard Apple Settings-style rounded icon badge using semantic system colors.
+// MARK: - Shared Apple HIG Content Components
+
 struct SettingsBadge: View {
     let symbol: String
     let color: Color
@@ -142,6 +284,33 @@ struct SettingsLabel: View {
     }
 }
 
+struct ContentBadgePill: View {
+    let title: String
+    let symbol: String?
+    let tone: StatusTone
+
+    init(_ title: String, symbol: String? = nil, tone: StatusTone = .accent) {
+        self.title = title
+        self.symbol = symbol
+        self.tone = tone
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.caption2.weight(.semibold))
+            }
+            Text(title)
+                .font(.caption.weight(.semibold))
+        }
+        .foregroundStyle(tone.color)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(tone.color.opacity(0.14), in: Capsule())
+    }
+}
+
 struct SessionMetrics: View {
     let start: Date
     let counters: [String]
@@ -167,8 +336,9 @@ struct SessionMetrics: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .liquidGlassCapsule(tint: .drugLeaf)
-            VStack(alignment: .leading, spacing: 10) { values }
-                .padding(16).liquidGlassBar()
+            VStack(alignment: .leading, spacing: 8) { values }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                .liquidGlassBar(tint: .drugLeaf, cornerRadius: 20)
         }
         .font(.subheadline.monospacedDigit().weight(.medium))
         .contentTransition(reduceMotion ? .identity : .numericText())

@@ -29,6 +29,7 @@ targets:
       properties:
         CFBundleDisplayName: iDrug Connections
         NSSupportsLiveActivities: true
+        NSCameraUsageDescription: "Камера используется только для сканирования QR-кодов VPN-подписок."
         IDrugRelease: "1.1.2"
         CFBundleURLTypes:
           - CFBundleURLName: $(BASE_ID).login

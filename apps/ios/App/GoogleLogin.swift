@@ -9,7 +9,9 @@ import UIKit
         _ application: UIApplication,
         didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        Self.configureFirebaseIfNeeded()
+        if UserDefaults.standard.bool(forKey: "analytics") {
+            Self.configureFirebaseIfNeeded()
+        }
         return true
     }
 
@@ -29,6 +31,7 @@ import UIKit
     }
 
     static func changeAnalytics(_ enabled: Bool) {
+        if enabled { configureFirebaseIfNeeded() }
         if FirebaseApp.app() != nil {
             Analytics.setAnalyticsCollectionEnabled(enabled)
         }
@@ -149,6 +152,7 @@ extension Client {
     }
 
     func googleCallback(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased().hasPrefix("com.googleusercontent.apps.") == true else { return false }
         AppDelegate.configureFirebaseIfNeeded()
         guard let id = FirebaseApp.app()?.options.clientID,
               let scheme = url.scheme?.lowercased(),
@@ -159,6 +163,8 @@ extension Client {
     }
 
     func clearGoogle() {
+        // A restored login can be signed out before any Google UI has been shown.
+        AppDelegate.configureFirebaseIfNeeded()
         if FirebaseApp.app() != nil {
             GIDSignIn.sharedInstance.signOut()
             try? Auth.auth().signOut()

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"net/netip"
 	"regexp"
@@ -15,7 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 )
 
-const compactGeoMagic = "iDrugGeo2"
+const CompactGeoMagic = "iDrugGeo2"
 
 // CompactDomainSet stores domain rules as pointer-free sorted 64-bit FNV-1a hashes.
 // 20,000 domains occupy ~160 KB instead of ~18 MiB of protobuf + MPH structures.
@@ -27,10 +28,11 @@ type CompactDomainSet struct {
 }
 
 // CompactIPSet stores coalesced IPv4 ranges as packed (start<<32 | end) uint64s
-// and exact 128-bit IPv6 ranges as [startHi, startLo, endHi, endLo] — zero GC pointers.
+// and exact IPv6 ranges. Whole /64 blocks need only their high words.
 type CompactIPSet struct {
-	V4 []uint64
-	V6 [][4]uint64
+	V4     []uint64
+	V6     [][4]uint64
+	v6High [][2]uint64
 }
 
 type CompactGeo struct {
@@ -63,7 +65,7 @@ func hasCompactGeo(file, code string) bool {
 	return lookupCompactIP(geo, c) != nil
 }
 
-func fnv64aLower(s string) uint64 {
+func fnv64aLower[S ~[]byte | ~string](s S) uint64 {
 	var h uint64 = 14695981039346656037
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -145,8 +147,14 @@ func (s *CompactIPSet) MatchIP(ip net.IP) bool {
 		}
 		return false
 	}
-	if len(ip) == 16 && len(s.V6) > 0 {
+	if len(ip) == 16 && (len(s.V6) > 0 || len(s.v6High) > 0) {
 		hi := binary.BigEndian.Uint64(ip[:8])
+		if len(s.v6High) != 0 {
+			idx := sort.Search(len(s.v6High), func(i int) bool { return s.v6High[i][1] >= hi })
+			if idx < len(s.v6High) && hi >= s.v6High[idx][0] {
+				return true
+			}
+		}
 		lo := binary.BigEndian.Uint64(ip[8:16])
 		idx := sort.Search(len(s.V6), func(i int) bool {
 			return cmpU128(s.V6[i][2], s.V6[i][3], hi, lo) >= 0
@@ -264,19 +272,156 @@ func dedupSortedU64(s []uint64) []uint64 {
 	return slices.Compact(s)
 }
 
-// CompileCompactGeoFromJSON compiles a ResourceTable JSON ({"domain":{...},"ip":{...}})
-// into the flat pointer-free binary format iDrugGeo1.
+// Decode each group directly into its numeric representation. Swift often
+// escapes "/" in CIDRs, so reuse one unquote buffer for the whole array.
+func walkGeoStrings(raw []byte, visit func([]byte)) error {
+	d := jsontext.NewDecoder(bytes.NewBuffer(raw), json.DefaultOptionsV1())
+	if d.PeekKind() == 'n' {
+		return nil
+	}
+	if d.PeekKind() != '[' {
+		return errors.New("expected geo entry array")
+	}
+	if _, err := d.ReadToken(); err != nil {
+		return err
+	}
+	var row []byte
+	for d.PeekKind() != ']' {
+		value, err := d.ReadValue()
+		if err != nil {
+			return err
+		}
+		switch value.Kind() {
+		case 'n':
+			continue // encoding/json decodes a null string element as "".
+		case '"':
+			row, err = jsontext.AppendUnquote(row[:0], value)
+			if err != nil {
+				// Preserve encoding/json's replacement of invalid UTF-8.
+				var s string
+				if err := json.Unmarshal(value, &s); err != nil {
+					return err
+				}
+				row = append(row[:0], s...)
+			}
+			visit(row)
+		default:
+			return errors.New("expected geo entry string")
+		}
+	}
+	_, err := d.ReadToken()
+	return err
+}
+
+type compactDomains struct {
+	suffix, exact []uint64
+	substr, regex []string
+}
+
+func (group *compactDomains) UnmarshalJSON(raw []byte) error {
+	// Counts are capacity hints only. The JSON decoder handles all escapes.
+	n := min(200000, bytes.Count(raw, []byte(","))+1)
+	full := min(n, bytes.Count(raw, []byte(`"full:`)))
+	group.suffix = make([]uint64, 0, n-full)
+	group.exact = make([]uint64, 0, full)
+	return walkGeoStrings(raw, func(row []byte) {
+		if v, ok := bytes.CutPrefix(row, []byte("domain:")); ok && len(v) > 0 {
+			group.suffix = append(group.suffix, fnv64aLower(v))
+		} else if v, ok := bytes.CutPrefix(row, []byte("full:")); ok && len(v) > 0 {
+			group.exact = append(group.exact, fnv64aLower(v))
+		} else if v, ok := bytes.CutPrefix(row, []byte("keyword:")); ok && len(v) > 0 {
+			group.substr = append(group.substr, strings.ToLower(string(v)))
+		} else if v, ok := bytes.CutPrefix(row, []byte("regexp:")); ok && len(v) > 0 {
+			expr := string(v)
+			if _, err := regexp.Compile(expr); err == nil {
+				group.regex = append(group.regex, expr)
+			}
+		} else if len(row) > 0 && bytes.IndexByte(row, ':') < 0 {
+			group.suffix = append(group.suffix, fnv64aLower(row))
+		}
+	})
+}
+
+type compactIPs struct {
+	v4 []uint64
+	v6 [][4]uint64
+}
+
+func (group *compactIPs) UnmarshalJSON(raw []byte) error {
+	var n4, n6 int
+	for entry := range bytes.SplitSeq(raw, []byte(",")) {
+		if bytes.IndexByte(entry, ':') >= 0 {
+			n6++
+		} else {
+			n4++
+		}
+	}
+	group.v4 = make([]uint64, 0, min(n4, 200000))
+	group.v6 = make([][4]uint64, 0, min(n6, 200000))
+	return walkGeoStrings(raw, func(row []byte) {
+		entry := string(row)
+		p, err := netip.ParsePrefix(entry)
+		if err != nil {
+			addr, err := netip.ParseAddr(entry)
+			if err != nil {
+				return
+			}
+			p = netip.PrefixFrom(addr, addr.BitLen())
+		}
+		p = p.Masked()
+		addr := p.Addr()
+		if addr.Is4() {
+			b := addr.As4()
+			start := binary.BigEndian.Uint32(b[:])
+			mask := ^uint32(0) >> p.Bits()
+			group.v4 = append(group.v4, uint64(start)<<32|uint64(start|mask))
+		} else if addr.Is6() {
+			b := addr.As16()
+			group.v6 = append(group.v6, ipv6PrefixRange(b[:], p.Bits()))
+		}
+	})
+}
+
+// CompileCompactGeoFromJSON compiles a ResourceTable into an iDrugGeo2 image.
 func CompileCompactGeoFromJSON(raw []byte) ([]byte, error) {
+	return CompileCompactGeoWithPrefix(raw, 0)
+}
+
+// CompileCompactGeoWithPrefix reserves space for the package header and JSON
+// in the same allocation as the compiled geo image.
+func CompileCompactGeoWithPrefix(raw []byte, prefixLen int) ([]byte, error) {
+	if prefixLen < 0 || prefixLen > 16<<20 {
+		return nil, errors.New("invalid compact geo prefix length")
+	}
 	var table struct {
-		Domain map[string][]string `json:"domain"`
-		IP     map[string][]string `json:"ip"`
+		Domain map[string]compactDomains `json:"domain"`
+		IP     map[string]compactIPs     `json:"ip"`
 	}
 	if err := json.Unmarshal(raw, &table); err != nil {
 		return nil, err
 	}
 
-	var buf bytes.Buffer
-	buf.WriteString(compactGeoMagic)
+	size := prefixLen + len(CompactGeoMagic) + 8
+	for code, group := range table.Domain {
+		group.suffix = dedupSortedU64(group.suffix)
+		group.exact = dedupSortedU64(group.exact)
+		table.Domain[code] = group
+		size += 20 + len(strings.ToLower(code)) + 8*(len(group.suffix)+len(group.exact))
+		for _, rows := range [][]string{group.substr, group.regex} {
+			for _, row := range rows {
+				size += 4 + len(row)
+			}
+		}
+	}
+	for code, group := range table.IP {
+		group.v4 = mergeV4Ranges(group.v4)
+		group.v6 = mergeV6Ranges(group.v6)
+		table.IP[code] = group
+		size += 12 + len(strings.ToLower(code)) + 8*len(group.v4) + 32*len(group.v6)
+	}
+
+	buf := bytes.NewBuffer(make([]byte, prefixLen, size))
+	buf.WriteString(CompactGeoMagic)
 	writeU32 := func(v uint32) {
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], v)
@@ -293,128 +438,112 @@ func CompileCompactGeoFromJSON(raw []byte) ([]byte, error) {
 	}
 
 	writeU32(uint32(len(table.Domain)))
-	for code, entries := range table.Domain {
-		var suffix, exact []uint64
-		var substr, regexStr []string
-		for _, e := range entries {
-			if v, ok := strings.CutPrefix(e, "domain:"); ok && len(v) > 0 {
-				suffix = append(suffix, fnv64aLower(v))
-			} else if v, ok := strings.CutPrefix(e, "full:"); ok && len(v) > 0 {
-				exact = append(exact, fnv64aLower(v))
-			} else if v, ok := strings.CutPrefix(e, "keyword:"); ok && len(v) > 0 {
-				substr = append(substr, strings.ToLower(v))
-			} else if v, ok := strings.CutPrefix(e, "regexp:"); ok && len(v) > 0 {
-				if _, err := regexp.Compile(v); err == nil {
-					regexStr = append(regexStr, v)
-				}
-			} else if len(e) > 0 && !strings.Contains(e, ":") {
-				suffix = append(suffix, fnv64aLower(e))
+	for code, group := range table.Domain {
+		writeStr(strings.ToLower(code))
+		for _, hashes := range [][]uint64{group.suffix, group.exact} {
+			writeU32(uint32(len(hashes)))
+			for _, h := range hashes {
+				writeU64(h)
 			}
 		}
-		suffix = dedupSortedU64(suffix)
-		exact = dedupSortedU64(exact)
-
-		writeStr(strings.ToLower(code))
-		writeU32(uint32(len(suffix)))
-		for _, h := range suffix {
-			writeU64(h)
-		}
-		writeU32(uint32(len(exact)))
-		for _, h := range exact {
-			writeU64(h)
-		}
-		writeU32(uint32(len(substr)))
-		for _, s := range substr {
-			writeStr(s)
-		}
-		writeU32(uint32(len(regexStr)))
-		for _, s := range regexStr {
-			writeStr(s)
+		for _, rows := range [][]string{group.substr, group.regex} {
+			writeU32(uint32(len(rows)))
+			for _, row := range rows {
+				writeStr(row)
+			}
 		}
 	}
 
 	writeU32(uint32(len(table.IP)))
-	for code, entries := range table.IP {
-		var v4 []uint64
-		var v6 [][4]uint64
-		for _, e := range entries {
-			p, err := netip.ParsePrefix(e)
-			if err != nil {
-				if addr, err2 := netip.ParseAddr(e); err2 == nil {
-					p = netip.PrefixFrom(addr, addr.BitLen())
-				} else {
-					continue
-				}
-			}
-			p = p.Masked()
-			addr := p.Addr()
-			if addr.Is4() {
-				b := addr.As4()
-				start := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
-				bits := p.Bits()
-				var mask uint32
-				if bits == 0 {
-					mask = 0xFFFFFFFF
-				} else {
-					mask = (1 << (32 - bits)) - 1
-				}
-				end := start | mask
-				v4 = append(v4, uint64(start)<<32|uint64(end))
-			} else if addr.Is6() {
-				b := addr.As16()
-				v6 = append(v6, ipv6PrefixRange(b[:], p.Bits()))
-			}
-		}
-		v4 = mergeV4Ranges(v4)
-		v6 = mergeV6Ranges(v6)
-
+	for code, group := range table.IP {
 		writeStr(strings.ToLower(code))
-		writeU32(uint32(len(v4)))
-		for _, r := range v4 {
+		writeU32(uint32(len(group.v4)))
+		for _, r := range group.v4 {
 			writeU64(r)
 		}
-		writeU32(uint32(len(v6)))
-		for _, r := range v6 {
-			writeU64(r[0])
-			writeU64(r[1])
-			writeU64(r[2])
-			writeU64(r[3])
+		writeU32(uint32(len(group.v6)))
+		for _, r := range group.v6 {
+			for _, v := range r {
+				writeU64(v)
+			}
 		}
 	}
-
 	return buf.Bytes(), nil
 }
 
-// LoadCompactGeo parses the flat binary format iDrugGeo1 in ~1ms with zero protobuf overhead.
+// LoadCompactGeo copies iDrugGeo2 into Go-owned memory. The caller may release
+// the package as soon as the tunnel has started.
 func LoadCompactGeo(data []byte) (*CompactGeo, error) {
-	if len(data) < len(compactGeoMagic)+8 || string(data[:len(compactGeoMagic)]) != compactGeoMagic {
+	return loadCompactGeo(data, false)
+}
+
+// InspectCompactGeo validates the cached binary and returns just the group
+// names. The configuration parser only uses these to resolve geo references.
+func InspectCompactGeo(data []byte) (*CompactGeo, error) {
+	return loadCompactGeo(data, true)
+}
+
+func loadCompactGeo(data []byte, inspect bool) (*CompactGeo, error) {
+	if len(data) < len(CompactGeoMagic)+8 || string(data[:len(CompactGeoMagic)]) != CompactGeoMagic {
 		return nil, errors.New("invalid compact geo magic")
 	}
-	pos := len(compactGeoMagic)
+	pos := len(CompactGeoMagic)
 	readU32 := func() (uint32, bool) {
-		if pos+4 > len(data) {
+		if len(data)-pos < 4 {
 			return 0, false
 		}
-		v := binary.LittleEndian.Uint32(data[pos : pos+4])
+		v := binary.LittleEndian.Uint32(data[pos:])
 		pos += 4
-		return v, true
-	}
-	readU64 := func() (uint64, bool) {
-		if pos+8 > len(data) {
-			return 0, false
-		}
-		v := binary.LittleEndian.Uint64(data[pos : pos+8])
-		pos += 8
 		return v, true
 	}
 	readStr := func() (string, bool) {
 		n, ok := readU32()
-		if !ok || pos+int(n) > len(data) {
+		if !ok || uint64(n) > uint64(len(data)-pos) {
 			return "", false
 		}
 		s := string(data[pos : pos+int(n)])
 		pos += int(n)
 		return s, true
+	}
+	// Check the entire array before allocating, including for truncated input.
+	readArray := func(width int, label string) ([]byte, error) {
+		n, ok := readU32()
+		if !ok || n > 200000 {
+			return nil, errors.New("invalid " + label + " count")
+		}
+		if int(n) > (len(data)-pos)/width {
+			return nil, errors.New("truncated " + label)
+		}
+		start := pos
+		pos += int(n) * width
+		return data[start:pos], nil
+	}
+	readWords := func(label string) ([]uint64, error) {
+		raw, err := readArray(8, label)
+		if err != nil {
+			return nil, err
+		}
+		var words []uint64
+		if !inspect {
+			words = make([]uint64, len(raw)/8)
+		}
+		var previous uint64
+		for i := 0; i < len(raw)/8; i++ {
+			v := binary.LittleEndian.Uint64(raw[8*i:])
+			if label == "v4" {
+				start, end := uint32(v>>32), uint32(v)
+				if start > end || (i > 0 && start <= uint32(previous)) {
+					return nil, errors.New("invalid compact v4 ranges")
+				}
+			} else if i > 0 && v < previous {
+				return nil, errors.New("unsorted compact domain hashes")
+			}
+			if !inspect {
+				words[i] = v
+			}
+			previous = v
+		}
+		return words, nil
 	}
 
 	domCount, ok := readU32()
@@ -430,42 +559,28 @@ func LoadCompactGeo(data []byte) (*CompactGeo, error) {
 		if !ok {
 			return nil, errors.New("truncated domain code")
 		}
-		sLen, ok := readU32()
-		if !ok || sLen > 200000 {
-			return nil, errors.New("invalid suffix count")
+		suffix, err := readWords("suffix")
+		if err != nil {
+			return nil, err
 		}
-		suffix := make([]uint64, sLen)
-		for j := uint32(0); j < sLen; j++ {
-			v, ok := readU64()
-			if !ok {
-				return nil, errors.New("truncated suffix")
-			}
-			suffix[j] = v
-		}
-		eLen, ok := readU32()
-		if !ok || eLen > 200000 {
-			return nil, errors.New("invalid exact count")
-		}
-		exact := make([]uint64, eLen)
-		for j := uint32(0); j < eLen; j++ {
-			v, ok := readU64()
-			if !ok {
-				return nil, errors.New("truncated exact")
-			}
-			exact[j] = v
+		exact, err := readWords("exact")
+		if err != nil {
+			return nil, err
 		}
 		subLen, ok := readU32()
 		if !ok || subLen > 10000 {
 			return nil, errors.New("invalid substr count")
 		}
 		var substr []string
-		if subLen > 0 {
+		if !inspect && subLen > 0 {
 			substr = make([]string, subLen)
-			for j := uint32(0); j < subLen; j++ {
-				s, ok := readStr()
-				if !ok {
-					return nil, errors.New("truncated substr")
-				}
+		}
+		for j := uint32(0); j < subLen; j++ {
+			s, ok := readStr()
+			if !ok {
+				return nil, errors.New("truncated substr")
+			}
+			if !inspect {
 				substr[j] = s
 			}
 		}
@@ -474,16 +589,23 @@ func LoadCompactGeo(data []byte) (*CompactGeo, error) {
 			return nil, errors.New("invalid regex count")
 		}
 		var regexes []*regexp.Regexp
-		if reLen > 0 {
+		if !inspect && reLen > 0 {
 			regexes = make([]*regexp.Regexp, 0, reLen)
-			for j := uint32(0); j < reLen; j++ {
-				s, ok := readStr()
-				if !ok {
-					return nil, errors.New("truncated regex")
+		}
+		for j := uint32(0); j < reLen; j++ {
+			s, ok := readStr()
+			if !ok {
+				return nil, errors.New("truncated regex")
+			}
+			re, err := regexp.Compile(s)
+			if err != nil {
+				if inspect {
+					return nil, errors.New("invalid compact regex")
 				}
-				if re, err := regexp.Compile(s); err == nil {
-					regexes = append(regexes, re)
-				}
+				continue
+			}
+			if !inspect {
+				regexes = append(regexes, re)
 			}
 		}
 		g.Domains[code] = &CompactDomainSet{Suffix: suffix, Exact: exact, Substr: substr, Regex: regexes}
@@ -498,36 +620,58 @@ func LoadCompactGeo(data []byte) (*CompactGeo, error) {
 		if !ok {
 			return nil, errors.New("truncated ip code")
 		}
-		v4Len, ok := readU32()
-		if !ok || v4Len > 200000 {
-			return nil, errors.New("invalid v4 count")
+		v4, err := readWords("v4")
+		if err != nil {
+			return nil, err
 		}
-		v4 := make([]uint64, v4Len)
-		for j := uint32(0); j < v4Len; j++ {
-			v, ok := readU64()
-			if !ok {
-				return nil, errors.New("truncated v4")
-			}
-			v4[j] = v
+		raw, err := readArray(32, "v6")
+		if err != nil {
+			return nil, err
 		}
-		v6Len, ok := readU32()
-		if !ok || v6Len > 200000 {
-			return nil, errors.New("invalid v6 count")
+		set := &CompactIPSet{V4: v4}
+		if err := set.decodeV6(raw, inspect); err != nil {
+			return nil, err
 		}
-		v6 := make([][4]uint64, v6Len)
-		for j := uint32(0); j < v6Len; j++ {
-			sHi, ok1 := readU64()
-			sLo, ok2 := readU64()
-			eHi, ok3 := readU64()
-			eLo, ok4 := readU64()
-			if !ok1 || !ok2 || !ok3 || !ok4 {
-				return nil, errors.New("truncated v6")
-			}
-			v6[j] = [4]uint64{sHi, sLo, eHi, eLo}
-		}
-		g.IPs[code] = &CompactIPSet{V4: v4, V6: v6}
+		g.IPs[code] = set
+	}
+	if inspect && pos != len(data) {
+		return nil, errors.New("trailing compact geo data")
 	}
 	return g, nil
+}
+
+// Most IPv6 ranges cover whole /64s. In that case the low start and end
+// words are always zero and all ones respectively, and need no storage.
+func (s *CompactIPSet) decodeV6(raw []byte, inspect bool) error {
+	word := binary.LittleEndian.Uint64
+	whole := 0
+	var prevHi, prevLo uint64
+	for offset := 0; offset < len(raw); offset += 32 {
+		b := raw[offset:]
+		startHi, startLo, endHi, endLo := word(b), word(b[8:]), word(b[16:]), word(b[24:])
+		if cmpU128(startHi, startLo, endHi, endLo) > 0 || (offset > 0 && cmpU128(startHi, startLo, prevHi, prevLo) <= 0) {
+			return errors.New("invalid compact v6 ranges")
+		}
+		prevHi, prevLo = endHi, endLo
+		if startLo == 0 && endLo == ^uint64(0) {
+			whole++
+		}
+	}
+	if inspect {
+		return nil
+	}
+	s.v6High = make([][2]uint64, 0, whole)
+	s.V6 = make([][4]uint64, 0, len(raw)/32-whole)
+	for len(raw) > 0 {
+		startHi, startLo, endHi, endLo := word(raw), word(raw[8:]), word(raw[16:]), word(raw[24:])
+		if startLo == 0 && endLo == ^uint64(0) {
+			s.v6High = append(s.v6High, [2]uint64{startHi, endHi})
+		} else {
+			s.V6 = append(s.V6, [4]uint64{startHi, startLo, endHi, endLo})
+		}
+		raw = raw[32:]
+	}
+	return nil
 }
 
 // --- DomainMatcher & IPMatcher adapters plugged into DomainReg / IPReg ---
@@ -790,7 +934,7 @@ func (m *compactIPMatcher) FilterIPs(ips []net.IP) (matched []net.IP, unmatched 
 	return matched, unmatched
 }
 
-func (m *compactIPMatcher) ToggleReverse() { m.reverse = !m.reverse }
+func (m *compactIPMatcher) ToggleReverse()    { m.reverse = !m.reverse }
 func (m *compactIPMatcher) SetReverse(r bool) { m.reverse = r }
 
 func tryBuildCompactIPMatcher(rules []*IPRule) (IPMatcher, bool) {

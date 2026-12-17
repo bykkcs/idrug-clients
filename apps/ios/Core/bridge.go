@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -66,11 +67,24 @@ var (
 	startGen     atomic.Uint64
 )
 
+const normalGoBudget = 16 << 20
+
 func init() {
 	netAvailable.Store(true)
 	runtime.GOMAXPROCS(1)
 	debug.SetGCPercent(25)
-	debug.SetMemoryLimit(16 << 20)
+	debug.SetMemoryLimit(normalGoBudget)
+}
+
+//export DrugMemoryPressure
+func DrugMemoryPressure(active C.int) {
+	if active == 0 {
+		debug.SetMemoryLimit(normalGoBudget)
+		return
+	}
+	// The Go target is soft and excludes Swift, packetFlow and other native allocations.
+	debug.SetMemoryLimit(12 << 20)
+	debug.FreeOSMemory()
 }
 
 func updatePhysicalGate() {
@@ -307,15 +321,14 @@ func DrugFeed(data unsafe.Pointer, n C.int) C.int {
 	if p == nil || data == nil || n < 1 || n > 65535 {
 		return -1
 	}
-	pkt := tun.AcquirePacket(int(n))
-	copy(pkt, unsafe.Slice((*byte)(data), int(n)))
-	select {
-	case p.In <- pkt:
-		return n
-	default:
-		tun.ReleasePacket(pkt)
+	err := p.FeedPacket(unsafe.Slice((*byte)(data), int(n)))
+	if err == io.ErrShortWrite {
 		return 0
 	}
+	if err != nil {
+		return -1
+	}
+	return n
 }
 
 //export DrugRead
@@ -324,18 +337,11 @@ func DrugRead(data unsafe.Pointer, n C.int) C.int {
 	if p == nil || data == nil || n <= 0 {
 		return -1
 	}
-	select {
-	case <-p.Done:
+	v, err := p.ReadOutput(unsafe.Slice((*byte)(data), int(n)))
+	if err == io.EOF {
 		return -1
-	case v := <-p.Out:
-		if len(v) > int(n) {
-			tun.ReleasePacket(v)
-			return 0
-		}
-		copied := copy(unsafe.Slice((*byte)(data), int(n)), v)
-		tun.ReleasePacket(v)
-		return C.int(copied)
 	}
+	return C.int(len(v))
 }
 
 //export DrugReadBatch
@@ -346,62 +352,7 @@ func DrugReadBatch(data unsafe.Pointer, capBytes C.int, sizes *C.uint16_t, maxPa
 	}
 	dst := unsafe.Slice((*byte)(data), int(capBytes))
 	lens := unsafe.Slice((*uint16)(unsafe.Pointer(sizes)), int(maxPackets))
-
-	var first []byte
-	if p.PendingOut != nil {
-		first = p.PendingOut
-		p.PendingOut = nil
-	} else {
-		select {
-		case <-p.Done:
-			return -1
-		case first = <-p.Out:
-		}
-	}
-
-	offset := 0
-	count := 0
-
-	appendPkt := func(v []byte) bool {
-		l := len(v)
-		if l == 0 || l > 65535 {
-			tun.ReleasePacket(v)
-			return true
-		}
-		if offset+l > len(dst) {
-			// Preserve strict FIFO ordering by holding the overflow packet at the head for the next batch.
-			if p.PendingOut == nil {
-				p.PendingOut = v
-			} else {
-				tun.ReleasePacket(v)
-			}
-			return false
-		}
-		copy(dst[offset:offset+l], v)
-		tun.ReleasePacket(v)
-		lens[count] = uint16(l)
-		offset += l
-		count++
-		return count < len(lens)
-	}
-
-	if !appendPkt(first) {
-		return C.int(count)
-	}
-
-	for count < len(lens) {
-		select {
-		case <-p.Done:
-			return C.int(count)
-		case next := <-p.Out:
-			if !appendPkt(next) {
-				return C.int(count)
-			}
-		default:
-			return C.int(count)
-		}
-	}
-	return C.int(count)
+	return C.int(p.ReadBatch(dst, lens))
 }
 
 func main() {}

@@ -46,7 +46,6 @@ struct RoutingView: View {
     @State private var newDomain = ""
     @State private var domainError: String?
     @State private var customDnsDraft = ""
-    @State private var geoSummary = "Встроенные базы"
     @FocusState private var dnsFieldFocused: Bool
 
     enum RuleTarget: String, Identifiable {
@@ -152,18 +151,6 @@ struct RoutingView: View {
         .onAppear {
             customDnsDraft = dns
         }
-        .task(id: client.geoDate) {
-            let summary = await Task.detached(priority: .utility) { () -> String in
-                if let snap = SmartGeo.cached() {
-                    return "API (\(snap.count) правил)"
-                }
-                let bundled = Server.fallbackResources.values.reduce(0) { t, g in
-                    t + g.values.reduce(0) { $0 + $1.count }
-                }
-                return "Встроенные (\(bundled) правил)"
-            }.value
-            geoSummary = summary
-        }
     }
 
     // MARK: - Website Routing Mode (1:1 Android WebsiteRoutingPicker)
@@ -264,7 +251,7 @@ struct RoutingView: View {
 
     private var smartGeoSection: some View {
         Section {
-            LabeledContent("Источник баз", value: geoSummary)
+            LabeledContent("Источник баз", value: client.geoSummary)
             if let date = client.geoDate {
                 LabeledContent("Проверено", value: date.formatted(date: .numeric, time: .shortened))
             }

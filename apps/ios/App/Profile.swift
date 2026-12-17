@@ -10,6 +10,109 @@ import Yams
 
 typealias ObjectMap = [String: Any]
 typealias ResourceTable = [String: [String: [String]]]
+typealias ResourceGroups = [String: Set<String>]
+
+extension Dictionary where Key == String, Value == Set<String> {
+    func covers(_ other: ResourceGroups) -> Bool {
+        other.allSatisfy { kind, names in names.isSubset(of: self[kind] ?? []) }
+    }
+}
+
+/// Keep imported routing data packed while browsing, editing and saving the library.
+/// Only the encrypted library contains this archive. Old libraries migrate on the next save.
+struct ResourceArchive: Codable, Sendable {
+    let bytes: Data
+    let groups: ResourceGroups
+    private let compressed: Bool
+
+    init?(_ table: ResourceTable) throws {
+        guard !table.isEmpty else { return nil }
+        groups = table.mapValues { Set($0.keys) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let raw = try encoder.encode(table)
+        #if os(iOS)
+        if raw.count >= 4096,
+           let packed = try? (raw as NSData).compressed(using: .lzfse) as Data, packed.count < raw.count {
+            bytes = packed
+            compressed = true
+            return
+        }
+        #endif
+        bytes = raw
+        compressed = false
+    }
+
+    func json() throws -> Data {
+        if compressed {
+            #if os(iOS)
+            return try (bytes as NSData).decompressed(using: .lzfse) as Data
+            #else
+            throw SubscriptionError.unsupported
+            #endif
+        }
+        return bytes
+    }
+
+    func table() throws -> ResourceTable {
+        try JSONDecoder().decode(ResourceTable.self, from: json())
+    }
+}
+
+struct LibraryState: Codable {
+    var servers = [Server]()
+    var selected = ""
+    var source: URL?
+    var official = false
+    var partnerHWID: Bool?
+    var usage: Usage?
+    var removedLocally: Bool?
+    var resourceArchive: ResourceArchive?
+
+    init(
+        servers: [Server] = [],
+        selected: String = "",
+        source: URL? = nil,
+        official: Bool = false,
+        partnerHWID: Bool? = nil,
+        usage: Usage? = nil,
+        removedLocally: Bool? = nil,
+        resourceArchive: ResourceArchive? = nil
+    ) {
+        self.servers = servers
+        self.selected = selected
+        self.source = source
+        self.official = official
+        self.partnerHWID = partnerHWID
+        self.usage = usage
+        self.removedLocally = removedLocally
+        self.resourceArchive = resourceArchive
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case servers, selected, source, official, partnerHWID, usage, removedLocally, resourceArchive
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        servers = try c.decodeIfPresent([Server].self, forKey: .servers) ?? []
+        selected = try c.decodeIfPresent(String.self, forKey: .selected) ?? ""
+        source = try c.decodeIfPresent(URL.self, forKey: .source)
+        official = try c.decodeIfPresent(Bool.self, forKey: .official) ?? false
+        partnerHWID = try c.decodeIfPresent(Bool.self, forKey: .partnerHWID)
+        usage = try c.decodeIfPresent(Usage.self, forKey: .usage)
+        removedLocally = try c.decodeIfPresent(Bool.self, forKey: .removedLocally)
+        resourceArchive = try c.decodeIfPresent(ResourceArchive.self, forKey: .resourceArchive)
+        if resourceArchive == nil {
+            // Previous releases stored nested arrays in the encrypted library.
+            enum Legacy: CodingKey { case resources }
+            let old = try decoder.container(keyedBy: Legacy.self)
+            if let table = try old.decodeIfPresent(ResourceTable.self, forKey: .resources) {
+                resourceArchive = try ResourceArchive(table)
+            }
+        }
+    }
+}
 
 struct ParsedSubscription: Sendable {
     var servers: [Server]
@@ -63,7 +166,13 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
     static func parseBundle(_ data: Data) throws -> ParsedSubscription {
         guard data.count <= SubscriptionParser.maxImportBytes else { throw SubscriptionError.tooLarge }
         let raw = String(decoding: data, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\u{feff} \n\r\t"))
-        let body = SubscriptionParser.decodeBase64(raw).flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? raw
+        // JSON and INI cannot be Base64. Avoid five whole-string replacements on large subscriptions.
+        let body: String
+        if raw.hasPrefix("{") || raw.hasPrefix("[") || raw.contains("://") {
+            body = raw
+        } else {
+            body = SubscriptionParser.decodeBase64(raw).flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? raw
+        }
         var batch = SubscriptionBatch()
         var extractedResources: ResourceTable = [:]
 
@@ -71,11 +180,17 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
             batch = try SubscriptionParser.parseSubscription(data: Data(body.utf8))
         } else if body.hasPrefix("{") || body.hasPrefix("[") {
             var json = Data(body.utf8)
-            if let rootObj = try? JSONSerialization.jsonObject(with: json) as? ObjectMap,
+            if var rootObj = try? JSONSerialization.jsonObject(with: json) as? ObjectMap,
                let rawRes = rootObj["resources"] as? ObjectMap {
                 extractedResources = Self.decodeResourceTable(rawRes)
+                // The shared parser validates the envelope. iOS passes the original table to xray separately.
+                if rootObj["type"] as? String == "idrug-full-profiles" {
+                    rootObj["resources"] = ObjectMap()
+                    json = try JSONSerialization.data(withJSONObject: rootObj)
+                }
             }
-            if body.lowercased().contains("amneziawg") || body.lowercased().contains("wireguard") {
+            let normalized = String(decoding: json, as: UTF8.self).lowercased()
+            if normalized.contains("wireguard") || normalized.contains("amneziawg") {
                 func normalize(_ object: Any) -> Any {
                     if let items = object as? [Any] { return items.map(normalize) }
                     guard var m = object as? ObjectMap else { return object }
@@ -258,7 +373,7 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
 
         // Validate geoip/geosite references against envelope + bundled tables without bloating stored JSON.
         var validationCopy = doc
-        try Self.expand(&validationCopy, resources: resources, allowUnresolvedWhenNoBundle: false)
+        try Self.expand(&validationCopy, resources: resources, validateOnly: true)
         guard safe(doc) else { throw SubscriptionError.unsupported }
 
         let stream = primary["streamSettings"] as? ObjectMap

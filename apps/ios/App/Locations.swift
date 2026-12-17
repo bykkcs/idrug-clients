@@ -451,7 +451,7 @@ extension Root {
                 }
 
                 if connected, let start = client.started {
-                    SessionMetrics(start: start, counters: client.bytes.map { formatBytes($0) })
+                    SessionMetrics(start: start, traffic: client.traffic)
                         .glassMorphID("hero.metrics", in: heroGlass)
                         .glassMorphTransition(reduceMotion: reduceMotion)
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.95)))
@@ -542,7 +542,7 @@ extension Root {
                             .foregroundStyle(.secondary)
                     }
                     if let used = usage?.used {
-                        Text(formatBytes(used) + (usage?.total.map { " из " + formatBytes($0) } ?? " · без лимита"))
+                        Text(SessionTraffic.formatBytes(used) + (usage?.total.map { " из " + SessionTraffic.formatBytes($0) } ?? " · без лимита"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         if let total = usage?.total, total > 0 {
@@ -911,21 +911,6 @@ extension Root {
             return formatRuDate(date)
         }
         return prefix
-    }
-
-    func formatBytes<T: BinaryInteger>(_ count: T) -> String {
-        if count == 0 { return "0 Б" }
-        var n = Double(count), i = 0
-        let units = ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"]
-        while n >= 1024 && i < units.count - 1 {
-            n /= 1024
-            i += 1
-        }
-        return n.formatted(
-            .number
-                .locale(Locale(identifier: "ru_RU"))
-                .precision(.fractionLength(i == 0 ? 0 : 1))
-        ) + " " + units[i]
     }
 }
 

@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,6 +34,7 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/routing"
 	routingsession "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/mobilejson"
@@ -73,6 +76,122 @@ func TestMobilePacketSizes(t *testing.T) {
 	}
 }
 
+func mobilePacketPort(t *testing.T) *tun.PacketPort {
+	t.Helper()
+	d, err := tun.NewTun(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	return d.(*tun.PacketPort)
+}
+
+func TestMobilePacketBatch(t *testing.T) {
+	p := mobilePacketPort(t)
+	packet := []byte("abc")
+	if err := p.FeedPacket(packet); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.WritePacket(packet[:1], packet[1:]); err != nil {
+		t.Fatal(err)
+	}
+	clear(packet)
+	var dst [8]byte
+	if v, err := p.ReadPacket(dst[:]); err != nil || string(v) != "abc" {
+		t.Fatalf("feed retained caller buffer: %q, %v", v, err)
+	}
+
+	for _, msg := range []string{"def", "g", "hi"} {
+		if err := p.WritePacket(nil, []byte(msg)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var sizes [3]uint16
+	if count := p.ReadBatch(dst[:5], sizes[:]); count != 1 || sizes[0] != 3 || string(dst[:3]) != "abc" {
+		t.Fatalf("first batch: %d, %v, %q", count, sizes, dst)
+	}
+	if count := p.ReadBatch(dst[:2], sizes[:]); count != 0 {
+		t.Fatalf("packet should remain pending, got %d", count)
+	}
+	if v, err := p.ReadOutput(dst[:]); err != nil || string(v) != "def" {
+		t.Fatalf("single read skipped pending packet: %q, %v", v, err)
+	}
+	if count := p.ReadBatch(dst[:], sizes[:]); count != 2 || sizes[0] != 1 || sizes[1] != 2 || string(dst[:3]) != "ghi" {
+		t.Fatalf("last batch: %d, %v, %q", count, sizes, dst)
+	}
+}
+
+func TestMobilePacketFull(t *testing.T) {
+	p := mobilePacketPort(t)
+	for range 128 {
+		if err := p.WritePacket(nil, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	large := make([]byte, 65535)
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := p.WritePacket(nil, large); err != io.ErrShortWrite {
+			t.Fatalf("full output queue: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("rejected packets caused %g allocations per call", allocs)
+	}
+}
+
+func TestMobilePacketClose(t *testing.T) {
+	for attempt := range 64 {
+		p := mobilePacketPort(t)
+		src := []byte("ab")
+		if attempt%2 == 0 {
+			if err := p.WritePacket(nil, src); err != nil {
+				t.Fatal(err)
+			}
+			if p.ReadBatch(make([]byte, 1), make([]uint16, 1)) != 0 {
+				t.Fatal("expected a pending packet")
+			}
+		}
+
+		var workers sync.WaitGroup
+		workers.Go(func() { p.ReadBatch(make([]byte, 2), make([]uint16, 1)) })
+		workers.Go(func() { _, _ = p.ReadOutput(make([]byte, 2)) })
+		workers.Go(func() { _, _ = p.ReadPacket(make([]byte, 2)) })
+		workers.Go(func() { _ = p.FeedPacket(src) })
+		workers.Go(func() { _ = p.WritePacket(nil, src) })
+		workers.Go(func() { _ = p.Close() })
+		done := make(chan struct{})
+		go func() { workers.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("close did not unblock packet processing")
+		}
+		if p.WritePacket(nil, src) != io.ErrClosedPipe || p.FeedPacket(src) != io.ErrClosedPipe {
+			t.Fatal("closed port accepted a packet")
+		}
+		if p.ReadBatch(src, make([]uint16, 1)) != -1 {
+			t.Fatal("closed port retained an output packet")
+		}
+		if _, err := p.ReadPacket(src); err != io.EOF {
+			t.Fatalf("closed input: %v", err)
+		}
+	}
+}
+
+func exchangeMobilePacket(t *testing.T, p *tun.PacketPort, packet, dst []byte) []byte {
+	t.Helper()
+	if err := p.FeedPacket(packet); err != nil {
+		t.Fatal(err)
+	}
+	timer := time.AfterFunc(5*time.Second, func() { _ = p.Close() })
+	defer timer.Stop()
+	var sizes [1]uint16
+	if count := p.ReadBatch(dst, sizes[:]); count != 1 {
+		t.Fatalf("expected one reply, got %d", count)
+	}
+	return dst[:sizes[0]]
+}
+
 func TestMobileUDP(t *testing.T) {
 	server, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -110,15 +229,10 @@ func TestMobileUDP(t *testing.T) {
 				sum += uint32(binary.BigEndian.Uint16(packet[n:]))
 			}
 			binary.BigEndian.PutUint16(packet[10:], ^uint16(sum>>16+sum&65535))
-			port.In <- packet
-			select {
-			case reply := <-port.Out:
-				if len(reply) != 32 || !bytes.Equal(reply[28:], packet[28:]) || !bytes.Equal(reply[16:20], packet[12:16]) || !bytes.Equal(reply[22:24], packet[20:22]) {
-					t.Fatalf("unexpected UDP reply %x", reply)
-				}
-				tun.ReleasePacket(reply)
-			case <-time.After(5 * time.Second):
-				t.Fatal("No UDP echo")
+			var dst [256]byte
+			reply := exchangeMobilePacket(t, port, packet, dst[:])
+			if len(reply) != 32 || !bytes.Equal(reply[28:], packet[28:]) || !bytes.Equal(reply[16:20], packet[12:16]) || !bytes.Equal(reply[22:24], packet[20:22]) {
+				t.Fatalf("unexpected UDP reply %x", reply)
 			}
 		}()
 	}
@@ -128,7 +242,13 @@ func TestMobileUDP(t *testing.T) {
 // the provider, system resolver or a remote endpoint.
 func checkHTTPSQuery(t *testing.T, p *tun.PacketPort) {
 	t.Helper()
+	checkHTTPSFlow(t, p, 32769)
+}
+
+func checkHTTPSFlow(t *testing.T, p *tun.PacketPort, port uint16) {
+	t.Helper()
 	packet := []byte{69, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 198, 18, 0, 1, 1, 1, 1, 1, 128, 1, 0, 53, 0, 0, 0, 0}
+	binary.BigEndian.PutUint16(packet[20:], port)
 	packet = append(packet, 0x47, 0x11, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0)
 	packet = append(packet, "\x07example\x03org\x00\x00\x41\x00\x01"...)
 	binary.BigEndian.PutUint16(packet[2:], uint16(len(packet)))
@@ -138,16 +258,11 @@ func checkHTTPSQuery(t *testing.T, p *tun.PacketPort) {
 		sum += uint32(binary.BigEndian.Uint16(packet[n:]))
 	}
 	binary.BigEndian.PutUint16(packet[10:], ^uint16(sum>>16+sum&65535))
-	p.In <- packet
-	select {
-	case reply := <-p.Out:
-		defer tun.ReleasePacket(reply)
-		if len(reply) < 40 || !bytes.Equal(reply[28:30], packet[28:30]) ||
-			reply[30]&128 == 0 || reply[31]&15 != 0 || binary.BigEndian.Uint16(reply[34:36]) != 0 {
-			t.Fatal("expected a matching NOERROR response with no answers")
-		}
-	case <-time.After(4 * time.Second):
-		t.Fatal("Smart DNS: timeout waiting for HTTPS query response")
+	var dst [256]byte
+	reply := exchangeMobilePacket(t, p, packet, dst[:])
+	if len(reply) < 40 || binary.BigEndian.Uint16(reply[22:]) != port || !bytes.Equal(reply[28:30], packet[28:30]) ||
+		reply[30]&128 == 0 || reply[31]&15 != 0 || binary.BigEndian.Uint16(reply[34:36]) != 0 {
+		t.Fatal("expected a matching NOERROR response with no answers")
 	}
 }
 
@@ -220,15 +335,27 @@ func TestMobileSwiftProfiles(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var cachedGeo []byte
 		for i := 0; i < 6; i++ {
 			cfgData, err := os.ReadFile(fmt.Sprintf("%s/compact-%d.json", dir, i))
 			if err != nil {
 				t.Fatal(err)
 			}
 			idrugpath.Physical.Set(false)
-			pkg, err := mobilejson.CompilePackage(cfgData, resData)
+			resources := cachedGeo
+			if resources == nil {
+				resources = resData
+			}
+			pkg, err := mobilejson.CompilePackage(cfgData, resources)
 			if err != nil {
 				t.Fatalf("compile compact Smart profile %d: %v", i, err)
+			}
+			if cachedGeo == nil {
+				cachedGeo = bytes.Clone(pkg[len("iDrugPkg1\x00")+4+len(cfgData):])
+				reused, err := mobilejson.CompilePackage(cfgData, cachedGeo)
+				if err != nil || !bytes.Equal(pkg, reused) {
+					t.Fatalf("compiled geo cache round trip: %v", err)
+				}
 			}
 			x, err := mobilejson.Start(pkg)
 			if err != nil {
@@ -481,4 +608,121 @@ func TestMobileCancelBackoff(t *testing.T) {
 			t.Fatal("retry survived cancellation")
 		}
 	}
+}
+
+// This measures Go-managed memory only. iOS phys_footprint is authoritative for the extension.
+func TestMobileSmartDNSLoad(t *testing.T) {
+	dir := os.Getenv("IOS_SMART_OUTPUT")
+	if dir == "" {
+		t.Skip("no Smart fixtures")
+	}
+	cfg, err := os.ReadFile(dir + "/compact-0.json")
+	if os.IsNotExist(err) {
+		t.Skip("no compact Smart fixtures")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := os.ReadFile(dir + "/compact-resources.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idrugpath.Physical.Set(false)
+	defer idrugpath.Physical.Set(true)
+	pkg, err := mobilejson.CompilePackage(cfg, res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	defer debug.SetGCPercent(debug.SetGCPercent(25))
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(16 << 20))
+	debug.FreeOSMemory()
+	x, err := mobilejson.Start(pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mobilejson.ClearCompactGeo()
+	defer x.Close()
+	port := tun.Active.Load()
+	if port == nil {
+		t.Fatal("no active packet port")
+	}
+	defer port.Close()
+	_, heap := checkDNSBurst(t, port)
+	// A regression of this size leaves very little room for Swift and NetworkExtension.
+	// This is an offline regression check, not an iOS process measurement.
+	if heap >= 12_000_000 {
+		t.Fatalf("resident DNS flows retained too much Go heap: %d bytes", heap)
+	}
+}
+
+func checkDNSBurst(t *testing.T, port *tun.PacketPort) (uint64, uint64) {
+	t.Helper()
+	var peak, heap uint64
+	for round := 0; round < 4; round++ {
+		for i := 0; i < 1024; i++ {
+			checkHTTPSFlow(t, port, uint16(42000+i))
+			if i%8 == 7 {
+				var m runtime.MemStats
+				runtime.ReadMemStats(&m)
+				peak = max(peak, m.Sys-m.HeapReleased)
+				heap = max(heap, m.HeapAlloc)
+			}
+		}
+	}
+	t.Logf("4096 local DNS replies / 1024 source ports, sampled Go bytes=%d heap=%d", peak, heap)
+	return peak, heap
+}
+
+// Use a local endpoint for each data outbound. Keep the fixture's Smart
+// routing, sniffing and DNS handling while TCP sessions remain open.
+func TestMobileSmartConcurrent(t *testing.T) {
+	dir := os.Getenv("IOS_SMART_OUTPUT")
+	if dir == "" {
+		t.Skip("no Smart fixtures")
+	}
+	defer mobilejson.ClearCompactGeo()
+	tun.RunMobileTCP(t, func(ln *net.TCPListener) *core.Instance {
+		raw, err := os.ReadFile(dir + "/compact-2.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := os.ReadFile(dir + "/compact-resources.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		delete(cfg, "observatory")
+		delete(cfg, "burstObservatory")
+		for _, v := range cfg["outbounds"].([]any) {
+			o := v.(map[string]any)
+			if o["protocol"] != "dns" && o["protocol"] != "blackhole" {
+				delete(o, "streamSettings")
+				o["protocol"] = "freedom"
+				o["settings"] = map[string]string{"redirect": ln.Addr().String()}
+			}
+		}
+		raw, err = json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkg, err := mobilejson.CompilePackage(raw, res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x, err := mobilejson.Start(pkg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return x
+	}, func(p *tun.PacketPort) {
+		peak, _ := checkDNSBurst(t, p)
+		// Go only. Leave additional headroom for packetFlow and Swift.
+		if peak >= 34_000_000 {
+			t.Fatalf("combined Go memory regression: %d bytes", peak)
+		}
+	})
 }

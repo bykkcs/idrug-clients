@@ -1,15 +1,21 @@
 package mobilejson
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"net"
 	"testing"
 
 	g "github.com/xtls/xray-core/common/geodata"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
 func TestGeoTables(t *testing.T) {
+	t.Run("CompactGeoPackage", testCompactGeoPackage)
 	ips, sites := new(g.GeoIPList), new(g.GeoSiteList)
 	for _, name := range []string{"RU-DIRECT", "RU-PROXY", "PRIVATE", "RU-COUNTRY"} {
 		block := &g.GeoIP{Code: name}
@@ -26,6 +32,8 @@ func TestGeoTables(t *testing.T) {
 		}
 		group.Domain[1].Type = g.Domain_Full
 		group.Domain[2].Type = g.Domain_Regex
+		group.Domain[3].Value = "a<>&\\\"\u2028\u2029тест"
+		group.Domain[3].Type = g.Domain_Substr
 		sites.Entry = append(sites.Entry, group)
 	}
 	encode := func(m proto.Message) []byte {
@@ -48,11 +56,121 @@ func TestGeoTables(t *testing.T) {
 	if len(rules) != 1000 || rules[0] != "domain:s0.example" || rules[1] != "full:s1.example" || rules[2] != "regexp:s2.example" || tables["ip"]["ru-country"][0] != "10.0.0.0/16" {
 		t.Fatal("incorrect routing data")
 	}
+	if rules[3] != "keyword:"+sites.Entry[1].Domain[3].Value {
+		t.Fatal("domain string changed")
+	}
+	if expected, err := json.Marshal(tables); err != nil || !bytes.Equal(raw, expected) {
+		t.Fatal("JSON order or escaping changed")
+	}
+
+	// Protobuf permits an entry's code to follow its rows. Extra groups
+	// are ignored semantically, but malformed nested messages still fail.
+	group := func(body []byte) []byte {
+		return protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), body)
+	}
+	var reordered []byte
+	for i := len(ips.Entry) - 1; i >= 0; i-- {
+		entry := ips.Entry[i]
+		rows := encode(&g.GeoIP{Cidr: entry.Cidr})
+		meta := encode(&g.GeoIP{Code: entry.Code})
+		reordered = append(reordered, group(append(rows, meta...))...)
+	}
+	extra := encode(&g.GeoSite{Code: "other", Domain: []*g.Domain{{Type: g.Domain_Regex, Value: "["}}})
+	withExtra := append(bytes.Clone(b), group(extra)...)
+	if got, err := GeoTables(reordered, withExtra); err != nil || !bytes.Equal(got, raw) {
+		t.Fatal("reordered metadata or ignored groups changed the result")
+	}
+	broken := encode(&g.GeoSite{Code: "other"})
+	broken = protowire.AppendBytes(protowire.AppendTag(broken, 2, protowire.BytesType), []byte{0xff})
+	duplicate := append(bytes.Clone(a), group(encode(ips.Entry[0]))...)
+	ips.Entry[0].ReverseMatch = true
+	reverse := encode(ips)
+	ips.Entry[0].ReverseMatch = false
+	ips.Entry[0].Cidr[0].Prefix = 33
+	prefixOverflow := encode(ips)
 	ips.Entry[0].Cidr[0].Prefix = 0
 	sites.Entry[0].Domain[2].Value = "["
-	for _, pair := range [][2][]byte{{nil, b}, {a, b[:10]}, {encode(ips), b}, {a, encode(sites)}, {a, encode(&g.GeoSiteList{Entry: sites.Entry[1:]})}} {
+	for _, pair := range [][2][]byte{
+		{nil, b}, {a, b[:10]}, {encode(ips), b}, {a, encode(sites)}, {a, encode(&g.GeoSiteList{Entry: sites.Entry[1:]})},
+		{a, append(bytes.Clone(b), group(broken)...)}, {duplicate, b}, {reverse, b}, {prefixOverflow, b},
+	} {
 		if _, err := GeoTables(pair[0], pair[1]); err == nil {
 			t.Fatal("accepted invalid update")
+		}
+	}
+}
+
+func testCompactGeoPackage(t *testing.T) {
+	resources := []byte(`{
+		"domain":{"PUBLIC":["domain:Test.ru","domain:TEST.RU","full:foo.org","keyword:AbC","regexp:^a[0-9]+$","regexp:[",null]},
+		"ip":{"RU-COUNTRY":["10.0.0.5\/24","10.0.1.0/24","2001:db8:0:1::\/64","2001:db8:0:2::/64","2001:db8:0:4::/65","2001:db8:0:5::1"]}
+	}`)
+	// The original compiler's output is deterministic for one group per kind.
+	blob, err := g.CompileCompactGeoFromJSON(resources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(blob)) != "1c6fd5917bd6c910dce79a272517cd1d1b5cb7616249ad7469070ca6406a5d74" {
+		t.Fatal("incompatible iDrugGeo2 encoding")
+	}
+	cfg := []byte(`{"routing":{"rules":[{"type":"field","ip":["geoip:ru"],"domain":["geosite:public"],"outboundTag":"direct"}]}}`)
+	previous := g.ActiveCompactGeo.Load()
+	cold, err := CompilePackage(cfg, resources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	warm, err := CompilePackage(cfg, blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offset := len(pkgPrefix) + 4
+	if !bytes.Equal(cold, warm) || !bytes.HasPrefix(cold, []byte(pkgPrefix)) ||
+		int(binary.LittleEndian.Uint32(cold[len(pkgPrefix):])) != len(cfg) ||
+		!bytes.Equal(cold[offset:offset+len(cfg)], cfg) || !bytes.Equal(cold[offset+len(cfg):], blob) {
+		t.Fatal("cached and cold packages differ")
+	}
+	if _, err := CompilePackage([]byte("{"), blob); err == nil || g.ActiveCompactGeo.Load() != previous {
+		t.Fatal("invalid configuration accepted or temporary geo state leaked")
+	}
+	for i := 0; i < len(blob); i++ {
+		if _, err := CompilePackage(cfg, blob[:i]); err == nil {
+			t.Fatalf("accepted truncated cache at byte %d", i)
+		}
+	}
+	invalid := bytes.Clone(blob)
+	binary.LittleEndian.PutUint64(invalid[len(invalid)-8:], 0) // Last IPv6 range ends before its start.
+	for _, bad := range [][]byte{invalid, append(bytes.Clone(blob), 1), []byte(`{"ip":{"ru":[42]}}`), []byte(`{"domain":{"a":{}}}`)} {
+		if _, err := CompilePackage(cfg, bad); err == nil {
+			t.Fatal("accepted invalid geo input")
+		}
+	}
+	geo, err := g.LoadCompactGeo(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(blob) // Swift releases the source buffer after DrugStart returns.
+	if !bytes.Equal(cold, warm) {
+		t.Fatal("package retained input bytes")
+	}
+	domains := geo.Domains["public"]
+	for name, want := range map[string]bool{
+		"child.TEST.ru.": true, "FOO.ORG": true, "child.foo.org": false,
+		"xabc.local": true, "a42": true, "notest.ru": false,
+	} {
+		if got := domains.Match(name); got != want {
+			t.Errorf("domain %q matched=%t, want %t", name, got, want)
+		}
+	}
+	ips := geo.IPs["ru-country"]
+	for addr, want := range map[string]bool{
+		"10.0.0.0": true, "10.0.1.255": true, "10.0.2.0": false,
+		"2001:db8::ffff:ffff:ffff:ffff": false, "2001:db8:0:1::": true,
+		"2001:db8:0:2:ffff:ffff:ffff:ffff": true, "2001:db8:0:3::": false,
+		"2001:db8:0:4:7fff:ffff:ffff:ffff": true, "2001:db8:0:4:8000::": false,
+		"2001:db8:0:5::": false, "2001:db8:0:5::1": true, "2001:db8:0:5::2": false,
+	} {
+		if got := ips.MatchIP(net.ParseIP(addr)); got != want {
+			t.Errorf("IP %q matched=%t, want %t", addr, got, want)
 		}
 	}
 }

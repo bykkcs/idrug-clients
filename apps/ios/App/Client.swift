@@ -4,53 +4,6 @@ import Network
 import os
 import SwiftUI
 
-struct LibraryState: Codable {
-    var servers = [Server]()
-    var selected = ""
-    var source: URL?
-    var official = false
-    var partnerHWID: Bool?
-    var usage: Usage?
-    var removedLocally: Bool?
-    var resources: ResourceTable = [:]
-
-    init(
-        servers: [Server] = [],
-        selected: String = "",
-        source: URL? = nil,
-        official: Bool = false,
-        partnerHWID: Bool? = nil,
-        usage: Usage? = nil,
-        removedLocally: Bool? = nil,
-        resources: ResourceTable = [:]
-    ) {
-        self.servers = servers
-        self.selected = selected
-        self.source = source
-        self.official = official
-        self.partnerHWID = partnerHWID
-        self.usage = usage
-        self.removedLocally = removedLocally
-        self.resources = resources
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case servers, selected, source, official, partnerHWID, usage, removedLocally, resources
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        servers = try c.decodeIfPresent([Server].self, forKey: .servers) ?? []
-        selected = try c.decodeIfPresent(String.self, forKey: .selected) ?? ""
-        source = try c.decodeIfPresent(URL.self, forKey: .source)
-        official = try c.decodeIfPresent(Bool.self, forKey: .official) ?? false
-        partnerHWID = try c.decodeIfPresent(Bool.self, forKey: .partnerHWID)
-        usage = try c.decodeIfPresent(Usage.self, forKey: .usage)
-        removedLocally = try c.decodeIfPresent(Bool.self, forKey: .removedLocally)
-        resources = try c.decodeIfPresent(ResourceTable.self, forKey: .resources) ?? [:]
-    }
-}
-
 @MainActor final class Client: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
     @Published var library = LibraryState()
     @Published var status = NEVPNStatus.invalid
@@ -58,6 +11,7 @@ struct LibraryState: Codable {
     @Published var busy = false
     @Published var vpnBusy = false
     @Published var memorySample: String?
+    @Published private(set) var appMemorySample: String?
     @Published private(set) var journal = UserDefaults.standard.stringArray(forKey: "vpn.events") ?? []
     @Published private(set) var geoBusy = false
     @Published private(set) var geoDate = UserDefaults.standard.object(forKey: "geo.v2.checked") as? Date
@@ -81,6 +35,13 @@ struct LibraryState: Codable {
 
     @Published private(set) var tunnelEvents = UserDefaults.standard.stringArray(forKey: "vpn.tunnelEvents") ?? []
 
+    // A SwiftUI ShareLink can read this on every refresh. Never decode rule tables here.
+    var geoSummary: String {
+        guard geoDate != nil else { return "Встроенные базы" }
+        let count = UserDefaults.standard.integer(forKey: "geo.v2.lastCount")
+        return count > 0 ? "API (\(count) правил)" : "API"
+    }
+
     var diagnosticsReport: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
@@ -92,20 +53,14 @@ struct LibraryState: Codable {
         } else {
             profileLine = "Профиль: не выбран"
         }
-        let geoLine: String
-        if let snap = SmartGeo.cached() {
-            let when = geoDate?.formatted(date: .numeric, time: .shortened) ?? "?"
-            geoLine = "SmartGeo: API кэш (\(snap.count) правил, \(when))"
-        } else {
-            let bundled = Server.fallbackResources.values.reduce(0) { t, g in t + g.values.reduce(0) { $0 + $1.count } }
-            geoLine = "SmartGeo: встроенная база (\(bundled) правил)"
-        }
+        let geoLine = "SmartGeo: " + geoSummary + " · " + (geoDate?.formatted(date: .numeric, time: .shortened) ?? "нет проверки")
         var lines = [
             "iDrug Connections iOS \(version) (\(build)) · Xray 26.10.21 · AmneziaWG 3.1.20260814",
             "Статус: \(label) · ОС: \(ProcessInfo.processInfo.operatingSystemVersionString)",
             profileLine,
             "DNS: \(dns) · KillSwitch: \(killSwitch ? "вкл" : "выкл") · \(geoLine)"
         ]
+        if let appMemorySample { lines.append(appMemorySample) }
         if let mem = memorySample {
             lines.append("Память PacketTunnel: \(mem)")
         }
@@ -201,7 +156,7 @@ struct LibraryState: Codable {
     func refreshGeo(manual: Bool = false) async {
         guard !geoBusy else { return }
         if !manual {
-            guard Date().timeIntervalSince(lastGeoAttempt) > 3600,
+            guard !vpnBusy, Date().timeIntervalSince(lastGeoAttempt) > 3600,
                   Date().timeIntervalSince(geoDate ?? .distantPast) >= 86400 else { return }
         }
         geoBusy = true
@@ -211,6 +166,7 @@ struct LibraryState: Codable {
             let result = try await Task.detached(priority: .utility) {
                 try await ApiClient.fetchGeo()
             }.value
+            UserDefaults.standard.set(result.count, forKey: "geo.v2.lastCount")
             geoDate = Date()
             UserDefaults.standard.set(geoDate, forKey: "geo.v2.checked")
             geoFailure = nil
@@ -254,7 +210,7 @@ struct LibraryState: Codable {
             }
         }
     }
-    @Published var bytes = [UInt64]()
+    let traffic = SessionTraffic()
     @Published var account = ""
     @Published var devices = [[String: String]]()
     @Published var loginActive = false
@@ -319,6 +275,8 @@ struct LibraryState: Codable {
         let prev = status
         let next = manager?.connection.status ?? .invalid
         if prev != next {
+            appMemorySample = nil
+            memorySample = nil
             status = next
             if next == .connecting || next == .reasserting {
                 wasConnecting = true
@@ -347,28 +305,51 @@ struct LibraryState: Codable {
         let date = manager?.connection.connectedDate
         if started != date { started = date }
         if inactive && memorySample != nil { memorySample = nil }
-        if inactive && !bytes.isEmpty { bytes = [] }
+        if inactive { traffic.update([]) }
         updateLiveStatus()
+    }
+
+    private func sampleAppMemory(tunnel: UInt64? = nil) {
+        let host = DrugReadMemory()
+        guard host.current > 0 else {
+            appMemorySample = nil
+            return
+        }
+        var text = String(format: "Приложение %.2f МБ", Double(host.current) / 1e6)
+        if host.peak > 0 {
+            text += String(format: " · пик %.2f МБ", Double(host.peak) / 1e6)
+        }
+        if let tunnel, tunnel > 0 {
+            // Samples are adjacent in time. Summing lifetime peaks would overstate usage.
+            text += String(format: "\nСейчас вместе с VPN ≈ %.2f МБ", (Double(host.current) + Double(tunnel)) / 1e6)
+        }
+        appMemorySample = text
     }
 
     func poll(diagnostics: Bool = false) {
         sync()
-        guard status == .connected, let session = manager?.connection as? NETunnelProviderSession else { return }
+        guard status == .connected, let session = manager?.connection as? NETunnelProviderSession else {
+            if diagnostics { sampleAppMemory() }
+            return
+        }
         let connectionDate = started
         try? session.sendProviderMessage(Data([1])) { [weak self] data in
             guard let data, let values = try? JSONDecoder().decode([UInt64].self, from: data), values.count >= 2 else { return }
             Task { @MainActor in
                 guard let self, self.status == .connected, self.started == connectionDate else { return }
-                let counters = Array(values.prefix(2))
-                if self.bytes != counters { self.bytes = counters }
-                if values.count == 4, values[2] > 0,
-                   diagnostics || Date().timeIntervalSince(self.lastLoggedMemory) >= 60 {
-                    self.lastLoggedMemory = Date()
-                    self.record(String(format: "VPN %.1f МиБ · пик замеров %.1f МиБ", Double(values[2])/1048576, Double(values[3])/1048576))
-                }
-                if diagnostics, values.count == 4, values[2] > 0 {
-                    self.memorySample = String(format: "%.1f МиБ · макс. %.1f МиБ",
-                                               Double(values[2]) / 1048576, Double(values[3]) / 1048576)
+                self.traffic.update(Array(values.prefix(2)))
+                guard values.count >= 4, values[2] > 0,
+                      diagnostics || Date().timeIntervalSince(self.lastLoggedMemory) >= 60 else { return }
+                self.lastLoggedMemory = Date()
+                let systemPeak = values.count >= 5 && values[4] > 0
+                let peak = values[3]
+                let label = systemPeak ? "пик процесса" : "пик замеров"
+                let measured = String(format: "%.2f МБ · %@ %.2f МБ", Double(values[2])/1e6, label, Double(peak)/1e6)
+                let budget = peak >= 40_000_000 ? " · предел 40 МБ достигнут" : ""
+                self.record("VPN \(measured)\(budget) · peakBytes=\(peak)")
+                if diagnostics {
+                    self.sampleAppMemory(tunnel: values[2])
+                    self.memorySample = measured + budget
                 }
             }
         }
@@ -433,19 +414,20 @@ struct LibraryState: Codable {
         guard let current, IPv4Address(dns) != nil || IPv6Address(dns) != nil else {
             throw ApiError.invalidInput
         }
-        let resources = library.resources
+        let archive = library.resourceArchive
         let routing = SitePolicy.preferences
-        let useGeo = current.isSmart && (library.official || resources.isEmpty)
+        let useGeo = current.isSmart && (library.official || archive == nil)
         record("\(current.isSmart ? "Подготовка Smart" : "Подготовка Direct") · \(current.name) (\(current.kind))")
         lastLoggedMemory = .distantPast
-        let (prepared, updated, stats, fallbackNote) = try await Task.detached(priority: .userInitiated) {
-            func prepare(_ tables: ResourceTable) throws -> (Data, String) {
-                if current.wire || !current.isSmart {
-                    let payload = try current.preparedConfig(dns: dns, resources: tables, policy: routing)
-                    let compressed = try (payload as NSData).compressed(using: .lzfse) as Data
-                    return (compressed, "cfg=\(payload.count / 1024)КиБ · lzfse=\(compressed.count / 1024)КиБ")
-                }
-                let (cfgData, resData) = try current.preparedCompactPackage(dns: dns, resources: tables, policy: routing)
+        let (prepared, updated, stats, fallbackNote) = try await ProfileWork.shared.perform { () throws -> (Data, Bool, String, String?) in
+            if current.wire || !current.isSmart {
+                let payload = try current.preparedConfig(dns: dns, archive: archive, policy: routing)
+                let compressed = try (payload as NSData).compressed(using: .lzfse) as Data
+                return (compressed, false, "cfg=\(payload.count / 1024)КиБ · lzfse=\(compressed.count / 1024)КиБ", nil)
+            }
+
+            let cfgData = try current.compactConfig(dns: dns, policy: routing)
+            func compile(_ resData: Data) throws -> Data {
                 guard let cfgLen = Int32(exactly: cfgData.count),
                       let resLen = Int32(exactly: resData.count) else { throw SubscriptionError.tooLarge }
                 var count: Int32 = 0
@@ -461,27 +443,41 @@ struct LibraryState: Codable {
                         : "Ошибка сборки Smart: \(detail)"
                     throw ApiError.networkError(message)
                 }
-                let binary = Data(bytesNoCopy: ptr, count: Int(count), deallocator: .free)
+                return Data(bytesNoCopy: ptr, count: Int(count), deallocator: .free)
+            }
+
+            func prepare(api: SmartGeo.Asset?) throws -> (Data, String) {
+                let inputs = SmartGeo.Inputs(archive: archive, api: api)
+                // A failed cache read, ABI check or native validation always gets a fresh compile.
+                let binary: Data
+                let source: String
+                if let geo = inputs.cachedGeo(Vault.readDocument("compiled-geo")),
+                   let reused = try? compile(geo) {
+                    binary = reused
+                    source = "геобаза из кэша"
+                } else {
+                    binary = try compile(inputs.resources())
+                    if let entry = inputs.makeEntry(package: binary, config: cfgData) {
+                        try? Vault.saveDocument("compiled-geo", entry)
+                    }
+                    source = "геобаза собрана"
+                }
                 let compressed = try (binary as NSData).compressed(using: .lzfse) as Data
-                let info = "cfg=\(cfgData.count / 1024)КиБ · res=\(resData.count / 1024)КиБ · pkg=\(binary.count / 1024)КиБ · lzfse=\(compressed.count / 1024)КиБ"
+                let info = "\(source) · cfg=\(cfgData.count / 1024)КиБ · pkg=\(binary.count / 1024)КиБ · lzfse=\(compressed.count / 1024)КиБ"
                 return (compressed, info)
             }
             var note: String?
-            if useGeo, let cached = SmartGeo.cached() {
-                var merged = resources
-                for (kind, groups) in cached.table {
-                    merged[kind, default: [:]].merge(groups) { _, fresh in fresh }
-                }
+            if useGeo, let api = SmartGeo.cached() {
                 do {
-                    let (result, info) = try prepare(merged)
-                    return (result, true, info, nil as String?)
+                    let (result, info) = try prepare(api: api)
+                    return (result, true, info, nil)
                 } catch {
                     note = error.localizedDescription
                 }
             }
-            let (result, info) = try prepare(resources)
+            let (result, info) = try prepare(api: nil)
             return (result, false, info, note)
-        }.value
+        }
         if let fallbackNote {
             record("Smart API кэш пропущен: \(fallbackNote)")
         }
@@ -590,6 +586,7 @@ struct LibraryState: Codable {
     func commit(_ value: LibraryState) throws {
         try Vault.saveDocument("library", JSONEncoder().encode(value))
         library = value
+        if value.servers.isEmpty { try? Vault.saveDocument("compiled-geo", nil) }
     }
 
     func edit(_ change: (inout LibraryState) -> Void) {
@@ -605,7 +602,7 @@ struct LibraryState: Codable {
         empty.removedLocally = true
         try commit(empty)
         UserDefaults.standard.removeObject(forKey: "lastRefresh")
-        bytes = []
+        traffic.update([])
         started = nil
         await purgeSystemVPNProfile()
     }
@@ -629,8 +626,11 @@ struct LibraryState: Codable {
         } else {
             data = Data(text.utf8)
         }
-        let parsed = try await Task.detached { try Server.parseBundle(data) }.value
-        if parsed.servers.isExpiryNotice {
+        let (servers, rejected, archive) = try await ProfileWork.shared.perform {
+            let parsed = try Server.parseBundle(data)
+            return (parsed.servers, parsed.rejected, try ResourceArchive(parsed.resources))
+        }
+        if servers.isExpiryNotice {
             throw ApiError.networkError("Подписка закончилась. Продлите её в личном кабинете и обновите ссылку. Сохранённые локации не изменены.")
         }
         guard inactive else { throw ApiError.stale }
@@ -640,25 +640,25 @@ struct LibraryState: Codable {
         let replacing = official || next.official || refreshSameSource
         if replacing {
             next.servers = []
-            next.resources = parsed.resources
-        } else if !parsed.resources.isEmpty {
-            next.resources = parsed.resources
         }
-        let incoming = Set(parsed.servers.map(\.id))
+        if replacing || archive != nil {
+            next.resourceArchive = archive
+        }
+        let incoming = Set(servers.map(\.id))
         var stars = Set(library.servers.filter(\.favorite).map(\.id))
         if refreshSameSource {
             // Profile IDs include credentials and routing rules, which can rotate on refresh.
             // Transfer preferences only when a label and transport identify a unique row.
             for old in library.servers where (old.favorite || old.id == library.selected) && !incoming.contains(old.id) {
                 let matches: (Server) -> Bool = { $0.name == old.name && $0.kind == old.kind && $0.isSmart == old.isSmart }
-                let candidates = parsed.servers.filter(matches)
+                let candidates = servers.filter(matches)
                 guard candidates.count == 1, library.servers.filter(matches).count == 1 else { continue }
                 if old.favorite { stars.insert(candidates[0].id) }
                 if old.id == library.selected { next.selected = candidates[0].id }
             }
         }
         next.servers.removeAll { incoming.contains($0.id) }
-        for var item in parsed.servers {
+        for var item in servers {
             item.favorite = stars.contains(item.id)
             next.servers.append(item)
         }
@@ -667,12 +667,12 @@ struct LibraryState: Codable {
         next.source = url
         next.official = official
         if !next.servers.contains(where: { $0.id == next.selected }) {
-            next.selected = parsed.servers.first(where: \.isSmart)?.id ?? parsed.servers[0].id
+            next.selected = servers.first(where: \.isSmart)?.id ?? servers[0].id
         }
         try commit(next)
         UserDefaults.standard.set(Date(), forKey: "lastRefresh")
-        if parsed.rejected > 0 {
-            warning = "Пропущено неподдерживаемых профилей · \(parsed.rejected)"
+        if rejected > 0 {
+            warning = "Пропущено неподдерживаемых профилей · \(rejected)"
         }
     }
 

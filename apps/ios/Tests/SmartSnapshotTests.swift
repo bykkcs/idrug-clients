@@ -31,6 +31,9 @@ final class SmartSnapshotTests: XCTestCase {
         let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
         try Data([2, 1]).write(to: file, options: .atomic)
         XCTAssertThrowsError(try store.read(b))
+        XCTAssertThrowsError(try store.resolve(b, incoming: Data([1])))
+        XCTAssertEqual(try store.resolve(b, incoming: Data([1, 2])), Data([1, 2]))
+        XCTAssertEqual(try store.resolve(b, incoming: nil), Data([1, 2]))
         try store.prune(keeping: nil)
         XCTAssertThrowsError(try store.read(b))
     }

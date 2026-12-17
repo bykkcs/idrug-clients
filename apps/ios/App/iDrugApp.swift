@@ -132,6 +132,12 @@ struct Root: View {
                 client.run { try await client.refresh(token) }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            Server.releaseBundledGeo()
+        }
+        .onChange(of: phase) { _, next in
+            if next == .background { Server.releaseBundledGeo() }
+        }
         .onChange(of: liveVPN) { client.updateLiveStatus(force: true) }
         .task(id: phase) {
             if phase == .active { await client.refreshGeo() }
@@ -460,16 +466,17 @@ struct Root: View {
                     SettingsLabel(title: "Чат с поддержкой", symbol: "bubble.left.and.bubble.right.fill", color: .drugLeaf)
                 }
 
-                if client.status == .connected {
-                    Button {
-                        client.poll(diagnostics: true)
-                    } label: {
-                        SettingsLabel(title: "Измерить память VPN", symbol: "memorychip", color: .drugMint)
-                    }
-                    if let sample = client.memorySample {
-                        Text(sample).font(.body.monospacedDigit())
-                        Text("Максимум среди замеров за сеанс, включая запуск.").font(.caption).foregroundStyle(.secondary)
-                    }
+                Button {
+                    client.poll(diagnostics: true)
+                } label: {
+                    SettingsLabel(title: "Измерить память", symbol: "memorychip", color: .drugMint)
+                }
+                if let sample = client.appMemorySample {
+                    Text(sample).font(.body.monospacedDigit())
+                }
+                if let sample = client.memorySample {
+                    Text("VPN \(sample)").font(.body.monospacedDigit())
+                    Text("Цель для VPN — пик ниже 40 МБ с запасом 10 МБ. Пики приложения и VPN считаются отдельно с запуска каждого процесса.").font(.caption).foregroundStyle(.secondary)
                 }
 
                 ShareLink(item: client.diagnosticsReport) {

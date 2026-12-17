@@ -15,10 +15,26 @@ int DrugRecentLogs(void *, int);
 void DrugClearLogs(void);
 
 #include <mach/mach.h>
-static inline uint64_t DrugFootprint(void) {
+void DrugMemoryPressure(int active);
+
+typedef struct {
+    uint64_t current;
+    uint64_t peak;
+} DrugMemory;
+
+static inline DrugMemory DrugReadMemory(void) {
     task_vm_info_data_t info = {0};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS ||
-        count < TASK_VM_INFO_REV1_COUNT) return 0;
-    return info.phys_footprint;
+        count < TASK_VM_INFO_REV1_COUNT) return (DrugMemory){0, 0};
+    // Lifetime footprint includes native code, Swift and Go, even between IPC samples.
+    uint64_t peak = 0;
+    if (count >= TASK_VM_INFO_REV3_COUNT && info.ledger_phys_footprint_peak > 0) {
+        peak = (uint64_t)info.ledger_phys_footprint_peak;
+    }
+    return (DrugMemory){info.phys_footprint, peak};
+}
+
+static inline uint64_t DrugFootprint(void) {
+    return DrugReadMemory().current;
 }

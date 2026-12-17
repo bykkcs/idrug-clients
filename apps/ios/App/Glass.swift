@@ -311,9 +311,38 @@ struct ContentBadgePill: View {
     }
 }
 
+// Do not invalidate the entire tab hierarchy on every traffic sample.
+@MainActor final class SessionTraffic: ObservableObject {
+    @Published private(set) var labels: [String] = []
+    private var bytes: [UInt64] = []
+
+    func update(_ values: [UInt64]) {
+        guard bytes != values else { return }
+        bytes = values
+        let formatted = values.map { Self.formatBytes($0) }
+        if labels != formatted { labels = formatted }
+    }
+
+    static func formatBytes<T: BinaryInteger>(_ count: T) -> String {
+        if count == 0 { return "0 Б" }
+        var n = Double(count), i = 0
+        let units = ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"]
+        while n >= 1024 && i < units.count - 1 {
+            n /= 1024
+            i += 1
+        }
+        return n.formatted(
+            .number
+                .locale(Locale(identifier: "ru_RU"))
+                .precision(.fractionLength(i == 0 ? 0 : 1))
+        ) + " " + units[i]
+    }
+}
+
 struct SessionMetrics: View {
     let start: Date
-    let counters: [String]
+    @ObservedObject var traffic: SessionTraffic
+    private var counters: [String] { traffic.labels }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @ViewBuilder private var values: some View {

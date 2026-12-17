@@ -35,10 +35,13 @@ private final class BoundedTransferDelegate: NSObject, URLSessionDataDelegate, @
 
     private let state = OSAllocatedUnfairLock(uncheckedState: TransferState())
 
-    func attach(limit: Int, continuation: CheckedContinuation<(Data, URLResponse), Error>) {
+    func attach(limit: Int, continuation: CheckedContinuation<(Data, URLResponse), Error>) -> Bool {
         state.withLock { s in
+            // Cancellation can finish the suspended URLSessionTask before attachment.
+            guard !s.finished else { return false }
             s.limit = limit
             s.continuation = continuation
+            return true
         }
     }
 
@@ -46,6 +49,8 @@ private final class BoundedTransferDelegate: NSObject, URLSessionDataDelegate, @
         let cont: CheckedContinuation<(Data, URLResponse), Error>? = state.withLock { s in
             guard !s.finished else { return nil }
             s.finished = true
+            s.buffer = Data()
+            s.response = nil
             let c = s.continuation
             s.continuation = nil
             return c
@@ -267,9 +272,13 @@ public final class ApiClient {
 
         let task = session.dataTask(with: req)
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                delegate.attach(limit: limit, continuation: continuation)
-                task.resume()
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                if delegate.attach(limit: limit, continuation: continuation) {
+                    task.resume()
+                } else {
+                    continuation.resume(throwing: CancellationError())
+                }
             }
         } onCancel: {
             task.cancel()
@@ -364,27 +373,32 @@ public final class ApiClient {
         async let ipDigest = geoHash("geoip.dat")
         async let siteDigest = geoHash("geosite.dat")
         let (ipHash, siteHash) = try await (ipDigest, siteDigest)
-        if let old = SmartGeo.cached(), old.ipHash == ipHash, old.siteHash == siteHash {
-            return (old.count, false)
+        let currentCount = await ProfileWork.shared.perform { () -> Int? in
+            guard let old = SmartGeo.cached(), old.ipHash == ipHash, old.siteHash == siteHash else { return nil }
+            return old.count
         }
+        if let currentCount { return (currentCount, false) }
         async let ipDownload = geoAsset("geoip.dat", limit: 4 * 1024 * 1024)
         async let siteDownload = geoAsset("geosite.dat", limit: 4 * 1024 * 1024)
         let (ip, site) = try await (ipDownload, siteDownload)
-        try SmartGeo.verify(ip, digest: ipHash)
-        try SmartGeo.verify(site, digest: siteHash)
-        var size: Int32 = 0
-        let pointer = ip.withUnsafeBytes { a in
-            site.withUnsafeBytes { b in
-                DrugGeoTables(a.baseAddress, Int32(a.count), b.baseAddress, Int32(b.count), &size)
+        let count = try await ProfileWork.shared.perform {
+            try Task.checkCancellation()
+            try SmartGeo.verify(ip, digest: ipHash)
+            try SmartGeo.verify(site, digest: siteHash)
+            var size: Int32 = 0
+            let pointer = ip.withUnsafeBytes { a in
+                site.withUnsafeBytes { b in
+                    DrugGeoTables(a.baseAddress, Int32(a.count), b.baseAddress, Int32(b.count), &size)
+                }
             }
+            guard let pointer, size > 0 else { throw SubscriptionError.invalid }
+            let decoded = Data(bytesNoCopy: pointer, count: Int(size), deallocator: .free)
+            let snapshot = try SmartGeo.Asset(ipHash: ipHash, siteHash: siteHash, json: decoded)
+            try Task.checkCancellation()
+            try SmartGeo.save(snapshot)
+            return snapshot.count
         }
-        guard let pointer, size > 0 else { throw SubscriptionError.invalid }
-        let decoded = Data(bytesNoCopy: pointer, count: Int(size), deallocator: .free)
-        let table = try JSONDecoder().decode(ResourceTable.self, from: decoded)
-        let snapshot = SmartGeo.Snapshot(ipHash: ipHash, siteHash: siteHash, table: table)
-        try Task.checkCancellation()
-        try SmartGeo.save(snapshot)
-        return (snapshot.count, true)
+        return (count, true)
     }
 
     // MARK: - Support

@@ -5,16 +5,83 @@ import CryptoKit
 import Crypto
 #endif
 
+// Keep native compilation, subscription parsing and geo decoding off the main actor.
+// No suspension inside the critical section. Network I/O stays outside it.
+actor ProfileWork {
+    static let shared = ProfileWork()
+
+    func perform<T: Sendable>(_ operation: @Sendable () throws -> T) rethrows -> T {
+        // A decoded fallback table is shared within a batch, never kept by an idle UI.
+        defer { Server.releaseBundledGeo() }
+        #if canImport(ObjectiveC)
+        return try autoreleasepool(invoking: operation)
+        #else
+        return try operation()
+        #endif
+    }
+}
+
 enum SmartGeo {
-    struct Snapshot: Codable, Sendable {
+    // v2 is still accepted when upgrading offline.
+    struct Snapshot: Codable {
         let ipHash: String
         let siteHash: String
         let table: ResourceTable
+    }
 
-        var count: Int {
-            table.values.reduce(0) { total, groups in
+    struct Group: Decodable {
+        let count: Int
+        init(from decoder: Decoder) throws {
+            guard let count = try decoder.unkeyedContainer().count else { throw SubscriptionError.invalid }
+            self.count = count
+        }
+    }
+
+    /// Keep the native table as JSON bytes. Decoding the tiny index does not
+    /// materialize the tens of thousands of domain strings and IP addresses.
+    struct Asset: Codable, Sendable {
+        let ipHash: String
+        let siteHash: String
+        let count: Int
+        let groups: ResourceGroups
+        let json: Data
+        let digest: Data
+
+        init(ipHash: String, siteHash: String, json: Data) throws {
+            let index = try JSONDecoder().decode([String: [String: Group]].self, from: json)
+            self.ipHash = ipHash
+            self.siteHash = siteHash
+            self.count = index.values.reduce(0) { total, groups in
                 total + groups.values.reduce(0) { $0 + $1.count }
             }
+            self.groups = index.mapValues { Set($0.keys) }
+            self.json = json
+            self.digest = try Self.checksum(json, groups: groups, count: count, ipHash: ipHash, siteHash: siteHash)
+        }
+
+        private static func checksum(_ json: Data, groups: ResourceGroups, count: Int,
+                                     ipHash: String, siteHash: String) throws -> Data {
+            // The index decides which lower-priority groups can be skipped.
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            var hash = SHA256()
+            hash.update(data: try encoder.encode([ipHash, siteHash, String(count)]))
+            hash.update(data: try encoder.encode(groups.mapValues { $0.sorted() }))
+            hash.update(data: json)
+            return Data(hash.finalize())
+        }
+
+        static func read(_ bytes: Data) throws -> Self {
+            let asset = try PropertyListDecoder().decode(Self.self, from: bytes)
+            guard try checksum(asset.json, groups: asset.groups, count: asset.count,
+                               ipHash: asset.ipHash, siteHash: asset.siteHash) == asset.digest
+            else { throw SubscriptionError.invalid }
+            return asset
+        }
+
+        static func migrate(_ bytes: Data) throws -> Self {
+            let old = try JSONDecoder().decode(Snapshot.self, from: bytes)
+            return try Asset(ipHash: old.ipHash, siteHash: old.siteHash, json: JSONEncoder().encode(old.table))
         }
     }
 
@@ -24,20 +91,86 @@ enum SmartGeo {
         else { throw SubscriptionError.invalid }
     }
 
-    private static var file: URL {
+    private static var directory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("SmartGeo-v2.json")
     }
 
-    static func save(_ snapshot: Snapshot) throws {
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(snapshot).write(to: file, options: .atomic)
+    private static var file: URL { directory.appendingPathComponent("SmartGeo-v3.plist") }
+
+    static func save(_ asset: Asset) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        try encoder.encode(asset).write(to: file, options: .atomic)
     }
 
-    static func cached() -> Snapshot? {
-        guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
-              data.count <= 12 * 1024 * 1024 else { return nil }
-        return try? JSONDecoder().decode(Snapshot.self, from: data)
+    static func cached() -> Asset? {
+        if FileManager.default.fileExists(atPath: file.path) {
+            guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+                  data.count <= 13 << 20 else { return nil }
+            return try? Asset.read(data)
+        }
+        let legacy = directory.appendingPathComponent("SmartGeo-v2.json")
+        guard let bytes = try? Data(contentsOf: legacy, options: .mappedIfSafe),
+              bytes.count <= 12 << 20, let migrated = try? Asset.migrate(bytes) else { return nil }
+        try? save(migrated)
+        return migrated
+    }
+
+    /// One encrypted cache entry for all servers using the same routing assets.
+    /// The config (including credentials, DNS and per-site overrides) is always rebuilt.
+    struct Inputs {
+        let archive: ResourceArchive?
+        let api: Asset?
+        let key: Data
+        private static let geoMagic = Data("iDrugGeo2".utf8)
+
+        init(archive: ResourceArchive?, api: Asset?, bundleDigest: Data = Server.bundledDigest) {
+            self.archive = archive
+            self.api = api
+            var hash = SHA256()
+            hash.update(data: Self.geoMagic)
+            hash.update(data: bundleDigest)
+            hash.update(data: Data(SHA256.hash(data: archive?.bytes ?? Data())))
+            hash.update(data: api?.digest ?? Data())
+            key = Data(hash.finalize())
+        }
+
+        func resources() throws -> Data {
+            // A newer layer replaces whole groups, never individual rows.
+            guard let api else {
+                if let archive, archive.groups.covers(Server.bundledGroups) { return try archive.json() }
+                if archive == nil, let bytes = Server.bundledBytes() { return bytes }
+                return try Server.compactResources(archive?.table() ?? [:])
+            }
+            let replacesArchive = api.groups.covers(archive?.groups ?? [:])
+            if replacesArchive && api.groups.covers(Server.bundledGroups) { return api.json }
+            var tables = replacesArchive ? [:] : try archive?.table() ?? [:]
+            let updated = try JSONDecoder().decode(ResourceTable.self, from: api.json)
+            for (kind, groups) in updated {
+                tables[kind, default: [:]].merge(groups) { _, fresh in fresh }
+            }
+            return try Server.compactResources(tables)
+        }
+
+        func cachedGeo(_ entry: Data?) -> Data? {
+            guard let entry, entry.starts(with: key) else { return nil }
+            let geo = entry.dropFirst(key.count)
+            return geo.starts(with: Self.geoMagic) ? geo : nil
+        }
+
+        // Extract just the geo section from our native compiler's iDrugPkg1 container.
+        // Refuse to cache a new or mismatched format. Vault authenticates the whole entry.
+        func makeEntry(package: Data, config: Data) -> Data? {
+            let magic = Data("iDrugPkg1\0".utf8)
+            let offset = magic.count + 4
+            guard package.starts(with: magic), package.count >= offset + config.count,
+                  package.withUnsafeBytes({ $0.loadUnaligned(fromByteOffset: magic.count, as: UInt32.self).littleEndian }) == config.count,
+                  package.dropFirst(offset).starts(with: config) else { return nil }
+            let geo = package.dropFirst(offset + config.count)
+            guard geo.starts(with: Self.geoMagic) else { return nil }
+            return key + geo
+        }
     }
 }
 
@@ -110,40 +243,75 @@ extension Server {
         return "\(minimumSeconds)s"
     }
 
-    static let fallbackResources: ResourceTable = {
-        guard let url = Bundle.main.url(forResource: "Routing", withExtension: "json"),
-              let data = try? Data(contentsOf: url),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? ObjectMap else {
-            return [:]
+    fileprivate static func bundledBytes() -> Data? {
+        guard let url = Bundle.main.url(forResource: "Routing", withExtension: "json") else { return nil }
+        return try? Data(contentsOf: url, options: .mappedIfSafe)
+    }
+
+    static let bundledDigest = Data(SHA256.hash(data: bundledBytes() ?? Data()))
+
+    // Index group names without keeping a second copy of the bundled strings.
+    fileprivate static let bundledGroups: ResourceGroups = {
+        guard let data = bundledBytes() else { return [:] }
+        if let index = try? JSONDecoder().decode([String: [String: SmartGeo.Group]].self, from: data) {
+            return index.mapValues { Set($0.keys) }
         }
-        return decodeResourceTable(obj)
+        return fallbackResources.mapValues { Set($0.keys) }
     }()
 
-    static func expand(_ doc: inout ObjectMap, resources: ResourceTable, allowUnresolvedWhenNoBundle: Bool = false) throws {
+    // Cache one immutable table. NSCache can evict it under pressure.
+    private final class BundledGeo: @unchecked Sendable {
+        final class Entry {
+            let table: ResourceTable
+            init(_ table: ResourceTable) { self.table = table }
+        }
+        let cache = NSCache<NSString, Entry>()
+        func load() -> ResourceTable {
+            if let entry = cache.object(forKey: "routing") { return entry.table }
+            guard let data = Server.bundledBytes() else { return [:] }
+            let table: ResourceTable
+            if let decoded = try? JSONDecoder().decode(ResourceTable.self, from: data) {
+                table = decoded
+            } else if let raw = try? JSONSerialization.jsonObject(with: data) as? ObjectMap {
+                table = Server.decodeResourceTable(raw)
+            } else { return [:] }
+            cache.setObject(Entry(table), forKey: "routing")
+            return table
+        }
+    }
+
+    private static let bundledGeo = BundledGeo()
+    static var fallbackResources: ResourceTable { bundledGeo.load() }
+    static func releaseBundledGeo() { bundledGeo.cache.removeAllObjects() }
+
+    static func expand(_ doc: inout ObjectMap, resources: ResourceTable, archive: ResourceArchive? = nil,
+                       allowUnresolvedWhenNoBundle: Bool = false, validateOnly: Bool = false) throws {
         var budget = maxExpandedRuleEntries
+        var loaded: ResourceTable? = archive == nil ? resources : nil
 
         func expandEntries(_ values: [String], kind: String) throws -> [String] {
             var rows = [String]()
-            rows.reserveCapacity(values.count)
+            if !validateOnly { rows.reserveCapacity(values.count) }
             for value in values {
                 guard !value.hasPrefix("ext:") else { throw SubscriptionError.unsupported }
                 if value.hasPrefix("geoip:") || value.hasPrefix("geosite:") {
+                    if loaded == nil { loaded = try archive?.table() }
                     let code = String(value.drop(while: { $0 != ":" }).dropFirst()).lowercased()
                     let alias = (kind == "ip" && code == "ru") ? "ru-country" : code
-                    if let items = resources[kind]?[code]
+                    if let items = loaded?[kind]?[code]
                         ?? fallbackResources[kind]?[code]
-                        ?? resources[kind]?[alias]
+                        ?? loaded?[kind]?[alias]
                         ?? fallbackResources[kind]?[alias] {
                         guard items.count <= budget else { throw SubscriptionError.tooLarge }
                         budget -= items.count
-                        rows.append(contentsOf: items)
+                        if !validateOnly { rows.append(contentsOf: items) }
                     } else if allowUnresolvedWhenNoBundle && fallbackResources.isEmpty {
-                        rows.append(value)
+                        if !validateOnly { rows.append(value) }
                     } else {
                         throw SubscriptionError.unsupported
                     }
                 } else {
-                    rows.append(value)
+                    if !validateOnly { rows.append(value) }
                 }
             }
             return rows
@@ -153,27 +321,30 @@ extension Server {
             for i in rules.indices {
                 for key in ["domain", "ip", "source", "sourceIP"] {
                     if let entries = rules[i][key] as? [String] {
-                        rules[i][key] = try expandEntries(entries, kind: key == "domain" ? "domain" : "ip")
+                        let expanded = try expandEntries(entries, kind: key == "domain" ? "domain" : "ip")
+                        if !validateOnly { rules[i][key] = expanded }
                     }
                 }
             }
-            routing["rules"] = rules
-            doc["routing"] = routing
+            if !validateOnly { routing["rules"] = rules }
+            if !validateOnly { doc["routing"] = routing }
         }
 
         if var dns = doc["dns"] as? ObjectMap, var servers = dns["servers"] as? [Any] {
             for i in servers.indices {
                 guard var item = servers[i] as? ObjectMap else { continue }
                 if let names = item["domains"] as? [String] {
-                    item["domains"] = try expandEntries(names, kind: "domain")
+                    let expanded = try expandEntries(names, kind: "domain")
+                    if !validateOnly { item["domains"] = expanded }
                 }
                 if let ips = item["expectIPs"] as? [String] {
-                    item["expectIPs"] = try expandEntries(ips, kind: "ip")
+                    let expanded = try expandEntries(ips, kind: "ip")
+                    if !validateOnly { item["expectIPs"] = expanded }
                 }
-                servers[i] = item
+                if !validateOnly { servers[i] = item }
             }
-            dns["servers"] = servers
-            doc["dns"] = dns
+            if !validateOnly { dns["servers"] = servers }
+            if !validateOnly { doc["dns"] = dns }
         }
     }
 
@@ -332,27 +503,35 @@ extension Server {
     /// Produces the runtime Xray or WireGuard configuration ready for `PacketTunnelProvider`,
     /// expanding geo resources on demand, wiring port-53 DNS interception for Smart profiles,
     /// and clamping background observatory intervals for iOS battery & 50 MiB memory safety.
-    func preparedConfig(dns: String, resources: ResourceTable = [:], policy: SitePolicy = SitePolicy()) throws -> Data {
+    func preparedConfig(dns: String, resources: ResourceTable = [:], archive: ResourceArchive? = nil,
+                        policy: SitePolicy = SitePolicy()) throws -> Data {
         if wire { return config }
         var doc = try buildRuntimeDocument(dns: dns, policy: policy)
-        try Self.expand(&doc, resources: resources)
+        try Self.expand(&doc, resources: resources, archive: archive)
         guard Self.safe(doc) else { throw SubscriptionError.unsupported }
         return try JSONSerialization.data(withJSONObject: doc)
     }
 
-    /// Produces a tiny (~10 KB) unexpanded Xray JSON + merged ResourceTable JSON for `DrugCompilePackage` (`iDrugPkg1`).
-    /// Keeps all geosite:*/geoip:* rules out of protobuf so PacketTunnel starts in ~27 ms with ~3.3 MiB Go heap.
-    func preparedCompactPackage(dns: String, resources: ResourceTable = [:], policy: SitePolicy = SitePolicy()) throws -> (config: Data, resources: Data) {
+    func compactConfig(dns: String, policy: SitePolicy) throws -> Data {
         if wire { throw SubscriptionError.unsupported }
         let doc = try buildRuntimeDocument(dns: dns, policy: policy)
-        var merged = Self.fallbackResources
+        guard Self.safe(doc) else { throw SubscriptionError.unsupported }
+        return try JSONSerialization.data(withJSONObject: doc)
+    }
+
+    static func compactResources(_ resources: ResourceTable) throws -> Data {
+        if resources.mapValues({ Set($0.keys) }).covers(bundledGroups) {
+            return try JSONEncoder().encode(resources)
+        }
+        var merged = fallbackResources
         for (kind, groups) in resources {
             merged[kind, default: [:]].merge(groups) { _, fresh in fresh }
         }
-        guard Self.safe(doc) else { throw SubscriptionError.unsupported }
-        let cfgData = try JSONSerialization.data(withJSONObject: doc)
-        let resData = try JSONEncoder().encode(merged)
-        return (cfgData, resData)
+        return try JSONEncoder().encode(merged)
+    }
+
+    func preparedCompactPackage(dns: String, resources: ResourceTable = [:], policy: SitePolicy = SitePolicy()) throws -> (config: Data, resources: Data) {
+        try (compactConfig(dns: dns, policy: policy), Self.compactResources(resources))
     }
 }
 

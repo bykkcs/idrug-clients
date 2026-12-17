@@ -9,6 +9,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         var sent: UInt64 = 0
         var received: UInt64 = 0
         var highWater: UInt64 = 0
+        var nextCheck: UInt64 = 0
         var pathSignature: String?
     }
 
@@ -37,8 +38,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     private func trace(_ stage: TunnelJournal.Stage, code: Int? = nil, note: String? = nil) {
         let id = attempt.withLock { $0 }
-        let memory = DrugFootprint()
-        let suffix = note.map { " \($0)" } ?? ""
+        let snapshot = DrugReadMemory()
+        let memory = snapshot.current
+        let note = [snapshot.peak > 0 ? "peakBytes=\(snapshot.peak)" : nil, note]
+            .compactMap { $0 }.joined(separator: " ")
+        let suffix = note.isEmpty ? "" : " " + note
         logger.notice("#\(id) \(stage.rawValue, privacy: .public) bytes=\(memory) code=\(code ?? 0)\(suffix, privacy: .public)")
         do { try journal.append(stage, attempt: id, memory: memory, code: code, note: note) }
         catch { logger.error("PacketTunnel journal write failed") }
@@ -59,11 +63,45 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     private var pathMonitor: NWPathMonitor?
+    // Confined to control. No periodic wakeups while idle.
+    private var pressureSource: DispatchSourceMemoryPressure?
+    private var constrained = false
+    private var lastTrim: TimeInterval = -.infinity
 
-    private func resolveLaunchConfig(options: [String: NSObject]?) throws -> (data: Data, dns: String, isWire: Bool)? {
-        if let data = options?["profile"] as? Data, !data.isEmpty,
-           let dns = options?["dns"] as? String, IPv4Address(dns) != nil || IPv6Address(dns) != nil {
-            let isWire = (options?["wire"] as? NSNumber)?.boolValue == true
+    private func checkBudget(systemPressure: Bool = false) {
+        guard pressureSource != nil else { return }
+        let current = DrugFootprint()
+        let now = ProcessInfo.processInfo.systemUptime
+        if systemPressure || current >= 34_000_000 {
+            guard now - lastTrim >= 30 else { return }
+            lastTrim = now
+            constrained = true
+            DrugMemoryPressure(1)
+        } else if constrained && current > 0 && current < 30_000_000 && now - lastTrim >= 30 {
+            constrained = false
+            DrugMemoryPressure(0)
+        }
+    }
+
+    private func watchMemory() {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: control)
+        source.setEventHandler { [weak self] in self?.checkBudget(systemPressure: true) }
+        pressureSource = source
+        source.activate()
+        checkBudget()
+    }
+
+    private struct LaunchOptions: Sendable {
+        let profile: Data?
+        let dns: String?
+        let wire: Bool
+        let smart: Data?
+    }
+
+    private func resolveLaunchConfig(options: LaunchOptions) throws -> (data: Data, dns: String, isWire: Bool)? {
+        if let data = options.profile, !data.isEmpty,
+           let dns = options.dns, IPv4Address(dns) != nil || IPv6Address(dns) != nil {
+            let isWire = options.wire
             return (data, dns, isWire)
         }
         guard let proto = protocolConfiguration as? NETunnelProviderProtocol,
@@ -74,7 +112,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let isWire = (saved["wire"] as? NSNumber)?.boolValue == true
         if let reference = saved["smartLzfseSHA256"] {
             guard let digest = reference as? Data else { throw SmartSnapshot.Failure.invalid }
-            let bytes = try SmartSnapshot.local.resolve(digest, incoming: options?["smartLzfse"] as? Data)
+            let bytes = try SmartSnapshot.local.resolve(digest, incoming: options.smart)
             let decoded = try (bytes as NSData).decompressed(using: .lzfse) as Data
             guard !decoded.isEmpty else { throw SmartSnapshot.Failure.invalid }
             return (decoded, dns, isWire)
@@ -90,28 +128,47 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         return nil
     }
 
-    override func startTunnel(options: [String: NSObject]?, completionHandler done: @escaping @Sendable (Error?) -> Void) {
-        let saved = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
-        let request = (saved?["attempt"] as? NSNumber)?.intValue ?? 0
-        attempt.withLock { $0 = request }
-        trace(.start)
+    // Resolve only after admission to the lifecycle queue. Do not retain decoded
+    // Smart bytes or decompression temporaries while applying network settings.
+    private func startCore(options: LaunchOptions, done: @escaping @Sendable (Error?) -> Void)
+        -> ([String: Any]?, String, Bool)? {
         let launch: (data: Data, dns: String, isWire: Bool)
         do {
             guard let config = try resolveLaunchConfig(options: options) else {
                 self.fail(.invalidConfig, domain: "iDrug.Config", code: 1, detail: "Профиль или DNS не найдены в providerConfiguration", done: done)
-                return
+                return nil
             }
             launch = config
         } catch SmartSnapshot.Failure.corrupt {
             fail(.checksumFailed, domain: "iDrug.Smart", code: 11, detail: "Контрольная сумма Smart-пакета не совпала (SHA-256)", done: done)
-            return
+            return nil
         } catch {
             let ns = error as NSError
             fail(.readFailed, domain: "iDrug.Smart", code: 12, detail: "Ошибка чтения Smart-пакета: \(ns.domain)(\(ns.code)) \(error.localizedDescription)", done: done)
-            return
+            return nil
         }
         trace(.loaded, note: "\(launch.isWire ? "wire" : "xray") \(launch.data.count / 1024)KiB")
-        try? SmartSnapshot.local.prune(keeping: saved?["smartLzfseSHA256"] as? Data)
+        guard let size = Int32(exactly: launch.data.count), size > 0 else {
+            fail(.invalidConfig, domain: "iDrug.Config", code: 2, detail: "Пустой или слишком большой буфер запуска", done: done)
+            return nil
+        }
+        let profile = launch.isWire ? (try? JSONSerialization.jsonObject(with: launch.data) as? [String: Any]) : nil
+        trace(.coreStart)
+        let result = launch.data.withUnsafeBytes { DrugStart($0.baseAddress, size, launch.isWire ? 1 : 0) }
+        guard result == 0 else {
+            let detail = coreLastError()
+            fail(.coreFailed, domain: "iDrug.Core", code: Int(result),
+                 detail: detail.isEmpty ? "DrugStart вернул код \(result)" : detail, done: done)
+            return nil
+        }
+        return (profile, launch.dns, launch.isWire)
+    }
+
+    override func startTunnel(options: [String: NSObject]?, completionHandler done: @escaping @Sendable (Error?) -> Void) {
+        let input = LaunchOptions(profile: options?["profile"] as? Data,
+                                  dns: options?["dns"] as? String,
+                                  wire: (options?["wire"] as? NSNumber)?.boolValue == true,
+                                  smart: options?["smartLzfse"] as? Data)
         control.async {
             let id: Int? = self.state.withLock { s in
                 guard !s.running else { return nil }
@@ -119,6 +176,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 s.sent = 0
                 s.received = 0
                 s.highWater = DrugFootprint()
+                s.nextCheck = 0
                 s.pathSignature = nil
                 return s.generation
             }
@@ -128,26 +186,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 return
             }
 
-            let profile = launch.isWire ? (try? JSONSerialization.jsonObject(with: launch.data) as? [String: Any]) : nil
-            let isWire = launch.isWire
-            let dns = launch.dns
-            var launchData: Data? = launch.data
-
-            guard let size = Int32(exactly: launchData?.count ?? 0), size > 0 else {
-                self.fail(.invalidConfig, domain: "iDrug.Config", code: 2, detail: "Пустой или слишком большой буфер запуска", done: done)
-                return
-            }
-            self.trace(.coreStart)
-            let result = launchData!.withUnsafeBytes { DrugStart($0.baseAddress, size, isWire ? 1 : 0) }
-            // Drop uncompressed protobuf/JSON buffer immediately so it does not stay live alongside Xray.
-            launchData = nil
-            guard result == 0 else {
-                let detail = self.coreLastError()
-                self.fail(.coreFailed, domain: "iDrug.Core", code: Int(result),
-                          detail: detail.isEmpty ? "DrugStart вернул код \(result)" : detail, done: done)
-                return
-            }
-
+            let saved = (self.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+            let request = (saved?["attempt"] as? NSNumber)?.intValue ?? 0
+            self.attempt.withLock { $0 = request }
+            self.trace(.start)
+            guard let (profile, dns, isWire) = autoreleasepool(invoking: {
+                self.startCore(options: input, done: done)
+            }) else { return }
+            try? SmartSnapshot.local.prune(keeping: saved?["smartLzfseSHA256"] as? Data)
             self.trace(.coreReady)
             let stillCurrent = self.state.withLock { s -> Bool in
                 guard s.generation == id else { return false }
@@ -230,6 +276,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                   detail: "setTunnelNetworkSettings: \(ns.localizedDescription)", done: done)
                         return
                     }
+                    self.watchMemory()
                     self.startPathMonitor(id: id)
                     self.read(id)
                     self.output.async { self.write(id) }
@@ -261,6 +308,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         monitor.start(queue: control)
     }
 
+    // Share one budget check across both directions, including upload-only
+    // sessions. Reuse the traffic lock and never wake the tunnel just to sample.
+    private func recordTraffic(_ id: Int, sent: UInt64 = 0, received: UInt64 = 0) -> Bool {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let (active, due) = state.withLock { s -> (Bool, Bool) in
+            guard s.generation == id && s.running else { return (false, false) }
+            s.sent &+= sent
+            s.received &+= received
+            guard now >= s.nextCheck else { return (true, false) }
+            s.nextCheck = now &+ 2_000_000_000
+            return (true, true)
+        }
+        if due {
+            control.async { [weak self] in
+                guard let self, self.state.withLock({ $0.generation == id && $0.running }) else { return }
+                self.checkBudget()
+            }
+        }
+        return active
+    }
+
     private func read(_ id: Int) {
         packetFlow.readPackets { [weak self] packets, _ in
             guard let self else { return }
@@ -270,13 +338,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 let n = packet.withUnsafeBytes { DrugFeed($0.baseAddress, Int32($0.count)) }
                 if n > 0 { totalSent += UInt64(n) }
             }
-            if totalSent > 0 {
-                let sentBytes = totalSent
-                self.state.withLock { s in
-                    if s.generation == id { s.sent += sentBytes }
-                }
-            }
-            if self.state.withLock({ $0.generation == id && $0.running }) {
+            if self.recordTraffic(id, sent: totalSent) {
                 self.read(id)
             }
         }
@@ -301,7 +363,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             }
             guard count >= 0 else { break }
             if count == 0 { continue }
-
             let accepted = autoreleasepool { () -> Bool in
                 let packetCount = Int(count)
                 defer {
@@ -331,12 +392,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     Thread.sleep(forTimeInterval: 0.002)
                     ok = packetFlow.writePackets(packets, withProtocols: families)
                 }
-                if ok {
-                    let receivedBytes = batchBytes
-                    state.withLock { s in
-                        if s.generation == id { s.received += receivedBytes }
-                    }
-                }
+                _ = recordTraffic(id, received: ok ? batchBytes : 0)
                 return ok
             }
 
@@ -382,15 +438,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             completionHandler?(encoded)
             return
         }
-        let footprint = DrugFootprint()
-        let pair = state.withLock { s in
-            s.highWater = max(s.highWater, footprint)
-            return [s.sent, s.received, footprint, s.highWater]
+        let sample = DrugReadMemory()
+        let pair = state.withLock { s -> [UInt64] in
+            s.highWater = max(s.highWater, sample.current, sample.peak)
+            return [s.sent, s.received, sample.current, s.highWater, sample.peak]
         }
         completionHandler?(try? JSONEncoder().encode(pair))
     }
 
     private func shutdown() {
+        pressureSource?.cancel()
+        pressureSource = nil
+        if constrained { DrugMemoryPressure(0) }
+        constrained = false
+        lastTrim = -.infinity
         pathMonitor?.cancel()
         pathMonitor = nil
         let wasRunning = state.withLock { s -> Bool in

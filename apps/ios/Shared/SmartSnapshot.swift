@@ -19,12 +19,10 @@ struct SmartSnapshot: Sendable {
         guard let incoming else { return try read(digest) }
         guard (1...Self.limit).contains(incoming.count) else { throw Failure.invalid }
         guard Self.identifier(incoming) == digest else { throw Failure.corrupt }
-        let file = try location(digest)
-        if let existingSize = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-           existingSize == incoming.count {
-            return incoming
-        }
-        _ = try publish(incoming, expected: digest)
+        // A same-size damaged file must not survive the next manual connection.
+        // Use the mapped copy when possible and avoid hashing new data twice.
+        if let existing = try? read(digest) { return existing }
+        try write(incoming, digest: digest)
         return incoming
     }
 
@@ -38,6 +36,11 @@ struct SmartSnapshot: Sendable {
         guard (1...Self.limit).contains(bytes.count) else { throw Failure.invalid }
         let digest = Self.identifier(bytes)
         if let expected, digest != expected { throw Failure.corrupt }
+        try write(bytes, digest: digest)
+        return digest
+    }
+
+    private func write(_ bytes: Data, digest: Data) throws {
         let file = try location(digest)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var options: Data.WritingOptions = [.atomic]
@@ -49,7 +52,6 @@ struct SmartSnapshot: Sendable {
         options.insert(.completeFileProtectionUntilFirstUserAuthentication)
         #endif
         try bytes.write(to: file, options: options)
-        return digest
     }
 
     func read(_ digest: Data) throws -> Data {

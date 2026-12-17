@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"runtime"
 	"runtime/debug"
 
 	"github.com/xtls/xray-core/common/geodata"
@@ -15,9 +14,9 @@ import (
 )
 
 // Two binary container formats:
-// 1. iDrugPkg1\0 + [u32 jsonLen] + [compact Xray JSON (~8 KB)] + [iDrugGeo1 flat binary (~450 KB)]
-//    Eliminates 50,000+ protobuf DomainRule/IPRule allocations inside the 50 MiB iOS NE.
-// 2. iDrugPB1\0 + [protobuf core.Config] (legacy compatibility)
+//  1. iDrugPkg1\0 + [u32 jsonLen] + [compact Xray JSON (~8 KB)] + [iDrugGeo2 flat binary]
+//     Eliminates 50,000+ protobuf DomainRule/IPRule allocations inside the 50 MiB iOS NE.
+//  2. iDrugPB1\0 + [protobuf core.Config] (legacy compatibility)
 const (
 	prefix    = "iDrugPB1\x00"
 	pkgPrefix = "iDrugPkg1\x00"
@@ -39,16 +38,23 @@ func Compile(raw []byte) ([]byte, error) {
 	return proto.MarshalOptions{Deterministic: true}.MarshalAppend([]byte(prefix), config)
 }
 
-func CompilePackage(configJSON, resourcesJSON []byte) ([]byte, error) {
+// CompilePackage accepts a ResourceTable JSON or a cached iDrugGeo2 image.
+// Both paths check the binary and rebuild the current Xray configuration.
+func CompilePackage(configJSON, resources []byte) ([]byte, error) {
 	if len(configJSON) == 0 || len(configJSON) > 2<<20 {
 		return nil, errors.New("invalid compact config size")
 	}
-	geoBin, err := geodata.CompileCompactGeoFromJSON(resourcesJSON)
-	if err != nil {
-		return nil, err
+	offset := len(pkgPrefix) + 4 + len(configJSON)
+	var out []byte
+	if !bytes.HasPrefix(resources, []byte(geodata.CompactGeoMagic)) {
+		var err error
+		out, err = geodata.CompileCompactGeoWithPrefix(resources, offset)
+		if err != nil {
+			return nil, err
+		}
+		resources = out[offset:]
 	}
-	// Validate the compact JSON builds cleanly with ActiveCompactGeo attached.
-	geo, err := geodata.LoadCompactGeo(geoBin)
+	geo, err := geodata.InspectCompactGeo(resources)
 	if err != nil {
 		return nil, err
 	}
@@ -59,15 +65,14 @@ func CompilePackage(configJSON, resourcesJSON []byte) ([]byte, error) {
 		return nil, parseErr
 	}
 
-	var out bytes.Buffer
-	out.Grow(len(pkgPrefix) + 4 + len(configJSON) + len(geoBin))
-	out.WriteString(pkgPrefix)
-	var lenBuf [4]byte
-	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(configJSON)))
-	out.Write(lenBuf[:])
-	out.Write(configJSON)
-	out.Write(geoBin)
-	return out.Bytes(), nil
+	if out == nil {
+		out = make([]byte, offset+len(resources))
+		copy(out[offset:], resources)
+	}
+	copy(out, pkgPrefix)
+	binary.LittleEndian.PutUint32(out[len(pkgPrefix):], uint32(len(configJSON)))
+	copy(out[len(pkgPrefix)+4:], configJSON)
+	return out, nil
 }
 
 func ClearCompactGeo() {
@@ -112,7 +117,7 @@ func Start(raw []byte) (*core.Instance, error) {
 	}
 	x, err := core.New(config)
 	config = nil
-	runtime.GC()
+	// FreeOSMemory already runs a full GC before releasing unused pages.
 	debug.FreeOSMemory()
 	if err != nil {
 		geodata.ActiveCompactGeo.Store(nil)

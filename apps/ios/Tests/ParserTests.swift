@@ -7,6 +7,61 @@ import Crypto
 #endif
 
 final class ParserTests: XCTestCase {
+    func testResourceArchiveMigratesAndRoundTripsLibrary() throws {
+        let rows = (0..<1200).map { "domain:host-\($0).example.org" }
+        let table: ResourceTable = ["domain": ["ru-proxy": rows], "ip": ["private": ["10.0.0.0/8"]]]
+        let old = try JSONSerialization.data(withJSONObject: [
+            "resources": table, "selected": "keep", "official": true
+        ] as ObjectMap)
+        let decoder = JSONDecoder()
+        let library = try decoder.decode(LibraryState.self, from: old)
+        let encoded = try JSONEncoder().encode(library)
+        let restored = try decoder.decode(LibraryState.self, from: encoded)
+        XCTAssertEqual(try restored.resourceArchive?.table(), table)
+        XCTAssertTrue(restored.official)
+        XCTAssertEqual(restored.selected, "keep")
+        XCTAssertNil(try decoder.decode(LibraryState.self, from: Data("{}".utf8)).resourceArchive)
+        XCTAssertNil(try ResourceArchive([:]))
+        #if os(iOS)
+        XCTAssertLessThan(try XCTUnwrap(restored.resourceArchive).bytes.count, old.count)
+        #endif
+    }
+
+    func testGeoReuseRequiresIdenticalSourcesExcludesCredentials() throws {
+        let archive = try ResourceArchive(["domain": ["custom": ["domain:x.test"], "ru-proxy": ["domain:old.test"]]])
+        let legacy = try JSONEncoder().encode(SmartGeo.Snapshot(ipHash: "a", siteHash: "b",
+            table: ["domain": ["ru-proxy": ["domain:new.test"]]]))
+        let asset = try SmartGeo.Asset.migrate(legacy)
+        let encoded = try PropertyListEncoder().encode(asset)
+        let api = try SmartGeo.Asset.read(encoded)
+        XCTAssertEqual(api.count, 1)
+        XCTAssertEqual(api.groups, ["domain": ["ru-proxy"]])
+        var broken = try XCTUnwrap(PropertyListSerialization.propertyList(from: encoded, format: nil) as? ObjectMap)
+        broken["count"] = 0
+        XCTAssertThrowsError(try SmartGeo.Asset.read(PropertyListSerialization.data(fromPropertyList: broken, format: .binary, options: 0)))
+        broken["count"] = 1
+        broken["json"] = Data("{}".utf8)
+        XCTAssertThrowsError(try SmartGeo.Asset.read(PropertyListSerialization.data(fromPropertyList: broken, format: .binary, options: 0)))
+        let inputs = SmartGeo.Inputs(archive: archive, api: api)
+        let table = try JSONDecoder().decode(ResourceTable.self, from: inputs.resources())
+        XCTAssertEqual(table["domain"]?["custom"], ["domain:x.test"])
+        XCTAssertEqual(table["domain"]?["ru-proxy"], ["domain:new.test"])
+        let config = Data("private-server-key".utf8)
+        let binary = Data("iDrugGeo2".utf8) + Data(repeating: 0, count: 8)
+        let header = Data("iDrugPkg1\0".utf8) + Data([UInt8(config.count), 0, 0, 0])
+        let pkg = header + config + binary
+        let entry = try XCTUnwrap(inputs.makeEntry(package: pkg, config: config))
+        XCTAssertNil(entry.range(of: config))
+        XCTAssertEqual(inputs.cachedGeo(entry), binary)
+        XCTAssertNil(SmartGeo.Inputs(archive: nil, api: api).cachedGeo(entry))
+        XCTAssertNil(SmartGeo.Inputs(archive: archive, api: nil).cachedGeo(entry))
+        XCTAssertNil(SmartGeo.Inputs(archive: archive, api: api, bundleDigest: Data([1])).cachedGeo(entry))
+        XCTAssertNil(inputs.cachedGeo(entry.dropLast(binary.count)))
+        XCTAssertNil(inputs.makeEntry(package: pkg, config: Data("wrong".utf8)))
+        XCTAssertNil(inputs.makeEntry(package: header, config: config))
+        XCTAssertNil(inputs.makeEntry(package: header + config + config, config: config))
+    }
+
     let sample = "vless://11111111-1111-4111-8111-111111111111@example.org:443?security=tls&type=tcp#Paris"
 
     func testGeoUpdate() throws {
@@ -19,7 +74,11 @@ final class ParserTests: XCTestCase {
                                     "ip": ["ru-country": ["192.0.2.0/24"]]]
         var doc: ObjectMap = ["routing": ["rules": [["ip": ["geoip:RU-COUNTRY"]]]],
                               "dns": ["servers": [["domains": ["geosite:ru-proxy"]]]]]
+        var archived = doc
+        try Server.expand(&archived, resources: [:], archive: ResourceArchive(table))
         try Server.expand(&doc, resources: table)
+        XCTAssertEqual(try JSONSerialization.data(withJSONObject: archived, options: .sortedKeys),
+                       try JSONSerialization.data(withJSONObject: doc, options: .sortedKeys))
         let text = String(decoding: try JSONSerialization.data(withJSONObject: doc), as: UTF8.self)
         XCTAssertTrue(text.contains("example.org"))
         XCTAssertTrue(text.contains("192.0.2.0"))
@@ -165,6 +224,13 @@ final class AndroidFixtures: XCTestCase {
         let tables = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: geo)))
         let envelope: ObjectMap = ["profiles": items, "type": "idrug-full-profiles", "version": 1, "resources": tables]
         let parsed = try Server.parseBundle(JSONSerialization.data(withJSONObject: envelope))
+        let archive = try XCTUnwrap(ResourceArchive(parsed.resources))
+        let asset = try SmartGeo.Asset(ipHash: "fixture", siteHash: "fixture", json: Data(contentsOf: URL(fileURLWithPath: geo)))
+        for api in [nil, asset] {
+            let inputs = SmartGeo.Inputs(archive: archive, api: api)
+            let restored = try JSONDecoder().decode(ResourceTable.self, from: inputs.resources())
+            XCTAssertEqual(restored, parsed.resources)
+        }
         let smart = parsed.servers.filter { $0.name.contains("🧠") }
         XCTAssertEqual(smart.count, 6)
         for (index, item) in smart.enumerated() {
@@ -283,5 +349,57 @@ final class SubscriptionNoticeTests: XCTestCase {
         XCTAssertFalse(Array(rows.prefix(2)).isExpiryNotice)
         XCTAssertTrue(rows.isExpiryNotice)
         XCTAssertFalse((rows + [Server(id: "fi", name: "FI", kind: "VLESS · RAW", config: Data())]).isExpiryNotice)
+    }
+}
+
+final class SmartResourceTests: XCTestCase {
+    func testValidationDoesNotMaterializeOrMutateRules() throws {
+        let table: ResourceTable = [
+            "domain": ["test-a": ["domain:example.org"]],
+            "ip": ["test-b": ["192.0.2.0/24"]]
+        ]
+        let entry: ObjectMap = ["domain": ["geosite:test-a"], "ip": ["geoip:test-b"]]
+        let dns: ObjectMap = ["domains": ["geosite:test-a"], "expectIPs": ["geoip:test-b"]]
+        var doc: ObjectMap = ["routing": ["rules": [entry]], "dns": ["servers": [dns]]]
+        let original = try JSONSerialization.data(withJSONObject: doc, options: .sortedKeys)
+        try Server.expand(&doc, resources: table, validateOnly: true)
+        XCTAssertEqual(try JSONSerialization.data(withJSONObject: doc, options: .sortedKeys), original)
+        try Server.expand(&doc, resources: table)
+        let expanded = String(decoding: try JSONSerialization.data(withJSONObject: doc), as: UTF8.self)
+        XCTAssertFalse(expanded.contains("geosite:"))
+        XCTAssertFalse(expanded.contains("geoip:"))
+    }
+
+    func testValidationStillEnforcesDNSAndRoutingLimits() {
+        let rows = Array(repeating: "full:example.org", count: Server.maxExpandedRuleEntries)
+        let table: ResourceTable = ["domain": ["test": rows]]
+        for mode in [true, false] {
+            var doc: ObjectMap = ["routing": ["rules": [["domain": ["geosite:test"]]]],
+                                  "dns": ["servers": [["domains": ["geosite:test"]]]]]
+            XCTAssertThrowsError(try Server.expand(&doc, resources: table, validateOnly: mode))
+            for bad in ["ext:local.dat:test", "geosite:missing-test-group"] {
+                var invalid: ObjectMap = ["dns": ["servers": [["domains": [bad]]]]]
+                XCTAssertThrowsError(try Server.expand(&invalid, resources: table, validateOnly: mode))
+            }
+        }
+    }
+
+    func testSmartEnvelopeBase64AndJSONAgree() throws {
+        let data = Data(sampleEnvelope.utf8)
+        let plain = try Server.parseBundle(data)
+        let encoded = try Server.parseBundle(data.base64EncodedData())
+        XCTAssertEqual(plain.resources["domain"]?["test"], ["full:example.org"])
+        XCTAssertEqual(plain.resources, encoded.resources)
+        XCTAssertEqual(plain.servers, encoded.servers)
+        XCTAssertEqual(plain.servers.count, 1)
+    }
+
+    private var sampleEnvelope: String {
+        """
+        {"type":"idrug-full-profiles","version":1,"resources":{"domain":{"test":["full:example.org"]}},
+        "profiles":[{"remarks":"Smart","outbounds":[{"protocol":"vless","tag":"proxy","settings":{"vnext":[
+        {"address":"example.org","port":443,"users":[{"id":"11111111-1111-4111-8111-111111111111"}]}]}}],
+        "routing":{"rules":[{"type":"field","domain":["geosite:test"],"outboundTag":"proxy"}]}}]}
+        """
     }
 }

@@ -37,19 +37,21 @@ func ReleasePacket(b []byte) {
 }
 
 type PacketPort struct {
-	In, Out    chan []byte
-	Done       chan struct{}
-	PendingOut []byte
-	once       sync.Once
+	in, out chan []byte
+	sendMu  sync.Mutex
+	closed  bool
+
+	// Both bridge read APIs consume the same FIFO, including a partial batch.
+	readMu     sync.Mutex
+	pendingOut []byte
 }
 
 var Active atomic.Pointer[PacketPort]
 
 func NewTun(*Config) (Tun, error) {
 	p := &PacketPort{
-		In:   make(chan []byte, 128),
-		Out:  make(chan []byte, 128),
-		Done: make(chan struct{}),
+		in:  make(chan []byte, 128),
+		out: make(chan []byte, 128),
 	}
 	if !Active.CompareAndSwap(nil, p) {
 		return nil, io.ErrClosedPipe
@@ -62,45 +64,118 @@ func (p *PacketPort) Name() (string, error) { return "packetFlow", nil }
 func (p *PacketPort) Index() (int, error)   { return 0, nil }
 
 func (p *PacketPort) Close() error {
-	p.once.Do(func() {
-		Active.CompareAndSwap(p, nil)
-		close(p.Done)
-		if p.PendingOut != nil {
-			ReleasePacket(p.PendingOut)
-			p.PendingOut = nil
-		}
-	})
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if p.closed {
+		return nil
+	}
+	p.closed = true
+	Active.CompareAndSwap(p, nil)
+	// Wake a blocked reader before waiting for it to release readMu.
+	close(p.in)
+	close(p.out)
+	for v := range p.in {
+		ReleasePacket(v)
+	}
+	for v := range p.out {
+		ReleasePacket(v)
+	}
+	p.readMu.Lock()
+	ReleasePacket(p.pendingOut)
+	p.pendingOut = nil
+	p.readMu.Unlock()
 	return nil
 }
 
-func (p *PacketPort) ReadPacket(b []byte) ([]byte, error) {
-	select {
-	case <-p.Done:
-		return nil, io.EOF
-	case v := <-p.In:
-		if len(v) > len(b) {
-			ReleasePacket(v)
-			return nil, io.ErrShortBuffer
-		}
-		n := copy(b, v)
-		ReleasePacket(v)
-		return b[:n], nil
+func (p *PacketPort) enqueue(q chan []byte, h, b []byte) error {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if p.closed {
+		return io.ErrClosedPipe
 	}
+	// All producers hold sendMu, so this slot stays available through the copy.
+	if len(q) == cap(q) {
+		return io.ErrShortWrite
+	}
+	v := AcquirePacket(len(h) + len(b))
+	copy(v, h)
+	copy(v[len(h):], b)
+	q <- v
+	return nil
+}
+
+func (p *PacketPort) FeedPacket(b []byte) error {
+	return p.enqueue(p.in, nil, b)
 }
 
 func (p *PacketPort) WritePacket(h, b []byte) error {
-	total := len(h) + len(b)
-	v := AcquirePacket(total)
-	copy(v, h)
-	copy(v[len(h):], b)
-	select {
-	case <-p.Done:
-		ReleasePacket(v)
-		return io.ErrClosedPipe
-	case p.Out <- v:
-		return nil
-	default:
-		ReleasePacket(v)
-		return io.ErrShortWrite
+	return p.enqueue(p.out, h, b)
+}
+
+func copyPacket(dst, v []byte) ([]byte, error) {
+	if v == nil {
+		return nil, io.EOF
 	}
+	defer ReleasePacket(v)
+	if len(v) > len(dst) {
+		return nil, io.ErrShortBuffer
+	}
+	return dst[:copy(dst, v)], nil
+}
+
+func (p *PacketPort) ReadPacket(b []byte) ([]byte, error) {
+	return copyPacket(b, <-p.in)
+}
+
+// nextOutput requires readMu. Closing the queue wakes the first blocking receive.
+func (p *PacketPort) nextOutput() []byte {
+	if v := p.pendingOut; v != nil {
+		p.pendingOut = nil
+		return v
+	}
+	return <-p.out
+}
+
+func (p *PacketPort) ReadOutput(dst []byte) ([]byte, error) {
+	p.readMu.Lock()
+	defer p.readMu.Unlock()
+	return copyPacket(dst, p.nextOutput())
+}
+
+// ReadBatch waits for one packet and drains immediately available packets.
+// A packet that does not fit remains first in line for the next read.
+func (p *PacketPort) ReadBatch(dst []byte, sizes []uint16) int {
+	if len(dst) == 0 || len(sizes) == 0 {
+		return -1
+	}
+	p.readMu.Lock()
+	defer p.readMu.Unlock()
+	v := p.nextOutput()
+	if v == nil {
+		return -1
+	}
+	count := 0
+	for v != nil {
+		n := len(v)
+		if n > 0 && n <= 65535 {
+			if n > len(dst) {
+				p.pendingOut = v
+				return count
+			}
+			copy(dst[:n], v)
+			dst = dst[n:]
+			sizes[count] = uint16(n)
+			count++
+		}
+		ReleasePacket(v)
+		if count == len(sizes) {
+			break
+		}
+		select {
+		case v = <-p.out:
+		default:
+			return count
+		}
+	}
+	return count
 }

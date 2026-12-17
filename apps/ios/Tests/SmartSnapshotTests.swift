@@ -23,3 +23,23 @@ final class SmartSnapshotTests: XCTestCase {
         XCTAssertThrowsError(try store.read(b))
     }
 }
+
+final class TunnelJournalTests: XCTestCase {
+    func testBoundedAndPersistent() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let journal = TunnelJournal(file: file)
+        defer { try? journal.clear() }
+        XCTAssertTrue(journal.lines().isEmpty)
+        for id in 0...TunnelJournal.capacity {
+            try journal.append(.coreStart, attempt: id, memory: 2048)
+        }
+        try journal.append(.coreFailed, attempt: 99, memory: 3072, code: -2)
+        let reopened = TunnelJournal(file: file)
+        let lines = reopened.lines()
+        XCTAssertEqual(lines.count, TunnelJournal.capacity)
+        XCTAssertTrue(lines.first?.contains("#2 coreStart 2 KiB") == true)
+        XCTAssertTrue(lines.last?.contains("#99 coreFailed 3 KiB code=-2") == true)
+        try reopened.clear()
+        XCTAssertTrue(journal.lines().isEmpty)
+    }
+}

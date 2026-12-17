@@ -15,6 +15,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private let control = DispatchQueue(label: "pw.idrug.lifecycle")
     private let output = DispatchQueue(label: "pw.idrug.output", qos: .userInitiated)
     private let state = OSAllocatedUnfairLock(initialState: State())
+    private let logger = Logger(subsystem: "pw.idrug.connections", category: "PacketTunnel")
+    private let journal = TunnelJournal.shared
+    private let attempt = OSAllocatedUnfairLock(initialState: 0)
+
+    private func trace(_ stage: TunnelJournal.Stage, code: Int? = nil) {
+        let id = attempt.withLock { $0 }
+        let memory = DrugFootprint()
+        logger.notice("#\(id) \(stage.rawValue, privacy: .public) bytes=\(memory) code=\(code ?? 0)")
+        do { try journal?.append(stage, attempt: id, memory: memory, code: code) }
+        catch { logger.error("PacketTunnel journal write failed") }
+    }
+
     private var pathMonitor: NWPathMonitor?
 
     private func resolveLaunchConfig(options: [String: NSObject]?) throws -> (data: Data, dns: String, isWire: Bool)? {
@@ -45,23 +57,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     override func startTunnel(options: [String: NSObject]?, completionHandler done: @escaping @Sendable (Error?) -> Void) {
+        let saved = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        let request = (saved?["attempt"] as? NSNumber)?.intValue ?? 0
+        attempt.withLock { $0 = request }
+        trace(.start)
         let launch: (data: Data, dns: String, isWire: Bool)
         do {
             guard let config = try resolveLaunchConfig(options: options) else {
+                self.trace(.invalidConfig)
                 done(NEVPNError(.configurationInvalid))
                 return
             }
             launch = config
         } catch SmartSnapshot.Failure.unavailable {
+            trace(.groupUnavailable, code: 10)
             done(NSError(domain: "iDrug.Smart", code: 10))
             return
         } catch SmartSnapshot.Failure.corrupt {
+            trace(.checksumFailed, code: 11)
             done(NSError(domain: "iDrug.Smart", code: 11))
             return
         } catch {
+            trace(.readFailed, code: 12)
             done(NSError(domain: "iDrug.Smart", code: 12))
             return
         }
+        trace(.loaded)
         control.async {
             let id: Int? = self.state.withLock { s in
                 guard !s.running else { return nil }
@@ -73,20 +94,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 return s.generation
             }
             guard let id else {
+                self.trace(.cancelled)
                 done(NEVPNError(.connectionFailed))
                 return
             }
 
             guard let size = Int32(exactly: launch.data.count) else {
+                self.trace(.invalidConfig)
                 done(NEVPNError(.configurationInvalid))
                 return
             }
+            self.trace(.coreStart)
             let result = launch.data.withUnsafeBytes { DrugStart($0.baseAddress, size, launch.isWire ? 1 : 0) }
             guard result == 0 else {
+                self.trace(.coreFailed, code: Int(result))
                 done(NSError(domain: "iDrug.Core", code: Int(result)))
                 return
             }
 
+            self.trace(.coreReady)
             let stillCurrent = self.state.withLock { s -> Bool in
                 guard s.generation == id else { return false }
                 s.highWater = max(s.highWater, DrugFootprint())
@@ -95,6 +121,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             }
             guard stillCurrent else {
                 DrugStop()
+                self.trace(.cancelled)
                 done(NEVPNError(.connectionFailed))
                 return
             }
@@ -117,6 +144,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 for line in uapi.split(separator: "\n") where line.hasPrefix("allowed_ip=") {
                     guard let cidr = AllowedNetwork(String(line.dropFirst("allowed_ip=".count))) else {
                         self.shutdown()
+                        self.trace(.invalidConfig)
                         done(NEVPNError(.configurationInvalid))
                         return
                     }
@@ -139,6 +167,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 }
                 guard settings.ipv4Settings != nil || settings.ipv6Settings != nil else {
                     self.shutdown()
+                    self.trace(.invalidConfig)
                     done(NEVPNError(.configurationInvalid))
                     return
                 }
@@ -152,21 +181,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             settings.dnsSettings = NEDNSSettings(servers: resolvers.isEmpty ? [launch.dns] : resolvers)
             settings.dnsSettings?.matchDomains = [""]
 
+            self.trace(.settingsStart)
             self.setTunnelNetworkSettings(settings) { error in
                 self.control.async {
                     let valid = self.state.withLock { $0.generation == id && $0.running }
                     guard valid else {
+                        self.trace(.cancelled)
                         done(NEVPNError(.connectionFailed))
                         return
                     }
                     if let error {
                         self.shutdown()
+                        self.trace(.settingsFailed, code: (error as NSError).code)
                         done(error)
                         return
                     }
                     self.startPathMonitor(id: id)
                     self.read(id)
                     self.output.async { self.write(id) }
+                    self.trace(.ready)
                     done(nil)
                 }
             }
@@ -278,6 +311,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             let shouldCancel = self.state.withLock { $0.generation == id && $0.running }
             if shouldCancel {
                 self.shutdown()
+                self.trace(.outputStopped)
                 self.cancelTunnelWithError(NEVPNError(.connectionFailed))
             }
         }
@@ -318,6 +352,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler done: @escaping @Sendable () -> Void) {
         control.async {
+            self.trace(.stop, code: reason.rawValue)
             self.shutdown()
             self.output.async { done() }
         }

@@ -1,0 +1,46 @@
+import Foundation
+
+/// PacketTunnel is the only writer. Atomic replacement keeps the last completed
+/// checkpoint readable even if iOS terminates the extension during startup.
+struct TunnelJournal: Sendable {
+    enum Stage: String {
+        case start, invalidConfig, groupUnavailable, checksumFailed, readFailed
+        case loaded, coreStart, coreFailed, coreReady, settingsStart, settingsFailed
+        case ready, cancelled, outputStopped, stop
+    }
+    let file: URL
+    private static let lock = NSLock()
+    static let capacity = 40
+
+    #if os(iOS)
+    static var shared: Self? {
+        guard let store = try? SmartSnapshot.shared() else { return nil }
+        return Self(file: store.directory.deletingLastPathComponent().appendingPathComponent("tunnel-events-v1.log"))
+    }
+    #endif
+
+    func lines() -> [String] {
+        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size <= 16384, let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        return text.split(separator: "\n").suffix(Self.capacity).map(String.init)
+    }
+
+    func append(_ stage: Stage, attempt: Int, memory: UInt64, code: Int? = nil) throws {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        var events = lines()
+        let timestamp = Date().formatted(.iso8601.time(includingFractionalSeconds: true))
+        let detail = code.map { " code=\($0)" } ?? ""
+        events.append("\(timestamp) #\(attempt) \(stage.rawValue) \(memory / 1024) KiB\(detail)")
+        let data = Data(events.suffix(Self.capacity).joined(separator: "\n").utf8)
+        #if os(iOS)
+        try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to: file, options: .atomic)
+        #endif
+    }
+
+    func clear() throws {
+        if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+    }
+}

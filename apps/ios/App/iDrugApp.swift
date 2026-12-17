@@ -478,15 +478,22 @@ struct Root: View {
             Section("Помощь и диагностика") {
                 NavigationLink {
                     List {
-                        if client.journal.isEmpty {
+                        if client.journal.isEmpty && client.tunnelEvents.isEmpty {
                             Text("Событий пока нет")
                         } else {
                             ForEach(Array(client.journal.enumerated().reversed()), id: \.offset) { entry in
                                 Text(entry.element).font(.caption.monospaced()).textSelection(.enabled)
                             }
+                            if !client.tunnelEvents.isEmpty {
+                                Section("PacketTunnel · UTC") {
+                                    ForEach(Array(client.tunnelEvents.enumerated().reversed()), id: \.offset) { entry in
+                                        Text(entry.element).font(.caption.monospaced()).textSelection(.enabled)
+                                    }
+                                }
+                            }
                             Button("Очистить журнал", role: .destructive) { client.clearJournal() }
                         }
-                    }.navigationTitle("Журнал VPN")
+                    }.navigationTitle("Журнал VPN").onAppear { client.refreshTunnelJournal() }
                 } label: {
                     SettingsLabel(title: "Журнал VPN", symbol: "list.bullet.rectangle", color: .drugLeaf)
                 }
@@ -504,10 +511,10 @@ struct Root: View {
                     }
                 }
                 ShareLink(
-                    item: "iDrug Connections iOS 1.1.2 · Xray 26.10.21 · AmneziaWG 3.1.20260814 · \(client.label) · \(ProcessInfo.processInfo.operatingSystemVersionString)" + "\n" + client.journal.joined(separator: "\n")
+                    item: client.diagnosticsReport
                 ) {
                     SettingsLabel(title: "Поделиться диагностикой", symbol: "square.and.arrow.up", color: .gray)
-                }
+                }.onAppear { client.refreshTunnelJournal() }
             }
 
             Section("Ядро и версии") {

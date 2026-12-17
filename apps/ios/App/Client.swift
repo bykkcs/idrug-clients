@@ -69,7 +69,24 @@ struct LibraryState: Codable {
         UserDefaults.standard.set(journal, forKey: "vpn.events")
     }
 
+    @Published private(set) var tunnelEvents = [String]()
+
+    var diagnosticsReport: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        let header = "iDrug Connections iOS \(version) (\(build)) · Xray 26.10.21 · AmneziaWG 3.1.20260814 · \(label) · \(ProcessInfo.processInfo.operatingSystemVersionString)"
+        return ([header] + journal + ["PacketTunnel · UTC"] + tunnelEvents).joined(separator: "\n")
+    }
+
+    func refreshTunnelJournal() {
+        let events = TunnelJournal.shared?.lines() ?? []
+        if events != tunnelEvents { tunnelEvents = events }
+    }
+
     func clearJournal() {
+        do { try TunnelJournal.shared?.clear() }
+        catch { warning = "Не удалось очистить журнал PacketTunnel" }
+        refreshTunnelJournal()
         journal = []
         UserDefaults.standard.removeObject(forKey: "vpn.events")
     }
@@ -178,6 +195,7 @@ struct LibraryState: Codable {
         if status != next {
             status = next
             record(label)
+            refreshTunnelJournal()
             if next == .disconnected { readDisconnectError() }
         }
         let date = manager?.connection.connectedDate
@@ -322,10 +340,12 @@ struct LibraryState: Codable {
         } else {
             p.providerConfiguration = ["dns": dns, "wire": current.wire, "profileLzfse": prepared]
         }
+        let attempt = Int.random(in: 100000...999999)
+        p.providerConfiguration?["attempt"] = attempt
         m.protocolConfiguration = p
         m.localizedDescription = "iDrug Connections"
         m.isEnabled = true
-        record("VPN · сохранение настроек")
+        record("VPN #\(attempt) · сохранение настроек")
         try await m.saveToPreferences()
         record("VPN · проверка настроек")
         try await m.loadFromPreferences()
@@ -342,7 +362,7 @@ struct LibraryState: Codable {
         manager = m
 
         // PacketTunnel reads the same saved profile for app and Settings launches.
-        record("Запуск PacketTunnel")
+        record("Запуск PacketTunnel #\(attempt)")
         try m.connection.startVPNTunnel()
         sync()
     }

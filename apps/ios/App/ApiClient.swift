@@ -337,7 +337,6 @@ public final class ApiClient {
     nonisolated private static func geoAsset(_ name: String, limit: Int) async throws -> Data {
         let base = URL(string: "https://idrug.pw/api/v1/routing/incy-direct/")!
         var request = URLRequest(url: base.appendingPathComponent(name), timeoutInterval: 25)
-        request.setValue("iDrugConnections/1.1.2 (iOS)", forHTTPHeaderField: "User-Agent")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         let (data, response) = try await bounded(request, limit: limit, cookies: false)
         guard let http = response as? HTTPURLResponse, http.url == request.url else { throw ApiError.invalidResponse }

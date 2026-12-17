@@ -17,7 +17,7 @@ jobs:
           folder=$RUNNER_TEMP/Subscriptions
           mkdir -p "$folder/Tests/Subscriptions"
           cp apps/macos/Sources/iDrug/Core/{Models,SubscriptionParser,ConfigParser}.swift \
-             apps/ios/Shared/{AllowedNetwork,SmartTransfer}.swift \
+             apps/ios/Shared/AllowedNetwork.swift \
              apps/ios/App/{Profile,Contracts,Direct}.swift \
              apps/ios/Tests/{ContractsTests,ParserTests}.swift \
              "$folder/Tests/Subscriptions/"

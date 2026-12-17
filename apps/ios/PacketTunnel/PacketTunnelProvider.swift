@@ -29,15 +29,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return nil
         }
         let isWire = (saved["wire"] as? NSNumber)?.boolValue == true
-        if let key = saved["smartKey"] as? Data {
-            guard let digest = saved["smartDigest"] as? Data,
-                  let data = try? SmartTransfer.read(key: key, digest: digest,
-                                                    in: SmartTransfer.directory,
-                                                    fallback: options?["sealedProfile"] as? Data),
-                  let binary = try? (data as NSData).decompressed(using: .lzfse) as Data,
-                  binary.starts(with: Data("iDrugPB1\0".utf8)) else { return nil }
-            return (binary, dns, false)
-        }
         if let compressed = saved["profileLzfse"] as? Data,
            let decompressed = try? (compressed as NSData).decompressed(using: .lzfse) as Data,
            !decompressed.isEmpty {
@@ -280,13 +271,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: (@Sendable (Data?) -> Void)?) {
-        if messageData.first == SmartTransfer.command {
-            control.async {
-                let response = try? SmartTransfer.receive(messageData, in: SmartTransfer.directory)
-                completionHandler?(response ?? Data([0]))
-            }
-            return
-        }
         let footprint = DrugFootprint()
         let pair = state.withLock { s in
             s.highWater = max(s.highWater, footprint)

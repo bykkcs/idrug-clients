@@ -254,25 +254,6 @@ struct LibraryState: Codable {
         updateLiveStatus(force: true)
     }
 
-    private func stageSmart(_ upload: SmartTransfer.Upload, via session: NETunnelProviderSession) async throws {
-        for offset in stride(from: 0, to: upload.sealed.count, by: SmartTransfer.chunk) {
-            try Task.checkCancellation()
-            let (stream, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            try session.sendProviderMessage(upload.message(at: offset)) { reply in
-                if let reply { continuation.yield(reply) }
-                continuation.finish()
-            }
-            let timer = Task {
-                do { try await Task.sleep(for: .seconds(4)) } catch { return }
-                continuation.finish()
-            }
-            defer { timer.cancel() }
-            var iterator = stream.makeAsyncIterator()
-            let expected = offset + SmartTransfer.chunk >= upload.sealed.count ? upload.digest : Data([SmartTransfer.command])
-            guard let reply = await iterator.next(), reply == expected else { throw SmartTransfer.Failure.incomplete }
-        }
-    }
-
     private func startSelected(dns: String, killSwitch: Bool) async throws {
         guard let current, IPv4Address(dns) != nil || IPv6Address(dns) != nil else {
             throw ApiError.invalidInput
@@ -312,58 +293,26 @@ struct LibraryState: Codable {
         let m = manager ?? NETunnelProviderManager()
         let p = (m.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         p.providerBundleIdentifier = provider
-        p.serverAddress = current.isSmart ? "Smart" : current.title
+        p.serverAddress = current.title
         p.disconnectOnSleep = false
         p.includeAllNetworks = killSwitch
         p.excludeLocalNetworks = true
-        let upload = current.isSmart && !current.wire ? try SmartTransfer.Upload(compressed) : nil
-        var metadata: [String: Any] = ["dns": dns, "wire": current.wire]
-        if let upload {
-            metadata["smartDigest"] = upload.digest
-            metadata["smartKey"] = upload.key
-        } else {
-            metadata["profileLzfse"] = compressed
-        }
-        p.providerConfiguration = metadata
+        p.providerConfiguration = [
+            "dns": dns,
+            "wire": current.wire,
+            "profileLzfse": compressed
+        ]
         m.protocolConfiguration = p
         m.localizedDescription = "iDrug Connections"
         m.isEnabled = true
-        var stage = "Сохранение VPN"
-        do {
-            record(stage + " · \(try PropertyListSerialization.data(fromPropertyList: metadata, format: .binary, options: 0).count) байт")
-            try await m.saveToPreferences()
-            stage = "Чтение VPN"
-            try await m.loadFromPreferences()
-            manager = m
-            var options: [String: NSObject]?
-            if let upload {
-                stage = "Передача Smart"
-                guard let session = m.connection as? NETunnelProviderSession,
-                      let saved = m.protocolConfiguration as? NETunnelProviderProtocol,
-                      (saved.providerConfiguration?["smartDigest"] as? Data) == upload.digest,
-                      (saved.providerConfiguration?["smartKey"] as? Data) == upload.key else {
-                    throw SmartTransfer.Failure.invalid
-                }
-                do {
-                    try await stageSmart(upload, via: session)
-                    record("Smart · передача подтверждена")
-                } catch {
-                    try Task.checkCancellation()
-                    record("Smart · резервная передача при запуске · " + String((error as NSError).code))
-                    options = ["sealedProfile": upload.sealed as NSData]
-                }
-            }
-            guard current.id == library.selected, inactive else { throw ApiError.stale }
-            stage = "Запуск PacketTunnel"
-            record(stage)
-            if let options { try m.connection.startVPNTunnel(options: options) }
-            else { try m.connection.startVPNTunnel() }
-            sync()
-        } catch {
-            let ns = error as NSError
-            record("\(stage) · \(ns.domain) · \(ns.code)")
-            throw ApiError.networkError("\(stage) · \(ns.domain) · \(ns.code)")
-        }
+        try await m.saveToPreferences()
+        try await m.loadFromPreferences()
+        manager = m
+
+        // PacketTunnel reads the same saved profile for app and Settings launches.
+        record("Запуск PacketTunnel")
+        try m.connection.startVPNTunnel()
+        sync()
     }
 
     func toggle(dns: String, killSwitch: Bool = false) async throws {

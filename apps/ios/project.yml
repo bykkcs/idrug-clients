@@ -92,7 +92,6 @@ targets:
     sources:
       - PacketTunnel
       - Shared/AllowedNetwork.swift
-      - Shared/SmartTransfer.swift
       - App/PrivacyInfo.xcprivacy
     info:
       path: build/Extension.plist
@@ -114,7 +113,6 @@ targets:
     sources:
       - Tests
       - Shared/AllowedNetwork.swift
-      - Shared/SmartTransfer.swift
       - ../android/ui/src/test/resources/full-profile/mixed.json
       - App/Profile.swift
       - App/Direct.swift

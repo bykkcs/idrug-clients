@@ -2,6 +2,18 @@ import Foundation
 import XCTest
 
 final class SmartSnapshotTests: XCTestCase {
+    func testLaunchAndSystemRestart() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = SmartSnapshot(directory: folder)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let profile = Data(repeating: 47, count: 800_000)
+        let id = SmartSnapshot.identifier(profile)
+        XCTAssertThrowsError(try store.resolve(id, incoming: nil))
+        XCTAssertEqual(try store.resolve(id, incoming: profile), profile)
+        XCTAssertThrowsError(try store.resolve(id, incoming: Data([1])))
+        XCTAssertEqual(try SmartSnapshot(directory: folder).resolve(id, incoming: nil), profile)
+    }
+
     func testCommitAndCorruption() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store = SmartSnapshot(directory: folder)

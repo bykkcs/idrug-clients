@@ -4,7 +4,7 @@ import Foundation
 /// checkpoint readable even if iOS terminates the extension during startup.
 struct TunnelJournal: Sendable {
     enum Stage: String {
-        case start, invalidConfig, groupUnavailable, checksumFailed, readFailed
+        case start, invalidConfig, checksumFailed, readFailed
         case loaded, coreStart, coreFailed, coreReady, settingsStart, settingsFailed
         case ready, cancelled, outputStopped, stop
     }
@@ -13,9 +13,8 @@ struct TunnelJournal: Sendable {
     static let capacity = 40
 
     #if os(iOS)
-    static var shared: Self? {
-        guard let store = try? SmartSnapshot.shared() else { return nil }
-        return Self(file: store.directory.deletingLastPathComponent().appendingPathComponent("tunnel-events-v1.log"))
+    static var local: Self {
+        Self(file: URL.applicationSupportDirectory.appendingPathComponent("tunnel-events-v1.log"))
     }
     #endif
 
@@ -34,6 +33,7 @@ struct TunnelJournal: Sendable {
         events.append("\(timestamp) #\(attempt) \(stage.rawValue) \(memory / 1024) KiB\(detail)")
         let data = Data(events.suffix(Self.capacity).joined(separator: "\n").utf8)
         #if os(iOS)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         #else
         try data.write(to: file, options: .atomic)

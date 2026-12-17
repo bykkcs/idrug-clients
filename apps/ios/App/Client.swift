@@ -78,17 +78,29 @@ struct LibraryState: Codable {
         return ([header] + journal + ["PacketTunnel · UTC"] + tunnelEvents).joined(separator: "\n")
     }
 
-    func refreshTunnelJournal() {
-        let events = TunnelJournal.shared?.lines() ?? []
-        if events != tunnelEvents { tunnelEvents = events }
+    private var journalRequest = 0
+
+    func refreshTunnelJournal(clear: Bool = false) {
+        guard let session = manager?.connection as? NETunnelProviderSession else { return }
+        journalRequest += 1
+        let request = journalRequest
+        do {
+            try session.sendProviderMessage(Data([clear ? 3 : 2])) { [weak self] data in
+                let events = data.flatMap { try? JSONDecoder().decode([String].self, from: $0) }
+                Task { @MainActor in
+                    guard let self, self.journalRequest == request else { return }
+                    if let events { self.tunnelEvents = events }
+                    else { self.record("PacketTunnel · журнал недоступен") }
+                }
+            }
+        } catch { record("PacketTunnel · запрос журнала не отправлен") }
     }
 
     func clearJournal() {
-        do { try TunnelJournal.shared?.clear() }
-        catch { warning = "Не удалось очистить журнал PacketTunnel" }
-        refreshTunnelJournal()
         journal = []
+        tunnelEvents = []
         UserDefaults.standard.removeObject(forKey: "vpn.events")
+        refreshTunnelJournal(clear: true)
     }
 
     func refreshGeo(manual: Bool = false) async {
@@ -195,7 +207,6 @@ struct LibraryState: Codable {
         if status != next {
             status = next
             record(label)
-            refreshTunnelJournal()
             if next == .disconnected { readDisconnectError() }
         }
         let date = manager?.connection.connectedDate
@@ -248,10 +259,6 @@ struct LibraryState: Codable {
             do { try await action() }
             catch let e as ApiError { record("Ошибка подготовки или запуска VPN"); warning = e.localizedDescription }
             catch let e as SubscriptionError { record("Ошибка разбора профиля"); warning = e.localizedDescription }
-            catch SmartSnapshot.Failure.unavailable {
-                record("Smart · нет доступа к App Group")
-                warning = "Для Smart нужна общая App Group в подписи iDrug и PacketTunnel."
-            }
             catch {
                 let e = error as NSError
                 let message = "Ошибка VPN · \(e.domain) · \(e.code)"
@@ -293,8 +300,7 @@ struct LibraryState: Codable {
         let (prepared, updated) = try await Task.detached(priority: .userInitiated) {
             func prepare(_ tables: ResourceTable) throws -> Data {
                 let payload = try current.preparedConfig(dns: dns, resources: tables, policy: routing)
-                if current.wire && current.isSmart { return payload }
-                if !current.isSmart {
+                if current.wire || !current.isSmart {
                     return try (payload as NSData).compressed(using: .lzfse) as Data
                 }
                 guard let length = Int32(exactly: payload.count) else { throw SubscriptionError.tooLarge }
@@ -302,7 +308,7 @@ struct LibraryState: Codable {
                 guard let ptr = payload.withUnsafeBytes({ DrugCompile($0.baseAddress, length, &count) }),
                       count > 0 else { throw ApiError.networkError("Не удалось собрать Smart. Обновите подписку.") }
                 let binary = Data(bytesNoCopy: ptr, count: Int(count), deallocator: .free)
-                return binary
+                return try (binary as NSData).compressed(using: .lzfse) as Data
             }
             if useGeo, let cached = SmartGeo.cached() {
                 var merged = resources
@@ -318,16 +324,7 @@ struct LibraryState: Codable {
         }
         guard current.id == library.selected else { throw ApiError.invalidInput }
 
-        let snapshot: Data?
-        if current.isSmart {
-            record("Smart · запись в App Group")
-            snapshot = try await Task.detached(priority: .userInitiated) {
-                try SmartSnapshot.shared().publish(prepared)
-            }.value
-            guard current.id == library.selected else { throw ApiError.invalidInput }
-        } else {
-            snapshot = nil
-        }
+        let snapshot = current.isSmart ? SmartSnapshot.identifier(prepared) : nil
         let m = manager ?? NETunnelProviderManager()
         let p = (m.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         p.providerBundleIdentifier = provider
@@ -336,7 +333,7 @@ struct LibraryState: Codable {
         p.includeAllNetworks = killSwitch
         p.excludeLocalNetworks = true
         if let snapshot {
-            p.providerConfiguration = ["dns": dns, "wire": current.wire, "smartSHA256": snapshot]
+            p.providerConfiguration = ["dns": dns, "wire": current.wire, "smartLzfseSHA256": snapshot]
         } else {
             p.providerConfiguration = ["dns": dns, "wire": current.wire, "profileLzfse": prepared]
         }
@@ -350,20 +347,21 @@ struct LibraryState: Codable {
         record("VPN · проверка настроек")
         try await m.loadFromPreferences()
         guard let saved = (m.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
-              (saved["smartSHA256"] as? Data) == snapshot,
+              (saved["smartLzfseSHA256"] as? Data) == snapshot,
               snapshot != nil || (saved["profileLzfse"] as? Data) == prepared else {
             throw ApiError.networkError("iOS не сохранила выбранный профиль VPN.")
-        }
-        if let store = try? SmartSnapshot.shared() {
-            do { try store.prune(keeping: snapshot) }
-            catch { record("Smart · не удалось удалить старые профили") }
         }
         guard current.id == library.selected else { throw ApiError.invalidInput }
         manager = m
 
-        // PacketTunnel reads the same saved profile for app and Settings launches.
+        // Only the identifier persists in system preferences. PacketTunnel owns its cached profile.
         record("Запуск PacketTunnel #\(attempt)")
-        try m.connection.startVPNTunnel()
+        if snapshot != nil {
+            guard let session = m.connection as? NETunnelProviderSession else { throw ApiError.invalidInput }
+            try session.startTunnel(options: ["smartLzfse": prepared as NSData])
+        } else {
+            try m.connection.startVPNTunnel()
+        }
         sync()
     }
 

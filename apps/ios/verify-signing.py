@@ -23,7 +23,6 @@ def verify(profile, bundle, udid, cert, tunnel=True):
     check(ent.get('com.apple.developer.team-identifier') == team, 'Team mismatch')
     check(ent.get('application-identifier') == doc['ApplicationIdentifierPrefix'][0]+'.'+bundle, 'App ID mismatch')
     if tunnel:
-        check("group.pw.idrug.connections" in ent.get("com.apple.security.application-groups", []), "Missing iDrug App Group on " + bundle)
         check('packet-tunnel-provider' in ent.get('com.apple.developer.networking.networkextension',[]), 'Missing packet tunnel')
     check(cert in doc['DeveloperCertificates'], 'Certificate mismatch')
     print(bundle, 'OK', 'App groups', bool(ent.get('com.apple.security.application-groups')), 'Keychain groups', bool(ent.get('keychain-access-groups')))

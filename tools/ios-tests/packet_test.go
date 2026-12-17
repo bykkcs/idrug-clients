@@ -16,8 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/common/idrugpath"
-	"github.com/xtls/xray-core/common/retry"
 	_ "github.com/xtls/xray-core/app/dispatcher"
 	_ "github.com/xtls/xray-core/app/dns"
 	_ "github.com/xtls/xray-core/app/dns/fakedns"
@@ -29,6 +27,13 @@ import (
 	_ "github.com/xtls/xray-core/app/proxyman/outbound"
 	_ "github.com/xtls/xray-core/app/router"
 	_ "github.com/xtls/xray-core/app/stats"
+	"github.com/xtls/xray-core/common/idrugpath"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/retry"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/routing"
+	routingsession "github.com/xtls/xray-core/features/routing/session"
+	"github.com/xtls/xray-core/mobilejson"
 	_ "github.com/xtls/xray-core/proxy/blackhole"
 	_ "github.com/xtls/xray-core/proxy/dns"
 	_ "github.com/xtls/xray-core/proxy/freedom"
@@ -37,6 +42,7 @@ import (
 	_ "github.com/xtls/xray-core/proxy/shadowsocks"
 	_ "github.com/xtls/xray-core/proxy/socks"
 	_ "github.com/xtls/xray-core/proxy/trojan"
+	"github.com/xtls/xray-core/proxy/tun"
 	_ "github.com/xtls/xray-core/proxy/vless/outbound"
 	_ "github.com/xtls/xray-core/proxy/vmess/outbound"
 	_ "github.com/xtls/xray-core/proxy/wireguard"
@@ -49,8 +55,6 @@ import (
 	_ "github.com/xtls/xray-core/transport/internet/tls"
 	_ "github.com/xtls/xray-core/transport/internet/udp"
 	_ "github.com/xtls/xray-core/transport/internet/websocket"
-	"github.com/xtls/xray-core/mobilejson"
-	"github.com/xtls/xray-core/proxy/tun"
 )
 
 func TestMobilePacketSizes(t *testing.T) {
@@ -176,6 +180,36 @@ func TestMobileSwiftProfiles(t *testing.T) {
 			defer x.Close()
 			defer p.Close()
 			checkHTTPSQuery(t, p)
+			router := x.GetFeature(routing.RouterType()).(routing.Router)
+			var spec struct{ Outbounds []struct{ Tag string } }
+			if err := json.Unmarshal(data, &spec); err != nil {
+				t.Fatal(err)
+			}
+			for _, host := range []string{"chat.openai.com", "www.tiktok.com", "2ip.ru", "192.168.1.1", "dns"} {
+				target := xnet.TCPDestination(xnet.ParseAddress(host), 443)
+				if host == "dns" {
+					target = xnet.UDPDestination(xnet.ParseAddress("1.1.1.1"), 53)
+				}
+				ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "packet", Name: "tun", Source: xnet.TCPDestination(xnet.ParseAddress("198.18.0.1"), 38121)})
+				ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: target}})
+				route, err := router.PickRoute(routingsession.AsRoutingContext(ctx))
+				if err != nil {
+					t.Fatalf("Smart %d %s: %v", i, host, err)
+				}
+				got := route.GetOutboundTag()
+				want := spec.Outbounds[0].Tag
+				switch {
+				case host == "dns":
+					want = "idrug-dns-out"
+				case i != 1 && (host == "2ip.ru" || host == "192.168.1.1"):
+					want = "direct"
+				case i == 0 && strings.HasPrefix(got, "auto-entry-"):
+					continue
+				}
+				if got != want {
+					t.Errorf("Smart %d %s got %q want %q", i, host, got, want)
+				}
+			}
 		}()
 		debug.FreeOSMemory()
 		t.Logf("Swift smart-%d started, answered HTTPS DNS query and stopped", i)

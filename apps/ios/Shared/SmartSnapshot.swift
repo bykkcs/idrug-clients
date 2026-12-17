@@ -1,20 +1,25 @@
 import Foundation
 import CryptoKit
 
-/// Immutable snapshots. Only the host publishes and prunes, after iOS confirms the new reference.
+/// Immutable snapshots. Only PacketTunnel writes to its own sandbox.
 struct SmartSnapshot: Sendable {
-    enum Failure: Error { case unavailable, invalid, corrupt }
+    enum Failure: Error { case invalid, corrupt }
     let directory: URL
     private static let limit = 32 << 20
 
     #if os(iOS)
-    static func shared() throws -> Self {
-        guard let root = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "group.pw.idrug.connections"
-        ) else { throw Failure.unavailable }
-        return Self(directory: root.appendingPathComponent("Smart-v1", isDirectory: true))
+    static var local: Self {
+        Self(directory: URL.applicationSupportDirectory.appendingPathComponent("Smart-v1", isDirectory: true))
     }
     #endif
+
+    static func identifier(_ bytes: Data) -> Data { Data(SHA256.hash(data: bytes)) }
+
+    func resolve(_ digest: Data, incoming: Data?) throws -> Data {
+        guard let incoming else { return try read(digest) }
+        _ = try publish(incoming, expected: digest)
+        return incoming
+    }
 
     private func location(_ digest: Data) throws -> URL {
         guard digest.count == SHA256.Digest.byteCount else { throw Failure.invalid }
@@ -22,9 +27,10 @@ struct SmartSnapshot: Sendable {
         return directory.appendingPathComponent(name + ".bin")
     }
 
-    func publish(_ bytes: Data) throws -> Data {
+    func publish(_ bytes: Data, expected: Data? = nil) throws -> Data {
         guard (1...Self.limit).contains(bytes.count) else { throw Failure.invalid }
-        let digest = Data(SHA256.hash(data: bytes))
+        let digest = Self.identifier(bytes)
+        if let expected, digest != expected { throw Failure.corrupt }
         let file = try location(digest)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var options: Data.WritingOptions = [.atomic]

@@ -16,14 +16,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private let output = DispatchQueue(label: "pw.idrug.output", qos: .userInitiated)
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let logger = Logger(subsystem: "pw.idrug.connections", category: "PacketTunnel")
-    private let journal = TunnelJournal.shared
+    private let journal = TunnelJournal.local
     private let attempt = OSAllocatedUnfairLock(initialState: 0)
 
     private func trace(_ stage: TunnelJournal.Stage, code: Int? = nil) {
         let id = attempt.withLock { $0 }
         let memory = DrugFootprint()
         logger.notice("#\(id) \(stage.rawValue, privacy: .public) bytes=\(memory) code=\(code ?? 0)")
-        do { try journal?.append(stage, attempt: id, memory: memory, code: code) }
+        do { try journal.append(stage, attempt: id, memory: memory, code: code) }
         catch { logger.error("PacketTunnel journal write failed") }
     }
 
@@ -41,9 +41,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return nil
         }
         let isWire = (saved["wire"] as? NSNumber)?.boolValue == true
-        if let reference = saved["smartSHA256"] {
+        if let reference = saved["smartLzfseSHA256"] {
             guard let digest = reference as? Data else { throw SmartSnapshot.Failure.invalid }
-            return (try SmartSnapshot.shared().read(digest), dns, isWire)
+            let bytes = try SmartSnapshot.local.resolve(digest, incoming: options?["smartLzfse"] as? Data)
+            let decoded = try (bytes as NSData).decompressed(using: .lzfse) as Data
+            guard !decoded.isEmpty else { throw SmartSnapshot.Failure.invalid }
+            return (decoded, dns, isWire)
         }
         if let compressed = saved["profileLzfse"] as? Data,
            let decompressed = try? (compressed as NSData).decompressed(using: .lzfse) as Data,
@@ -69,10 +72,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 return
             }
             launch = config
-        } catch SmartSnapshot.Failure.unavailable {
-            trace(.groupUnavailable, code: 10)
-            done(NSError(domain: "iDrug.Smart", code: 10))
-            return
         } catch SmartSnapshot.Failure.corrupt {
             trace(.checksumFailed, code: 11)
             done(NSError(domain: "iDrug.Smart", code: 11))
@@ -83,6 +82,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return
         }
         trace(.loaded)
+        try? SmartSnapshot.local.prune(keeping: saved?["smartLzfseSHA256"] as? Data)
         control.async {
             let id: Int? = self.state.withLock { s in
                 guard !s.running else { return nil }
@@ -327,6 +327,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: (@Sendable (Data?) -> Void)?) {
+        if messageData == Data([2]) || messageData == Data([3]) {
+            control.async {
+                do {
+                    if messageData == Data([3]) { try self.journal.clear() }
+                    completionHandler?(try JSONEncoder().encode(self.journal.lines()))
+                } catch { completionHandler?(nil) }
+            }
+            return
+        }
         let footprint = DrugFootprint()
         let pair = state.withLock { s in
             s.highWater = max(s.highWater, footprint)

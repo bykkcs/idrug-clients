@@ -197,6 +197,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let maxBatch = 32
         var buffer = [UInt8](repeating: 0, count: 65536)
         var sizes = [UInt16](repeating: 0, count: maxBatch)
+        var packets = [Data]()
+        var families = [NSNumber]()
+        packets.reserveCapacity(maxBatch)
+        families.reserveCapacity(maxBatch)
+        let ipv4 = NSNumber(value: AF_INET)
+        let ipv6 = NSNumber(value: AF_INET6)
 
         while state.withLock({ $0.generation == id && $0.running }) {
             let count = buffer.withUnsafeMutableBytes { bufPtr in
@@ -209,10 +215,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
             let accepted = autoreleasepool { () -> Bool in
                 let packetCount = Int(count)
-                var packets = [Data]()
-                var families = [NSNumber]()
-                packets.reserveCapacity(packetCount)
-                families.reserveCapacity(packetCount)
+                defer {
+                    packets.removeAll(keepingCapacity: true)
+                    families.removeAll(keepingCapacity: true)
+                }
                 var offset = 0
                 var batchBytes: UInt64 = 0
 
@@ -220,8 +226,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     let length = Int(sizes[i])
                     guard length > 0, offset + length <= buffer.count else { break }
                     let firstByte = buffer[offset]
-                    packets.append(Data(buffer[offset..<(offset + length)]))
-                    families.append(NSNumber(value: (firstByte >> 4) == 6 ? AF_INET6 : AF_INET))
+                    // The bridge reuses buffer immediately after this batch.
+                    packets.append(buffer.withUnsafeBytes { raw in
+                        Data(bytes: raw.baseAddress!.advanced(by: offset), count: length)
+                    })
+                    families.append((firstByte >> 4) == 6 ? ipv6 : ipv4)
                     offset += length
                     batchBytes += UInt64(length)
                 }

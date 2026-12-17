@@ -113,6 +113,7 @@ struct Root: View {
                 .tag(SectionTab.settings)
         }
         .adaptiveTabMinimize()
+        .tint(Color.drugOcean)
         .sensoryFeedback(.selection, trigger: tab)
         .task {
             await client.restoreVPN()

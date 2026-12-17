@@ -6,26 +6,33 @@ import (
 	"sync/atomic"
 )
 
-const pooledPacketCap = 2048
+// Short ACK/DNS packets should not pin a full MTU buffer.
+// Keep pool entries discardable under GC pressure.
+const (
+	shortCap = 256
+	frameCap = 1536
+)
 
-var packetPool = sync.Pool{
-	New: func() any {
-		return new([pooledPacketCap]byte)
-	},
-}
+var shortPool = sync.Pool{New: func() any { return new([shortCap]byte) }}
+var framePool = sync.Pool{New: func() any { return new([frameCap]byte) }}
 
 func AcquirePacket(n int) []byte {
-	if n <= pooledPacketCap {
-		buf := packetPool.Get().(*[pooledPacketCap]byte)
-		return buf[:n:pooledPacketCap]
+	switch {
+	case n <= shortCap:
+		return shortPool.Get().(*[shortCap]byte)[:n]
+	case n <= frameCap:
+		return framePool.Get().(*[frameCap]byte)[:n]
+	default:
+		return make([]byte, n)
 	}
-	return make([]byte, n)
 }
 
 func ReleasePacket(b []byte) {
-	if cap(b) == pooledPacketCap {
-		full := b[:pooledPacketCap]
-		packetPool.Put((*[pooledPacketCap]byte)(full))
+	switch cap(b) {
+	case shortCap:
+		shortPool.Put((*[shortCap]byte)(b[:shortCap]))
+	case frameCap:
+		framePool.Put((*[frameCap]byte)(b[:frameCap]))
 	}
 }
 

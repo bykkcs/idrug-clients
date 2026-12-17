@@ -186,7 +186,7 @@ extension Root {
     private var connectionHero: some View {
         let connected = client.status == .connected
         let transitioning = client.vpnBusy || (!client.inactive && !connected)
-        let statusTint: Color = connected ? .green : transitioning ? .orange : .blue
+        let statusTint: Color = connected ? .drugMint : transitioning ? .orange : .drugOcean
         let actionTitle: String = {
             if client.current == nil && client.inactive { return "Добавить профиль" }
             if client.inactive { return "Подключить" }
@@ -199,13 +199,15 @@ extension Root {
                 HStack(spacing: 6) {
                     Image(systemName: connected ? "checkmark.shield.fill" : transitioning ? "arrow.triangle.2.circlepath" : "shield")
                         .symbolRenderingMode(.hierarchical)
+                        .contentTransition(.symbolEffect(.replace))
                     Text(client.label)
+                        .contentTransition(.opacity)
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(connected ? Color.green : transitioning ? Color.orange : Color.secondary)
+                .foregroundStyle(connected ? Color.drugMint : transitioning ? Color.orange : Color.secondary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
-                .liquidGlassCapsule(tint: connected ? .green : nil)
+                .liquidGlassCapsule(tint: connected ? .drugMint : nil)
 
                 Button {
                     latencyTask?.cancel()
@@ -224,13 +226,15 @@ extension Root {
                         } else {
                             Image(systemName: "power")
                                 .font(.system(size: 46, weight: .semibold, design: .rounded))
-                                .foregroundStyle(connected ? Color.green : Color.blue)
+                                .foregroundStyle(connected ? Color.drugMint : Color.drugOcean)
                                 .contentTransition(.symbolEffect(.replace))
                         }
                     }
                     .frame(width: 132, height: 132)
                     .contentShape(Circle())
                     .liquidGlassOrb(tint: statusTint, active: connected)
+                    .scaleEffect(reduceMotion || !transitioning ? 1 : 0.94)
+                    .animation(reduceMotion ? nil : .spring(duration: 0.36, bounce: 0.24), value: transitioning)
                 }
                 .buttonStyle(.plain)
                 .disabled(client.vpnBusy || client.status == .disconnecting)
@@ -279,7 +283,7 @@ extension Root {
                 Image(systemName: "network.badge.shield.half.filled")
                     .font(.system(size: 40))
                     .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(Color.drugOcean)
 
                 VStack(spacing: 4) {
                     Text("Добавьте локации VPN")
@@ -444,8 +448,10 @@ extension Root {
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .contentTransition(.symbolEffect(.replace))
+                    .animation(motion, value: selected)
                     .font(.title3)
-                    .foregroundStyle(connectedHere ? Color.green : selected ? Color.blue : Color.secondary.opacity(0.35))
+                    .foregroundStyle(connectedHere ? Color.drugMint : selected ? Color.drugOcean : Color.secondary.opacity(0.35))
                     .symbolRenderingMode(.hierarchical)
                     .accessibilityHidden(true)
 
@@ -516,7 +522,7 @@ extension Root {
             } label: {
                 Label("Пинг", systemImage: "speedometer")
             }
-            .tint(.blue)
+            .tint(.drugOcean)
         }
         .contextMenu {
             Button {
@@ -551,7 +557,7 @@ extension Root {
     }
 
     @ViewBuilder private func latencyBadge(_ ms: Int) -> some View {
-        let color: Color = ms < 0 ? .secondary : ms < 120 ? .green : ms < 260 ? .orange : .red
+        let color: Color = ms < 0 ? .secondary : ms < 120 ? .drugMint : ms < 260 ? .orange : .red
         Text(ms < 0 ? "—" : "\(ms) мс")
             .font(.caption.monospacedDigit().weight(.medium))
             .foregroundStyle(color)

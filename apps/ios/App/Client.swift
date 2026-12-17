@@ -147,7 +147,7 @@ struct LibraryState: Codable {
     }
 
     func run(_ action: @escaping @MainActor () async throws -> Void) {
-        guard !busy else { return }
+        guard !busy, !loginActive else { return }
         busy = true
         Task {
             defer { busy = false }
@@ -406,7 +406,7 @@ struct LibraryState: Codable {
 
     func autoRefresh() {
         let prefs = UserDefaults.standard
-        guard !busy, !vpnBusy, inactive, library.source != nil,
+        guard !busy, !loginActive, !vpnBusy, inactive, library.source != nil,
               prefs.object(forKey: "autoUpdate") as? Bool ?? true,
               !(ProcessInfo.processInfo.isLowPowerModeEnabled && (prefs.object(forKey: "deferLow") as? Bool ?? true)),
               Date().timeIntervalSince(prefs.object(forKey: "lastRefresh") as? Date ?? .distantPast) >= Double(prefs.object(forKey: "hours") as? Int ?? 6) * 3600
@@ -416,7 +416,7 @@ struct LibraryState: Codable {
     }
 
     func pullToRefresh() async {
-        guard inactive, !busy, library.source != nil else { return }
+        guard inactive, !busy, !loginActive, library.source != nil else { return }
         busy = true
         defer { busy = false }
         do { try await reload() }

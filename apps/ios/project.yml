@@ -7,7 +7,7 @@ settings:
     SWIFT_VERSION: "6.0"
     TARGETED_DEVICE_FAMILY: "1"
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "9"
+    CURRENT_PROJECT_VERSION: "10"
     BASE_ID: pw.idrug.connections
     GENERATE_INFOPLIST_FILE: YES
 packages:
@@ -33,6 +33,8 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: $(BASE_ID).login
             CFBundleURLSchemes: [idrug]
+          - CFBundleURLName: $(BASE_ID).google
+            CFBundleURLSchemes: ["com.googleusercontent.apps.1075697493779-rekpd5o31a0rapedjjisverrai72b104"]
         FirebaseAppDelegateProxyEnabled: false
         FIREBASE_ANALYTICS_COLLECTION_ENABLED: false
         UILaunchScreen: {}

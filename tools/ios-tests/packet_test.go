@@ -24,6 +24,21 @@ import (
 	"github.com/xtls/xray-core/proxy/tun"
 )
 
+func TestMobilePacketSizes(t *testing.T) {
+	for _, n := range []int{1, 64, 256, 257, 1280, 1500, 1536, 1537, 65535} {
+		a, b := tun.AcquirePacket(n), tun.AcquirePacket(n)
+		if len(a) != n || len(b) != n || (n <= 256 && cap(a) > 256) || (n <= 1536 && cap(a) > 1536) {
+			t.Fatalf("packet %d: unexpected length or capacity %d/%d", n, len(a), cap(a))
+		}
+		a[n-1], b[n-1] = 1, 2
+		if a[n-1] != 1 {
+			t.Fatal("live buffers overlap")
+		}
+		tun.ReleasePacket(a)
+		tun.ReleasePacket(b)
+	}
+}
+
 func TestMobileUDP(t *testing.T) {
 	server, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {

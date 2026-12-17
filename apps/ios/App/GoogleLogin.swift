@@ -56,14 +56,19 @@ extension Client {
         guard let controller = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive })?
-            .keyWindow?.rootViewController else { return }
+            .keyWindow?.rootViewController else {
+            warning = "Не удалось открыть окно Google. Повторите вход."
+            return
+        }
+        var presenter = controller
+        while let next = presenter.presentedViewController { presenter = next }
 
         run {
             let google = GIDSignIn.sharedInstance
             google.configuration = GIDConfiguration(clientID: id)
             let result: GIDSignInResult
             do {
-                result = try await google.signIn(withPresenting: controller)
+                result = try await google.signIn(withPresenting: presenter)
             } catch {
                 if (error as NSError).code == -5 { return }
                 throw ApiError.networkError("Google · ошибка входа \((error as NSError).code)")
@@ -105,7 +110,8 @@ extension Client {
     }
 
     func googleCallback(_ url: URL) -> Bool {
-        guard url.scheme?.hasPrefix("com.googleusercontent.apps.") == true else { return false }
+        guard let id = FirebaseApp.app()?.options.clientID,
+              url.scheme == id.split(separator: ".").reversed().joined(separator: ".") else { return false }
         return GIDSignIn.sharedInstance.handle(url)
     }
 

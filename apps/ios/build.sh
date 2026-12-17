@@ -7,7 +7,7 @@ case "${1:-all}" in
     bash build.sh package
     ;;
   device)
-    swift Scripts/Icon.swift
+    test -s App/Assets.xcassets/AppIcon.appiconset/Icon.png
     gzip -dc ../android/ui/src/main/resources/idrug/incy-routing.json.gz > App/Routing.json
     xcodegen generate
     xcodebuild -resolvePackageDependencies -project iDrug.xcodeproj -scheme iDrug -derivedDataPath build/Derived
@@ -36,6 +36,11 @@ case "${1:-all}" in
     test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$app/Info.plist")" = idrug
     test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$ext/Info.plist")" = com.apple.networkextension.packet-tunnel
     test "$(plutil -extract CFBundleIdentifier raw "$ext/Info.plist")" = "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist").PacketTunnel"
+    config="$app/GoogleService-Info.plist"
+    plutil -lint "$config"
+    test "$(plutil -extract BUNDLE_ID raw "$config")" = "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")"
+    test "$(plutil -extract REVERSED_CLIENT_ID raw "$config")" = "$(plutil -extract CFBundleURLTypes.1.CFBundleURLSchemes.0 raw "$app/Info.plist")"
+    test "$(plutil -extract CLIENT_ID raw "$config")" != ""
     ipa=iDrug-Connections-iOS-1.0.0-arm64-unsigned.ipa
     (cd build && zip -qry "../dist/$ipa" Payload)
     cp build/module.json Tunnel.entitlements dist/

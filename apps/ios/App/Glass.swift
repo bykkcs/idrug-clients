@@ -1,4 +1,18 @@
 import SwiftUI
+import UIKit
+
+extension Color {
+    static let drugMint = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.39, green: 0.94, blue: 0.61, alpha: 1)
+            : UIColor(red: 0.01, green: 0.44, blue: 0.29, alpha: 1)
+    })
+    static let drugOcean = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.18, green: 0.83, blue: 0.96, alpha: 1)
+            : UIColor(red: 0, green: 0.39, blue: 0.53, alpha: 1)
+    })
+}
 
 /// Native iOS 26 Liquid Glass helpers with graceful iOS 17–18 system material fallbacks.
 /// Follows Apple HIG: Liquid Glass is reserved for interactive controls, floating bars, and hero surfaces,

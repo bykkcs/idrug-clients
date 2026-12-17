@@ -117,6 +117,7 @@ targets:
       - Shared/AllowedNetwork.swift
       - Shared/SmartSnapshot.swift
       - Shared/TunnelJournal.swift
+      - Shared/DiagnosticPrivacy.swift
       - ../android/ui/src/test/resources/full-profile/mixed.json
       - App/Profile.swift
       - App/Direct.swift

@@ -6,8 +6,23 @@ import UniformTypeIdentifiers
 
 struct LoginBrowser: UIViewControllerRepresentable {
     let url: URL
+    @Environment(\.dismiss) private var dismiss
+
+    final class Coordinator: NSObject, SFSafariViewControllerDelegate {
+        let dismiss: DismissAction
+        init(dismiss: DismissAction) { self.dismiss = dismiss }
+
+        @MainActor func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+            dismiss()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(dismiss: dismiss) }
+
     func makeUIViewController(context: Context) -> SFSafariViewController {
-        SFSafariViewController(url: url)
+        let controller = SFSafariViewController(url: url)
+        controller.delegate = context.coordinator
+        return controller
     }
     func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
 }
@@ -84,7 +99,7 @@ struct Root: View {
     @State var tab = SectionTab.connection
     @State var importing = false
     @State var raw = ""
-    @State var partnerHWID = false
+    @State private var allowedHWIDOrigin: String?
     @State var filter = LocationFilter.all
     @State var search = ""
     @State var expanded = false
@@ -267,6 +282,12 @@ struct Root: View {
 
     // MARK: - Importer Sheet
 
+    private func partnerOrigin(_ url: URL) -> String? {
+        guard url.scheme?.lowercased() == "https", !SubscriptionIdentity.trusted(url),
+              url.user == nil, url.password == nil, let host = url.host, !host.isEmpty else { return nil }
+        return "\(host.lowercased()):\(url.port ?? 443)"
+    }
+
     var importer: some View {
         NavigationStack {
             Form {
@@ -297,15 +318,21 @@ struct Root: View {
                 if let link = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
                    link.scheme?.lowercased() == "https" {
                     Section("Идентификация устройства") {
-                        if SubscriptionIdentity.trusted(link) {
+                        if hwid == 0 {
+                            Label("Передача HWID отключена в настройках", systemImage: "hand.raised")
+                                .foregroundStyle(.secondary)
+                        } else if SubscriptionIdentity.trusted(link) {
                             Label(
-                                hwid == 0 ? "Передача HWID отключена в настройках" : "Используется защищённый HWID iDrug",
+                                hwid == 2 ? "Используется отдельный HWID для домена" : "Используется HWID установки iDrug",
                                 systemImage: "checkmark.shield"
                             )
                             .foregroundStyle(.secondary)
-                        } else {
-                            Toggle("Передавать HWID этому серверу", isOn: $partnerHWID)
-                            Text("Для \(link.host ?? "внешнего сервера") создаётся изолированный идентификатор. Токен аккаунта iDrug не передаётся.")
+                        } else if let origin = partnerOrigin(link) {
+                            Toggle("Передавать HWID этому серверу", isOn: Binding(
+                                get: { allowedHWIDOrigin == origin },
+                                set: { allowedHWIDOrigin = $0 ? origin : nil }
+                            ))
+                            Text("Для \(origin) создаётся изолированный идентификатор. Токен аккаунта iDrug не передаётся.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -320,7 +347,9 @@ struct Root: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Импорт") {
-                        let text = raw, allowed = partnerHWID
+                        let text = raw
+                        let link = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines))
+                        let allowed = hwid != 0 && allowedHWIDOrigin != nil && link.flatMap(partnerOrigin) == allowedHWIDOrigin
                         importing = false
                         client.run { try await client.install(text, partnerHWID: allowed) }
                     }
@@ -354,7 +383,7 @@ struct Root: View {
         }
         .onDisappear {
             raw = ""
-            partnerHWID = false
+            allowedHWIDOrigin = nil
         }
     }
 
@@ -505,7 +534,7 @@ struct Root: View {
             Section("Ядро и версии") {
                 HStack {
                     Image("VPNMark").resizable().frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 8))
-                    LabeledContent("Версия приложения", value: "1.1.2")
+                    LabeledContent("Версия приложения", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")
                 }
                 LabeledContent("Xray-core", value: "26.10.21")
                 LabeledContent("AmneziaWG", value: "3.1.20260814")

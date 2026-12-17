@@ -58,6 +58,9 @@ import (
 )
 
 var (
+	// Hold lifecycle through teardown so old dialers and geo tables cannot
+	// be cleared after a replacement tunnel starts. Never hold it for DNS.
+	lifecycle    sync.Mutex
 	mu           sync.Mutex
 	instance     *core.Instance
 	netAvailable atomic.Bool
@@ -151,7 +154,7 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 	var pw *preparedWire
 	if isWire != 0 {
 		var err error
-		pw, err = prepareWire(raw)
+		pw, err = prepareWire(raw, gen)
 		if err != nil || pw == nil {
 			if err == nil {
 				err = diagError("wire config preparation failed")
@@ -161,6 +164,8 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 		}
 	}
 
+	lifecycle.Lock()
+	defer lifecycle.Unlock()
 	mu.Lock()
 	defer mu.Unlock()
 	if startGen.Load() != gen || instance != nil || wire != nil {
@@ -174,6 +179,7 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 		err := startPreparedWire(pw)
 		raw = nil
 		if err != nil {
+			idrugpath.Physical.Set(false)
 			recordDiagError("wire start failed: ", err)
 			return -2
 		}
@@ -198,6 +204,7 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 		grpc.CloseRuntimeDialers()
 		hysteria.CloseRuntimeDialers()
 		splithttp.CloseRuntimeDialers()
+		mobilejson.ClearCompactGeo()
 		debug.FreeOSMemory()
 		return -2
 	}
@@ -212,8 +219,9 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 
 //export DrugStop
 func DrugStop() {
-	startGen.Add(1)
-	cancelPendingResolve()
+	lifecycle.Lock()
+	defer lifecycle.Unlock()
+	invalidateStarts()
 
 	mu.Lock()
 	idrugpath.Physical.Set(false)
@@ -351,6 +359,11 @@ func DrugReadBatch(data unsafe.Pointer, capBytes C.int, sizes *C.uint16_t, maxPa
 		if l == 0 || l > 65535 {
 			tun.ReleasePacket(v)
 			return true
+		}
+		if l > len(dst) {
+			// This packet can never fit, even in an empty batch.
+			tun.ReleasePacket(v)
+			return false
 		}
 		if offset+l > len(dst) {
 			// Put back only if channel has room; otherwise drop cleanly under pressure.

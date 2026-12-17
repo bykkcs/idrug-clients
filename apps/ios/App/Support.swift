@@ -40,6 +40,7 @@ struct SupportChat: View {
                 } catch ApiError.expired where previous != nil {
                     fresh = try await api.getSupportGuestSession(previous: nil)
                 }
+                guard owner == Vault.token else { throw ApiError.stale }
                 try Vault.save("guest", Data(fresh.utf8))
                 guest = fresh
             }
@@ -48,6 +49,7 @@ struct SupportChat: View {
             if post {
                 let active = ticket?.status == "open" ? ticket?.id : nil
                 next = try await api.send(draft, category: category, token: owner, guest: guest, current: active)
+                guard owner == Vault.token else { throw ApiError.stale }
                 draft = ""
                 if next == nil {
                     notice = "Сообщение отправлено. Обновите чат через минуту."
@@ -61,6 +63,12 @@ struct SupportChat: View {
             }
             guard owner == Vault.token else { throw ApiError.stale }
             ticket = next
+        } catch ApiError.stale {
+            ticket = nil
+            guest = nil
+            notice = "Аккаунт изменился. Откройте поддержку заново."
+        } catch is CancellationError {
+            return
         } catch ApiError.expired where owner == nil {
             guest = nil
             notice = "Гостевая сессия истекла. Нажмите «Обновить»."

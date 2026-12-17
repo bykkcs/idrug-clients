@@ -31,8 +31,12 @@ final class SmartSnapshotTests: XCTestCase {
         let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
         try Data([2, 1]).write(to: file, options: .atomic)
         XCTAssertThrowsError(try store.read(b))
+        XCTAssertEqual(try store.resolve(b, incoming: Data([1, 2])), Data([1, 2]))
+        XCTAssertEqual(try store.read(b), Data([1, 2]))
         try store.prune(keeping: nil)
         XCTAssertThrowsError(try store.read(b))
+        XCTAssertEqual(try store.resolve(b, incoming: Data([1, 2])), Data([1, 2]))
+        XCTAssertEqual(try store.read(b), Data([1, 2]))
     }
 }
 
@@ -80,5 +84,25 @@ final class TunnelJournalTests: XCTestCase {
         try journal.append(.start, attempt: 101, memory: 1024)
         XCTAssertEqual(reopened.lines().count, 1)
         XCTAssertTrue(reopened.lines().first?.contains("#101 start") == true)
+    }
+}
+
+final class DiagnosticPrivacyTests: XCTestCase {
+    func testRedactionBeforeExport() {
+        for value in ["https://service.invalid/secret", "10.1.2.3:1234", "[2001:db8::1]",
+                      "Bearer abc123", "token=abc123", "user@example.org", "PrivateKey=abc123"] {
+            let line = DiagnosticPrivacy.clean("connection failed\n" + value)
+            XCTAssertTrue(line.hasPrefix("connection failed "))
+            XCTAssertTrue(line.contains("[redacted]"))
+            XCTAssertFalse(line.contains("abc123"))
+            XCTAssertFalse(line.contains("\n"))
+            XCTAssertFalse(line.contains(value))
+        }
+    }
+
+    func testBoundedDiagnosticsRetainCodes() {
+        let line = DiagnosticPrivacy.clean("coreFailed code=-2 " + String(repeating: "🧭", count: 800))
+        XCTAssertTrue(line.contains("code=-2"))
+        XCTAssertLessThanOrEqual(line.utf8.count, 512)
     }
 }

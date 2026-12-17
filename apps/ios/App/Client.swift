@@ -61,6 +61,7 @@ struct LibraryState: Codable {
     @Published private(set) var geoBusy = false
     @Published private(set) var geoDate = UserDefaults.standard.object(forKey: "geo.v2.checked") as? Date
     @Published private(set) var geoFailure: String?
+    private var lastAutoRefreshAttempt = Date.distantPast
     private var lastGeoAttempt = Date.distantPast
     private var lastLoggedMemory = Date.distantPast
     private var connectStartedAt: Date?
@@ -204,7 +205,9 @@ struct LibraryState: Codable {
                 }
                 let ns = error as NSError
                 var parts = ["Последняя ошибка iOS\(timing) · \(ns.domain) (\(ns.code))"]
+                if ns.domain.hasPrefix("iDrug.") { parts.append(ns.localizedDescription) }
                 if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+                    if underlying.domain.hasPrefix("iDrug.") { parts.append(underlying.localizedDescription) }
                     parts.append("cause=\(underlying.domain)(\(underlying.code))")
                 }
 
@@ -252,7 +255,7 @@ struct LibraryState: Codable {
     override init() {
         super.init()
         let defaults = UserDefaults.standard
-        if let saved = defaults.stringArray(forKey: "vpn.events") {
+        if let saved = defaults.stringArray(forKey: "vpn.events"), !saved.isEmpty {
             journal = saved.suffix(120).map { line in
                 let base = line.components(separatedBy: "Подготовка Smart · ").first ?? line
                 if base != line { return DiagnosticPrivacy.clean(base + "Подготовка Smart") }
@@ -493,11 +496,17 @@ struct LibraryState: Codable {
         record("Запуск PacketTunnel #\(attempt)")
         connectStartedAt = Date()
         wasConnecting = true
-        if snapshot != nil {
-            guard let session = m.connection as? NETunnelProviderSession else { throw ApiError.invalidInput }
-            try session.startTunnel(options: ["smartLzfse": prepared as NSData])
-        } else {
-            try m.connection.startVPNTunnel()
+        do {
+            if snapshot != nil {
+                guard let session = m.connection as? NETunnelProviderSession else { throw ApiError.invalidInput }
+                try session.startTunnel(options: ["smartLzfse": prepared as NSData])
+            } else {
+                try m.connection.startVPNTunnel()
+            }
+        } catch {
+            connectStartedAt = nil
+            wasConnecting = false
+            throw error
         }
         sync()
     }
@@ -514,9 +523,9 @@ struct LibraryState: Codable {
     }
 
     func selectServer(_ id: String, dns: String, killSwitch: Bool = false) {
-        guard library.selected != id, library.servers.contains(where: { $0.id == id }) else { return }
+        guard !vpnBusy, library.selected != id, library.servers.contains(where: { $0.id == id }) else { return }
         edit { $0.selected = id }
-        guard !inactive else { return }
+        guard library.selected == id, !inactive else { return }
         runVPN {
             await self.restoreVPN()
             if let issue = self.vpnIssue { throw ApiError.networkError(issue) }
@@ -575,7 +584,9 @@ struct LibraryState: Codable {
             data = Data(text.utf8)
         }
         let parsed = try await Task.detached { try Server.parseBundle(data) }.value
-        guard inactive else { throw ApiError.stale }
+        try Task.checkCancellation()
+        guard inactive, !vpnBusy else { throw ApiError.stale }
+        guard !parsed.servers.isEmpty else { throw SubscriptionError.invalid }
         var next = library
         next.removedLocally = nil
         let refreshSameSource = (official && next.official) || (url != nil && next.source == url)
@@ -683,16 +694,17 @@ struct LibraryState: Codable {
     func autoRefresh() {
         let prefs = UserDefaults.standard
         guard !busy, !loginActive, !vpnBusy, inactive, library.source != nil,
+              Date().timeIntervalSince(lastAutoRefreshAttempt) >= 300,
               prefs.object(forKey: "autoUpdate") as? Bool ?? true,
               !(ProcessInfo.processInfo.isLowPowerModeEnabled && (prefs.object(forKey: "deferLow") as? Bool ?? true)),
               Date().timeIntervalSince(prefs.object(forKey: "lastRefresh") as? Date ?? .distantPast) >= Double(prefs.object(forKey: "hours") as? Int ?? 6) * 3600
         else { return }
-        prefs.set(Date(), forKey: "lastRefresh")
+        lastAutoRefreshAttempt = Date()
         run { try await self.reload() }
     }
 
     func pullToRefresh() async {
-        guard inactive, !busy, !loginActive, library.source != nil else { return }
+        guard inactive, !busy, !loginActive, !vpnBusy, library.source != nil else { return }
         busy = true
         defer { busy = false }
         do { try await reload() }
@@ -714,15 +726,17 @@ struct LibraryState: Codable {
             root = try await ApiClient.shared.getProfile(token: jwt)
             activeJWT = jwt
         } catch ApiError.expired {
-            if let renewed = try? await renewFirebaseSessionToken() {
+            do {
+                guard let renewed = try await renewFirebaseSessionToken() else { throw ApiError.expired }
                 root = try await ApiClient.shared.getProfile(token: renewed)
                 activeJWT = renewed
-            } else {
+            } catch ApiError.expired {
                 clearSessionState(removeOfficialProfiles: false)
                 throw ApiError.expired
             }
         }
 
+        try Task.checkCancellation()
         try Vault.save("jwt", Data(activeJWT.utf8))
         signedIn = true
         let user = root["user"] as? [String: Any]
@@ -746,8 +760,9 @@ struct LibraryState: Codable {
         do { try await loadDevices(activeJWT) }
         catch { partialError = error }
 
+        guard Vault.token == activeJWT else { throw ApiError.stale }
         let shouldUpdate = UserDefaults.standard.object(forKey: "autoUpdate") as? Bool ?? true
-        if inactive,
+        if inactive, !vpnBusy,
            (restore || (library.removedLocally != true && (library.servers.isEmpty || shouldUpdate))),
            let link = subscription?["subscription_url"] as? String,
            link.hasPrefix("https://"),
@@ -759,6 +774,7 @@ struct LibraryState: Codable {
 
     func loadDevices(_ jwt: String) async throws {
         let response = try await ApiClient.shared.getDevices(token: jwt)
+        guard Vault.token == jwt else { throw ApiError.stale }
         deviceLimit = response["limit"] as? Int
         deviceCount = response["used"] as? Int
         devices = (response["devices"] as? [[String: Any]] ?? []).compactMap {

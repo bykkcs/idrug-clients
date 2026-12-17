@@ -21,11 +21,27 @@ struct SmartSnapshot: Sendable {
         guard Self.identifier(incoming) == digest else { throw Failure.corrupt }
         let file = try location(digest)
         if let existingSize = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-           existingSize == incoming.count {
+           existingSize == incoming.count, matches(file, digest: digest) {
             return incoming
         }
         _ = try publish(incoming, expected: digest)
         return incoming
+    }
+
+    // A same-size damaged file must be repaired before a system restart.
+    // Hash in chunks so the extension never needs a second full launch buffer.
+    private func matches(_ file: URL, digest: Data) -> Bool {
+        do {
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            var hash = SHA256()
+            while let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                hash.update(data: chunk)
+            }
+            return Data(hash.finalize()) == digest
+        } catch {
+            return false
+        }
     }
 
     private func location(_ digest: Data) throws -> URL {

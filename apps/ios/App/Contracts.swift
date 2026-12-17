@@ -57,6 +57,17 @@ struct Usage: Codable, Sendable {
         total = values["total"].flatMap { $0 > 0 ? $0 : nil }
         until = values["expire"].flatMap { $0 > 0 ? Date(timeIntervalSince1970:Double($0)) : nil }
     }
+
+    nonisolated static func formatBytes<T: BinaryInteger>(_ value: T) -> String {
+        let units = ["Б", "КБ", "МБ", "ГБ", "ТБ"]
+        var n = Double(UInt64(clamping: value))
+        var idx = 0
+        while n >= 1024 && idx + 1 < units.count {
+            n /= 1024
+            idx += 1
+        }
+        return idx == 0 ? "\(Int(n)) Б" : String(format: "%.1f %@", n, units[idx])
+    }
 }
 
 enum SubscriptionIdentity {

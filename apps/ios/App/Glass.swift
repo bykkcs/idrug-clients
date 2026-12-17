@@ -284,18 +284,7 @@ struct ContentBadgePill: View {
     func update(_ next: [UInt64]) {
         guard bytes != next else { return }
         bytes = next
-        labels = next.count == 2 ? next.map(Self.formatBytes) : []
-    }
-
-    nonisolated static func formatBytes(_ value: UInt64) -> String {
-        let units = ["Б", "КБ", "МБ", "ГБ", "ТБ"]
-        var n = Double(value)
-        var idx = 0
-        while n >= 1024 && idx + 1 < units.count {
-            n /= 1024
-            idx += 1
-        }
-        return idx == 0 ? "\(Int(n)) Б" : String(format: "%.1f %@", n, units[idx])
+        labels = next.count == 2 ? next.map(Usage.formatBytes) : []
     }
 }
 

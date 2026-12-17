@@ -30,6 +30,16 @@ final class ContractsTests: XCTestCase {
         XCTAssertNotEqual(headers("example.com",true)["X-Hwid"],headers("other.example.com",true)["X-Hwid"])
         XCTAssertEqual(headers("example.com/a",true)["X-Hwid"],headers("example.com/b",true)["X-Hwid"])
     }
+    func testSubscriptionAndTunnelByteCounts() {
+        let usage = Usage("upload=512; download=512; total=1048576")
+        XCTAssertEqual(usage.used.map(Usage.formatBytes), "1.0 КБ")
+        XCTAssertEqual(usage.total.map(Usage.formatBytes), "1.0 МБ")
+        let counters: [UInt64] = [0, 1024, 1048576]
+        XCTAssertEqual(counters.map(Usage.formatBytes), ["0 Б", "1.0 КБ", "1.0 МБ"])
+        XCTAssertEqual(Usage.formatBytes(Int64.min), "0 Б")
+        XCTAssertTrue(Usage.formatBytes(UInt64.max).hasSuffix(" ТБ"))
+    }
+
     func testUsage() {
         let usage = Usage("upload=23; download=57; total=100; expire=1924992000")
         XCTAssertEqual(usage.used,80)

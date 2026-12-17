@@ -527,7 +527,7 @@ extension Root {
                             .foregroundStyle(.secondary)
                     }
                     if let used = usage?.used {
-                        Text(SessionTraffic.formatBytes(used) + (usage?.total.map { " из " + SessionTraffic.formatBytes($0) } ?? " · без лимита"))
+                        Text(Usage.formatBytes(used) + (usage?.total.map { " из " + Usage.formatBytes($0) } ?? " · без лимита"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         if let total = usage?.total, total > 0 {

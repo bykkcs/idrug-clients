@@ -63,9 +63,18 @@ struct LibraryState: Codable {
     @Published private(set) var geoFailure: String?
     private var lastGeoAttempt = Date.distantPast
     private var lastLoggedMemory = Date.distantPast
+    private var connectStartedAt: Date?
+    private var wasConnecting = false
+
+    private nonisolated static func coreLastError() -> String {
+        var buf = [UInt8](repeating: 0, count: 1024)
+        let n = buf.withUnsafeMutableBytes { DrugLastError($0.baseAddress, Int32($0.count)) }
+        guard n > 0 else { return "" }
+        return String(decoding: buf.prefix(Int(n)), as: UTF8.self)
+    }
 
     func record(_ event: String) {
-        journal = Array((journal + [Date().formatted(date: .numeric, time: .standard) + "  " + event]).suffix(60))
+        journal = Array((journal + [Date().formatted(date: .numeric, time: .standard) + "  " + event]).suffix(120))
         UserDefaults.standard.set(journal, forKey: "vpn.events")
     }
 
@@ -74,8 +83,44 @@ struct LibraryState: Codable {
     var diagnosticsReport: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
-        let header = "iDrug Connections iOS \(version) (\(build)) · Xray 26.10.21 · AmneziaWG 3.1.20260814 · \(label) · \(ProcessInfo.processInfo.operatingSystemVersionString)"
-        return ([header] + journal + ["PacketTunnel · UTC"] + tunnelEvents).joined(separator: "\n")
+        let dns = UserDefaults.standard.string(forKey: "dns") ?? "1.1.1.1"
+        let killSwitch = UserDefaults.standard.bool(forKey: "killSwitch")
+        let profileLine: String
+        if let s = current {
+            profileLine = "Профиль: \(s.name) · \(s.kind) · smart=\(s.isSmart ? "да" : "нет") · wire=\(s.wire ? "да" : "нет")"
+        } else {
+            profileLine = "Профиль: не выбран"
+        }
+        let geoLine: String
+        if let snap = SmartGeo.cached() {
+            let when = geoDate?.formatted(date: .numeric, time: .shortened) ?? "?"
+            geoLine = "SmartGeo: API кэш (\(snap.count) правил, \(when))"
+        } else {
+            let bundled = Server.fallbackResources.values.reduce(0) { t, g in t + g.values.reduce(0) { $0 + $1.count } }
+            geoLine = "SmartGeo: встроенная база (\(bundled) правил)"
+        }
+        var lines = [
+            "iDrug Connections iOS \(version) (\(build)) · Xray 26.10.21 · AmneziaWG 3.1.20260814",
+            "Статус: \(label) · ОС: \(ProcessInfo.processInfo.operatingSystemVersionString)",
+            profileLine,
+            "DNS: \(dns) · KillSwitch: \(killSwitch ? "вкл" : "выкл") · \(geoLine)"
+        ]
+        if let mem = memorySample {
+            lines.append("Память PacketTunnel: \(mem)")
+        }
+        lines.append("=== Журнал приложения ===")
+        if journal.isEmpty {
+            lines.append("(пусто)")
+        } else {
+            lines.append(contentsOf: journal)
+        }
+        lines.append("=== PacketTunnel & Core (UTC) ===")
+        if tunnelEvents.isEmpty {
+            lines.append("(нет данных — подключите VPN и нажмите «Обновить»)")
+        } else {
+            lines.append(contentsOf: tunnelEvents)
+        }
+        return lines.joined(separator: "\n")
     }
 
     private var journalRequest = 0
@@ -90,10 +135,12 @@ struct LibraryState: Codable {
                 Task { @MainActor in
                     guard let self, self.journalRequest == request else { return }
                     if let events { self.tunnelEvents = events }
-                    else { self.record("PacketTunnel · журнал недоступен") }
+                    else if !self.inactive { self.record("PacketTunnel · журнал недоступен") }
                 }
             }
-        } catch { record("PacketTunnel · запрос журнала не отправлен") }
+        } catch {
+            if !inactive { record("PacketTunnel · запрос журнала не отправлен") }
+        }
     }
 
     func clearJournal() {
@@ -130,14 +177,32 @@ struct LibraryState: Codable {
         }
     }
 
-    private func readDisconnectError() {
+    private func readDisconnectError(droppedDuringConnect: Bool, elapsedMs: Int?) {
         manager?.connection.fetchLastDisconnectError { [weak self] error in
-            guard let error else { return }
-            let code = (error as NSError).code
-            let domain = (error as NSError).domain
-            let category = ["NEVPNErrorDomain", "NEVPNConnectionErrorDomain", "NSPOSIXErrorDomain", "iDrug.Smart", "iDrug.Core"].contains(domain) ? domain : "NetworkExtension"
             Task { @MainActor in
-                self?.record("Последняя ошибка iOS · \(category) · \(code)")
+                guard let self else { return }
+                let timing = elapsedMs.map { " через \($0) мс" } ?? ""
+                guard let error else {
+                    if droppedDuringConnect {
+                        self.record("Сброс подключения\(timing) без ошибки провайдера (возможно Jetsam / краш PacketTunnel)")
+                    }
+                    return
+                }
+                let ns = error as NSError
+                let cleanDesc = ns.localizedDescription
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                var parts = ["Последняя ошибка iOS\(timing) · \(ns.domain) (\(ns.code))"]
+                if !cleanDesc.isEmpty {
+                    parts.append(cleanDesc)
+                }
+                if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+                    let uDesc = underlying.localizedDescription
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    parts.append("cause=\(underlying.domain)(\(underlying.code)) \(uDesc)")
+                }
+                self.record(parts.joined(separator: " · "))
             }
         }
     }
@@ -203,11 +268,30 @@ struct LibraryState: Codable {
     }
 
     func sync() {
+        let prev = status
         let next = manager?.connection.status ?? .invalid
-        if status != next {
+        if prev != next {
             status = next
-            record(label)
-            if next == .disconnected { readDisconnectError() }
+            if next == .connecting || next == .reasserting {
+                wasConnecting = true
+                if connectStartedAt == nil { connectStartedAt = Date() }
+                record(label)
+            } else if next == .connected {
+                let timing = connectStartedAt.map { " за \(Int(Date().timeIntervalSince($0) * 1000)) мс" } ?? ""
+                wasConnecting = false
+                connectStartedAt = nil
+                record(label + timing)
+                refreshTunnelJournal()
+            } else if next == .disconnected {
+                let dropped = wasConnecting || prev == .connecting || prev == .reasserting
+                let elapsed = connectStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) }
+                wasConnecting = false
+                connectStartedAt = nil
+                record(label)
+                readDisconnectError(droppedDuringConnect: dropped, elapsedMs: elapsed)
+            } else {
+                record(label)
+            }
         }
         let date = manager?.connection.connectedDate
         if started != date { started = date }
@@ -257,13 +341,19 @@ struct LibraryState: Codable {
         Task {
             defer { vpnBusy = false }
             do { try await action() }
-            catch let e as ApiError { record("Ошибка подготовки или запуска VPN"); warning = e.localizedDescription }
-            catch let e as SubscriptionError { record("Ошибка разбора профиля"); warning = e.localizedDescription }
+            catch let e as ApiError {
+                record("Ошибка VPN: \(e.localizedDescription)")
+                warning = e.localizedDescription
+            }
+            catch let e as SubscriptionError {
+                record("Ошибка профиля: \(e.localizedDescription)")
+                warning = e.localizedDescription
+            }
             catch {
                 let e = error as NSError
-                let message = "Ошибка VPN · \(e.domain) · \(e.code)"
-                record(message)
-                warning = message
+                let desc = e.localizedDescription.replacingOccurrences(of: "\n", with: " ")
+                record("Ошибка VPN · \(e.domain) (\(e.code)): \(desc)")
+                warning = "Ошибка VPN · \(e.domain) · \(e.code)"
             }
         }
     }
@@ -295,13 +385,14 @@ struct LibraryState: Codable {
         let resources = library.resources
         let routing = SitePolicy.preferences
         let useGeo = current.isSmart && (library.official || resources.isEmpty)
-        record(current.isSmart ? "Подготовка Smart" : "Подготовка Direct")
+        record("\(current.isSmart ? "Подготовка Smart" : "Подготовка Direct") · \(current.name) (\(current.kind))")
         lastLoggedMemory = .distantPast
-        let (prepared, updated) = try await Task.detached(priority: .userInitiated) {
-            func prepare(_ tables: ResourceTable) throws -> Data {
+        let (prepared, updated, stats, fallbackNote) = try await Task.detached(priority: .userInitiated) {
+            func prepare(_ tables: ResourceTable) throws -> (Data, String) {
                 if current.wire || !current.isSmart {
                     let payload = try current.preparedConfig(dns: dns, resources: tables, policy: routing)
-                    return try (payload as NSData).compressed(using: .lzfse) as Data
+                    let compressed = try (payload as NSData).compressed(using: .lzfse) as Data
+                    return (compressed, "cfg=\(payload.count / 1024)КиБ · lzfse=\(compressed.count / 1024)КиБ")
                 }
                 let (cfgData, resData) = try current.preparedCompactPackage(dns: dns, resources: tables, policy: routing)
                 guard let cfgLen = Int32(exactly: cfgData.count),
@@ -313,22 +404,40 @@ struct LibraryState: Codable {
                     }
                 }
                 guard let ptr, count > 0 else {
-                    throw ApiError.networkError("Не удалось собрать Smart. Обновите подписку.")
+                    let detail = Self.coreLastError()
+                    let message = detail.isEmpty
+                        ? "Не удалось собрать Smart. Обновите подписку."
+                        : "Ошибка сборки Smart: \(detail)"
+                    throw ApiError.networkError(message)
                 }
                 let binary = Data(bytesNoCopy: ptr, count: Int(count), deallocator: .free)
-                return try (binary as NSData).compressed(using: .lzfse) as Data
+                let compressed = try (binary as NSData).compressed(using: .lzfse) as Data
+                let info = "cfg=\(cfgData.count / 1024)КиБ · res=\(resData.count / 1024)КиБ · pkg=\(binary.count / 1024)КиБ · lzfse=\(compressed.count / 1024)КиБ"
+                return (compressed, info)
             }
+            var note: String?
             if useGeo, let cached = SmartGeo.cached() {
                 var merged = resources
                 for (kind, groups) in cached.table {
                     merged[kind, default: [:]].merge(groups) { _, fresh in fresh }
                 }
-                if let result = try? prepare(merged) { return (result, true) }
+                do {
+                    let (result, info) = try prepare(merged)
+                    return (result, true, info, nil as String?)
+                } catch {
+                    note = error.localizedDescription
+                }
             }
-            return (try prepare(resources), false)
+            let (result, info) = try prepare(resources)
+            return (result, false, info, note)
         }.value
+        if let fallbackNote {
+            record("Smart API кэш пропущен: \(fallbackNote)")
+        }
         if current.isSmart {
-            record("Smart · \(updated ? "API" : "база приложения или подписки") · \(prepared.count / 1024) КиБ")
+            record("Smart · \(updated ? "API" : "база") · \(stats)")
+        } else {
+            record("Direct · \(stats)")
         }
         guard current.id == library.selected else { throw ApiError.invalidInput }
 
@@ -364,6 +473,8 @@ struct LibraryState: Codable {
 
         // Only the identifier persists in system preferences. PacketTunnel owns its cached profile.
         record("Запуск PacketTunnel #\(attempt)")
+        connectStartedAt = Date()
+        wasConnecting = true
         if snapshot != nil {
             guard let session = m.connection as? NETunnelProviderSession else { throw ApiError.invalidInput }
             try session.startTunnel(options: ["smartLzfse": prepared as NSData])

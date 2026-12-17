@@ -80,6 +80,7 @@ mkdir -p mobile mobilejson
 cp "$root/Core/mobilejson.go" mobilejson/
 cp "$root/Core/geotables.go" mobilejson/
 cp "$root/Core/bridge.go" mobile/main.go
+cp "$root/Core/diag.go" mobile/diag.go
 cp "$root/Core/awg.go" mobile/awg.go
 go get github.com/amnezia-vpn/amneziawg-go/v3/device@v3.1.20260814
 export GOOS=ios GOARCH=arm64 CGO_ENABLED=1

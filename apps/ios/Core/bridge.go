@@ -6,8 +6,12 @@ package main
 import "C"
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -75,7 +79,9 @@ func updatePhysicalGate() {
 
 //export DrugCompilePackage
 func DrugCompilePackage(cfg unsafe.Pointer, cn C.int, res unsafe.Pointer, rn C.int, size *C.int) unsafe.Pointer {
+	clearLastError()
 	if cfg == nil || cn <= 0 || res == nil || rn <= 0 || size == nil {
+		setLastErrorText("invalid compile package arguments")
 		return nil
 	}
 	defer debug.FreeOSMemory()
@@ -83,7 +89,13 @@ func DrugCompilePackage(cfg unsafe.Pointer, cn C.int, res unsafe.Pointer, rn C.i
 		unsafe.Slice((*byte)(cfg), int(cn)),
 		unsafe.Slice((*byte)(res), int(rn)),
 	)
-	if err != nil || len(payload) == 0 || len(payload) > 16<<20 {
+	if err != nil {
+		setLastError(err)
+		appendDiag("compilePackage failed: " + err.Error())
+		return nil
+	}
+	if len(payload) == 0 || len(payload) > 16<<20 {
+		setLastErrorText(fmt.Sprintf("compiled package size out of range: %d", len(payload)))
 		return nil
 	}
 	*size = C.int(len(payload))
@@ -92,31 +104,63 @@ func DrugCompilePackage(cfg unsafe.Pointer, cn C.int, res unsafe.Pointer, rn C.i
 
 //export DrugCompile
 func DrugCompile(data unsafe.Pointer, n C.int, size *C.int) unsafe.Pointer {
+	clearLastError()
 	if data == nil || n <= 0 || size == nil {
+		setLastErrorText("invalid compile arguments")
 		return nil
 	}
 	defer debug.FreeOSMemory()
 	payload, err := mobilejson.Compile(unsafe.Slice((*byte)(data), int(n)))
-	if err != nil || len(payload) == 0 || len(payload) > 32<<20 {
+	if err != nil {
+		setLastError(err)
+		appendDiag("compile failed: " + err.Error())
+		return nil
+	}
+	if len(payload) == 0 || len(payload) > 32<<20 {
+		setLastErrorText(fmt.Sprintf("compiled config size out of range: %d", len(payload)))
 		return nil
 	}
 	*size = C.int(len(payload))
 	return C.CBytes(payload)
 }
 
+func payloadFormatTag(raw []byte) string {
+	switch {
+	case bytes.HasPrefix(raw, []byte("iDrugPkg1\x00")):
+		return "pkg"
+	case bytes.HasPrefix(raw, []byte("iDrugPB1\x00")):
+		return "pb"
+	default:
+		return "json"
+	}
+}
+
 //export DrugStart
 func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
+	clearLastError()
 	if n <= 0 || data == nil {
+		setLastError(errors.New("empty launch payload"))
+		appendDiag("start failed: empty launch payload")
 		return -1
 	}
 	// Swift pins Data until DrugStart returns. Both decoders consume it synchronously.
 	raw := unsafe.Slice((*byte)(data), int(n))
+	rawLen := len(raw)
+	kind := "wire"
+	if isWire == 0 {
+		kind = payloadFormatTag(raw)
+	}
 	gen := startGen.Add(1)
 	var pw *preparedWire
 	if isWire != 0 {
-		var status int
-		pw, status = prepareWire(raw)
-		if status <= 0 || pw == nil {
+		var err error
+		pw, err = prepareWire(raw)
+		if err != nil || pw == nil {
+			if err == nil {
+				err = errors.New("wire config preparation failed")
+			}
+			setLastError(err)
+			appendDiag("wire prepare failed: " + err.Error())
 			return -2
 		}
 	}
@@ -124,22 +168,32 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 	mu.Lock()
 	defer mu.Unlock()
 	if startGen.Load() != gen || instance != nil || wire != nil {
+		setLastError(errors.New("tunnel already active or start cancelled"))
+		appendDiag("start aborted: already active or superseded")
 		return -1
 	}
 	updatePhysicalGate()
 
 	if pw != nil {
-		code := startPreparedWire(pw)
+		err := startPreparedWire(pw)
 		raw = nil
-		if code < 0 {
+		if err != nil {
+			setLastError(err)
+			appendDiag("wire start failed: " + err.Error())
 			return -2
 		}
+		appendDiag(fmt.Sprintf("wire started (mtu=%d)", pw.mtu))
 		return 0
 	}
 
 	x, err := mobilejson.Start(raw)
 	raw = nil
 	if err != nil || tun.Active.Load() == nil {
+		if err == nil {
+			err = errors.New("tun inbound did not activate")
+		}
+		setLastError(err)
+		appendDiag(fmt.Sprintf("xray start failed (%s %dKiB): %v", kind, rawLen/1024, err))
 		idrugpath.Physical.Set(false)
 		if p := tun.Active.Load(); p != nil {
 			_ = p.Close()
@@ -155,6 +209,10 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 	}
 	instance = x
 	debug.FreeOSMemory()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	appendDiag(fmt.Sprintf("xray started (%s %dKiB heap=%.1fMiB inuse=%.1fMiB g=%d)",
+		kind, rawLen/1024, float64(ms.HeapAlloc)/1048576, float64(ms.HeapInuse)/1048576, runtime.NumGoroutine()))
 	return 0
 }
 
@@ -187,12 +245,18 @@ func DrugStop() {
 	}
 	mobilejson.ClearCompactGeo()
 	debug.FreeOSMemory()
+	appendDiag("stopped")
 }
 
 //export DrugNetworkChanged
 func DrugNetworkChanged(available C.int) {
 	isUp := available != 0
 	netAvailable.Store(isUp)
+	if isUp {
+		appendDiag("net up")
+	} else {
+		appendDiag("net down")
+	}
 	// Pulse false -> true on path switch so stale probes cancel and fresh route probes trigger.
 	idrugpath.Physical.Set(false)
 	if isUp && !devSleeping.Load() {
@@ -214,6 +278,11 @@ func DrugNetworkChanged(available C.int) {
 func DrugSetSleep(sleeping C.int) {
 	asleep := sleeping != 0
 	devSleeping.Store(asleep)
+	if asleep {
+		appendDiag("sleep")
+	} else {
+		appendDiag("wake")
+	}
 	updatePhysicalGate()
 	if !asleep && netAvailable.Load() {
 		mu.Lock()
@@ -329,14 +398,60 @@ func main() {}
 
 //export DrugGeoTables
 func DrugGeoTables(ip unsafe.Pointer, ni C.int, site unsafe.Pointer, ns C.int, size *C.int) unsafe.Pointer {
+	clearLastError()
 	if ip == nil || site == nil || size == nil || ni <= 0 || ns <= 0 {
+		setLastErrorText("invalid geo tables arguments")
 		return nil
 	}
 	defer debug.FreeOSMemory()
 	data, err := mobilejson.GeoTables(unsafe.Slice((*byte)(ip), int(ni)), unsafe.Slice((*byte)(site), int(ns)))
-	if err != nil || len(data) > 12<<20 {
+	if err != nil {
+		setLastError(err)
+		return nil
+	}
+	if len(data) > 12<<20 {
+		setLastErrorText(fmt.Sprintf("geo tables size out of range: %d", len(data)))
 		return nil
 	}
 	*size = C.int(len(data))
 	return C.CBytes(data)
+}
+
+//export DrugLastError
+func DrugLastError(buf unsafe.Pointer, capBytes C.int) C.int {
+	if buf == nil || capBytes <= 0 {
+		return 0
+	}
+	s := getLastError()
+	if len(s) == 0 {
+		return 0
+	}
+	dst := unsafe.Slice((*byte)(buf), int(capBytes))
+	return C.int(copy(dst, s))
+}
+
+//export DrugRecentLogs
+func DrugRecentLogs(buf unsafe.Pointer, capBytes C.int) C.int {
+	if buf == nil || capBytes <= 0 {
+		return 0
+	}
+	s := recentDiagText()
+	if len(s) == 0 {
+		return 0
+	}
+	dst := unsafe.Slice((*byte)(buf), int(capBytes))
+	if len(s) <= len(dst) {
+		return C.int(copy(dst, s))
+	}
+	tail := s[len(s)-len(dst):]
+	if nl := strings.IndexByte(tail, '\n'); nl >= 0 && nl+1 < len(tail) {
+		tail = tail[nl+1:]
+	}
+	return C.int(copy(dst, tail))
+}
+
+//export DrugClearLogs
+func DrugClearLogs() {
+	clearDiag()
+	clearLastError()
 }

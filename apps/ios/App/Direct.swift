@@ -178,6 +178,8 @@ extension Server {
         else { throw SubscriptionError.invalid }
 
         Self.clampMobileObservatory(&doc)
+        // Capture Xray warnings & errors into the bounded in-memory ring buffer without access-log spam.
+        doc["log"] = ["loglevel": "warning", "access": "none"] as ObjectMap
 
         var routing = doc["routing"] as? ObjectMap ?? [:]
         var rules = routing["rules"] as? [ObjectMap] ?? []

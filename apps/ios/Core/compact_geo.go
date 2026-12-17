@@ -40,6 +40,17 @@ type CompactGeo struct {
 
 var ActiveCompactGeo atomic.Pointer[CompactGeo]
 
+func lookupCompactIP(geo *CompactGeo, code string) *CompactIPSet {
+	c := strings.ToLower(code)
+	if set := geo.IPs[c]; set != nil {
+		return set
+	}
+	if c == "ru" {
+		return geo.IPs["ru-country"]
+	}
+	return nil
+}
+
 func hasCompactGeo(file, code string) bool {
 	geo := ActiveCompactGeo.Load()
 	if geo == nil {
@@ -49,7 +60,7 @@ func hasCompactGeo(file, code string) bool {
 	if strings.Contains(strings.ToLower(file), "site") {
 		return geo.Domains[c] != nil
 	}
-	return geo.IPs[c] != nil
+	return lookupCompactIP(geo, c) != nil
 }
 
 func fnv64aLower(s string) uint64 {
@@ -760,7 +771,7 @@ func tryBuildCompactIPMatcher(rules []*IPRule) (IPMatcher, bool) {
 			if v.Geoip.ReverseMatch {
 				return nil, false
 			}
-			if geo.IPs[strings.ToLower(v.Geoip.Code)] != nil {
+			if lookupCompactIP(geo, v.Geoip.Code) != nil {
 				usesGeo = true
 			} else {
 				return nil, false
@@ -780,7 +791,7 @@ func tryBuildCompactIPMatcher(rules []*IPRule) (IPMatcher, bool) {
 	for _, r := range rules {
 		switch v := r.Value.(type) {
 		case *IPRule_Geoip:
-			if set := geo.IPs[strings.ToLower(v.Geoip.Code)]; set != nil {
+			if set := lookupCompactIP(geo, v.Geoip.Code); set != nil {
 				sets = append(sets, set)
 			}
 		case *IPRule_Custom:

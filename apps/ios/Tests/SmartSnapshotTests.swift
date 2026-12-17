@@ -51,6 +51,8 @@ final class TunnelJournalTests: XCTestCase {
         XCTAssertEqual(lines.count, TunnelJournal.capacity)
         XCTAssertTrue(lines.first?.contains("#2 coreStart 2 KiB") == true)
         XCTAssertTrue(lines.last?.contains("#99 coreFailed 3 KiB code=-2") == true)
+        try reopened.append(.coreFailed, attempt: 100, memory: 4096, code: -2, note: "bad\nconfig")
+        XCTAssertTrue(reopened.lines().last?.contains("#100 coreFailed 4 KiB code=-2 · bad config") == true)
         try reopened.clear()
         XCTAssertTrue(journal.lines().isEmpty)
     }

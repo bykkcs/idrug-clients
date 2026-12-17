@@ -1,6 +1,7 @@
 import NetworkExtension
 import SafariServices
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct LoginBrowser: UIViewControllerRepresentable {
@@ -477,23 +478,7 @@ struct Root: View {
 
             Section("Помощь и диагностика") {
                 NavigationLink {
-                    List {
-                        if client.journal.isEmpty && client.tunnelEvents.isEmpty {
-                            Text("Событий пока нет")
-                        } else {
-                            ForEach(Array(client.journal.enumerated().reversed()), id: \.offset) { entry in
-                                Text(entry.element).font(.caption.monospaced()).textSelection(.enabled)
-                            }
-                            if !client.tunnelEvents.isEmpty {
-                                Section("PacketTunnel · UTC") {
-                                    ForEach(Array(client.tunnelEvents.enumerated().reversed()), id: \.offset) { entry in
-                                        Text(entry.element).font(.caption.monospaced()).textSelection(.enabled)
-                                    }
-                                }
-                            }
-                            Button("Очистить журнал", role: .destructive) { client.clearJournal() }
-                        }
-                    }.navigationTitle("Журнал VPN").onAppear { client.refreshTunnelJournal() }
+                    TunnelLogView(client: client)
                 } label: {
                     SettingsLabel(title: "Журнал VPN", symbol: "list.bullet.rectangle", color: .drugLeaf)
                 }
@@ -555,6 +540,98 @@ struct Root: View {
         case "8.8.8.8", "8.8.4.4": "Google"
         case "9.9.9.9": "Quad9"
         default: "Свой"
+        }
+    }
+}
+
+struct TunnelLogView: View {
+    @ObservedObject var client: Client
+    @State private var copied = false
+
+    var body: some View {
+        List {
+            Section {
+                Button {
+                    UIPasteboard.general.string = client.diagnosticsReport
+                    copied = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(2))
+                        copied = false
+                    }
+                } label: {
+                    Label(
+                        copied ? "Скопировано в буфер" : "Скопировать весь отчёт",
+                        systemImage: copied ? "checkmark.circle.fill" : "doc.on.doc"
+                    )
+                }
+                ShareLink(item: client.diagnosticsReport) {
+                    Label("Поделиться файлом / текстом", systemImage: "square.and.arrow.up")
+                }
+                Button {
+                    client.refreshTunnelJournal()
+                    if client.status == .connected {
+                        client.poll(diagnostics: true)
+                    }
+                } label: {
+                    Label("Обновить логи ядра", systemImage: "arrow.clockwise")
+                }
+            } footer: {
+                Text("Отчёт содержит только этапы запуска, ошибки ядра и память. Ключи, пароли и токены в журнал не попадают.")
+            }
+
+            if client.journal.isEmpty && client.tunnelEvents.isEmpty {
+                Section {
+                    Text("Событий пока нет").foregroundStyle(.secondary)
+                }
+            } else {
+                if !client.journal.isEmpty {
+                    Section("Журнал приложения") {
+                        ForEach(Array(client.journal.enumerated().reversed()), id: \.offset) { entry in
+                            Text(entry.element)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                Section {
+                    if client.tunnelEvents.isEmpty {
+                        Text("События PacketTunnel и Xray подтягиваются при активном подключении. Ошибки неудачного запуска уже записаны в «Журнал приложения» выше.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(client.tunnelEvents.enumerated().reversed()), id: \.offset) { entry in
+                            Text(entry.element)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        }
+                    }
+                } header: {
+                    Text("PacketTunnel и ядро · UTC")
+                }
+                Section {
+                    Button("Очистить журнал", role: .destructive) {
+                        client.clearJournal()
+                    }
+                }
+            }
+        }
+        .navigationTitle("Журнал VPN")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    client.refreshTunnelJournal()
+                    if client.status == .connected { client.poll(diagnostics: true) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .accessibilityLabel("Обновить логи")
+            }
+        }
+        .onAppear {
+            client.refreshTunnelJournal()
+            if client.status == .connected {
+                client.poll(diagnostics: true)
+            }
         }
     }
 }

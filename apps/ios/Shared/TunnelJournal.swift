@@ -10,7 +10,7 @@ struct TunnelJournal: Sendable {
     }
     let file: URL
     private static let lock = NSLock()
-    static let capacity = 40
+    static let capacity = 60
 
     #if os(iOS)
     static var local: Self {
@@ -20,17 +20,33 @@ struct TunnelJournal: Sendable {
 
     func lines() -> [String] {
         guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              size <= 16384, let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+              size <= 32768, let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
         return text.split(separator: "\n").suffix(Self.capacity).map(String.init)
     }
 
-    func append(_ stage: Stage, attempt: Int, memory: UInt64, code: Int? = nil) throws {
+    func append(_ stage: Stage, attempt: Int, memory: UInt64, code: Int? = nil, note: String? = nil) throws {
         Self.lock.lock()
         defer { Self.lock.unlock() }
         var events = lines()
         let timestamp = Date().formatted(.iso8601.time(includingFractionalSeconds: true))
         let detail = code.map { " code=\($0)" } ?? ""
-        events.append("\(timestamp) #\(attempt) \(stage.rawValue) \(memory / 1024) KiB\(detail)")
+        let extra: String
+        if let rawNote = note {
+            let clean = rawNote
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if clean.isEmpty {
+                extra = ""
+            } else if clean.count > 240 {
+                extra = " · " + clean.prefix(237) + "..."
+            } else {
+                extra = " · " + clean
+            }
+        } else {
+            extra = ""
+        }
+        events.append("\(timestamp) #\(attempt) \(stage.rawValue) \(memory / 1024) KiB\(detail)\(extra)")
         let data = Data(events.suffix(Self.capacity).joined(separator: "\n").utf8)
         #if os(iOS)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)

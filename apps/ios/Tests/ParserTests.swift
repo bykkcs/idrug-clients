@@ -78,6 +78,17 @@ final class CoreTests: XCTestCase {
             }
             wait(for: [read], timeout: 4)
         }
+        // Exercise DrugLastError & DrugRecentLogs on invalid config.
+        let broken = Data("{bad json".utf8)
+        XCTAssertEqual(broken.withUnsafeBytes { DrugStart($0.baseAddress, Int32($0.count), 0) }, -2)
+        var errBuf = [UInt8](repeating: 0, count: 512)
+        let errLen = errBuf.withUnsafeMutableBytes { DrugLastError($0.baseAddress, Int32($0.count)) }
+        XCTAssertGreaterThan(errLen, 0)
+        var logBuf = [UInt8](repeating: 0, count: 4096)
+        let logLen = logBuf.withUnsafeMutableBytes { DrugRecentLogs($0.baseAddress, Int32($0.count)) }
+        XCTAssertGreaterThan(logLen, 0)
+        DrugClearLogs()
+        XCTAssertEqual(logBuf.withUnsafeMutableBytes { DrugRecentLogs($0.baseAddress, Int32($0.count)) }, 0)
     }
     #endif
 

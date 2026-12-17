@@ -25,6 +25,7 @@ case "${1:-all}" in
     mkdir -p build/Payload dist
     ditto build/Derived/Build/Products/Release-iphoneos/iDrug.app build/Payload/iDrug.app
     app=build/Payload/iDrug.app
+    test -s "$app/Routing.json"
     ext=$app/PlugIns/PacketTunnel.appex
     live=$app/PlugIns/LiveVPN.appex
     test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$live/Info.plist")" = com.apple.widgetkit-extension

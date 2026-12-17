@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -111,13 +113,16 @@ func resolveEndpoint(ctx context.Context, raw string) (string, error) {
 }
 
 // prepareWire parses and resolves WireGuard endpoints outside mu.Lock so DrugStop never blocks on DNS.
-func prepareWire(raw []byte) (*preparedWire, int) {
+func prepareWire(raw []byte) (*preparedWire, error) {
 	var c wireConfig
-	if json.Unmarshal(raw, &c) != nil || c.UAPI == "" {
-		return nil, 0
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, fmt.Errorf("wire json parse: %w", err)
+	}
+	if c.UAPI == "" {
+		return nil, errors.New("wire uapi is empty")
 	}
 	if c.MTU < 1280 || c.MTU > 1500 {
-		return nil, -1
+		return nil, fmt.Errorf("wire mtu out of range: %d", c.MTU)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	resolveMu.Lock()
@@ -143,7 +148,7 @@ func prepareWire(raw []byte) (*preparedWire, int) {
 			trimmed := strings.TrimSpace(name)
 			resolved, err := resolveEndpoint(ctx, trimmed)
 			if err != nil {
-				return nil, -1
+				return nil, fmt.Errorf("wire endpoint resolve %s: %w", trimmed, err)
 			}
 			lines[i] = "endpoint=" + resolved
 			if currentPub != "" && net.ParseIP(strings.Split(trimmed, ":")[0]) == nil {
@@ -155,7 +160,7 @@ func prepareWire(raw []byte) (*preparedWire, int) {
 		uapi:      strings.Join(lines, "\n"),
 		mtu:       c.MTU,
 		endpoints: endpoints,
-	}, 1
+	}, nil
 }
 
 func cancelPendingResolve() {
@@ -167,25 +172,35 @@ func cancelPendingResolve() {
 	resolveMu.Unlock()
 }
 
-func startPreparedWire(pw *preparedWire) int {
+func startPreparedWire(pw *preparedWire) error {
 	port, err := tun.NewTun(nil)
 	if err != nil {
-		return -1
+		return fmt.Errorf("wire tun create: %w", err)
 	}
 	p := &applePort{
 		PacketPort: port.(*tun.PacketPort),
 		events:     make(chan wg.Event, 4),
 		mtu:        pw.mtu,
 	}
-	d := device.NewDevice(p, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
-	if d.IpcSet(pw.uapi) != nil || d.Up() != nil {
+	logger := &device.Logger{
+		Verbosef: device.DiscardLogf,
+		Errorf: func(format string, args ...any) {
+			appendDiag("AWG: " + fmt.Sprintf(format, args...))
+		},
+	}
+	d := device.NewDevice(p, conn.NewDefaultBind(), logger)
+	if err := d.IpcSet(pw.uapi); err != nil {
 		d.Close()
-		return -1
+		return fmt.Errorf("wire ipcSet: %w", err)
+	}
+	if err := d.Up(); err != nil {
+		d.Close()
+		return fmt.Errorf("wire up: %w", err)
 	}
 	p.events <- wg.EventUp
 	wire = d
 	wireEndpoints = pw.endpoints
-	return 1
+	return nil
 }
 
 func rebindWire() {

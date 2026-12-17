@@ -10,6 +10,9 @@ int DrugRead(void *, int);
 int DrugReadBatch(void *, int, uint16_t *, int);
 void DrugNetworkChanged(int);
 void DrugSetSleep(int);
+int DrugLastError(void *, int);
+int DrugRecentLogs(void *, int);
+void DrugClearLogs(void);
 
 #include <mach/mach.h>
 static inline uint64_t DrugFootprint(void) {

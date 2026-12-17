@@ -19,12 +19,43 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private let journal = TunnelJournal.local
     private let attempt = OSAllocatedUnfairLock(initialState: 0)
 
-    private func trace(_ stage: TunnelJournal.Stage, code: Int? = nil) {
+    private func coreLastError() -> String {
+        var buf = [UInt8](repeating: 0, count: 1024)
+        let n = buf.withUnsafeMutableBytes { DrugLastError($0.baseAddress, Int32($0.count)) }
+        guard n > 0 else { return "" }
+        return String(decoding: buf.prefix(Int(n)), as: UTF8.self)
+    }
+
+    private func coreRecentLogs() -> [String] {
+        var buf = [UInt8](repeating: 0, count: 16384)
+        let n = buf.withUnsafeMutableBytes { DrugRecentLogs($0.baseAddress, Int32($0.count)) }
+        guard n > 0 else { return [] }
+        return String(decoding: buf.prefix(Int(n)), as: UTF8.self)
+            .split(separator: "\n")
+            .map(String.init)
+    }
+
+    private func trace(_ stage: TunnelJournal.Stage, code: Int? = nil, note: String? = nil) {
         let id = attempt.withLock { $0 }
         let memory = DrugFootprint()
-        logger.notice("#\(id) \(stage.rawValue, privacy: .public) bytes=\(memory) code=\(code ?? 0)")
-        do { try journal.append(stage, attempt: id, memory: memory, code: code) }
+        let suffix = note.map { " \($0)" } ?? ""
+        logger.notice("#\(id) \(stage.rawValue, privacy: .public) bytes=\(memory) code=\(code ?? 0)\(suffix, privacy: .public)")
+        do { try journal.append(stage, attempt: id, memory: memory, code: code, note: note) }
         catch { logger.error("PacketTunnel journal write failed") }
+    }
+
+    private func fail(
+        _ stage: TunnelJournal.Stage,
+        domain: String,
+        code: Int,
+        detail: String,
+        done: @escaping @Sendable (Error?) -> Void
+    ) {
+        let id = attempt.withLock { $0 }
+        let memKiB = DrugFootprint() / 1024
+        trace(stage, code: code, note: detail)
+        let message = "[\(stage.rawValue) #\(id) \(memKiB)KiB] \(detail)"
+        done(NSError(domain: domain, code: code, userInfo: [NSLocalizedDescriptionKey: message]))
     }
 
     private var pathMonitor: NWPathMonitor?
@@ -67,21 +98,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let launch: (data: Data, dns: String, isWire: Bool)
         do {
             guard let config = try resolveLaunchConfig(options: options) else {
-                self.trace(.invalidConfig)
-                done(NEVPNError(.configurationInvalid))
+                self.fail(.invalidConfig, domain: "iDrug.Config", code: 1, detail: "Профиль или DNS не найдены в providerConfiguration", done: done)
                 return
             }
             launch = config
         } catch SmartSnapshot.Failure.corrupt {
-            trace(.checksumFailed, code: 11)
-            done(NSError(domain: "iDrug.Smart", code: 11))
+            fail(.checksumFailed, domain: "iDrug.Smart", code: 11, detail: "Контрольная сумма Smart-пакета не совпала (SHA-256)", done: done)
             return
         } catch {
-            trace(.readFailed, code: 12)
-            done(NSError(domain: "iDrug.Smart", code: 12))
+            let ns = error as NSError
+            fail(.readFailed, domain: "iDrug.Smart", code: 12, detail: "Ошибка чтения Smart-пакета: \(ns.domain)(\(ns.code)) \(error.localizedDescription)", done: done)
             return
         }
-        trace(.loaded)
+        trace(.loaded, note: "\(launch.isWire ? "wire" : "xray") \(launch.data.count / 1024)KiB")
         try? SmartSnapshot.local.prune(keeping: saved?["smartLzfseSHA256"] as? Data)
         control.async {
             let id: Int? = self.state.withLock { s in
@@ -105,8 +134,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             var launchData: Data? = launch.data
 
             guard let size = Int32(exactly: launchData?.count ?? 0), size > 0 else {
-                self.trace(.invalidConfig)
-                done(NEVPNError(.configurationInvalid))
+                self.fail(.invalidConfig, domain: "iDrug.Config", code: 2, detail: "Пустой или слишком большой буфер запуска", done: done)
                 return
             }
             self.trace(.coreStart)
@@ -114,8 +142,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             // Drop uncompressed protobuf/JSON buffer immediately so it does not stay live alongside Xray.
             launchData = nil
             guard result == 0 else {
-                self.trace(.coreFailed, code: Int(result))
-                done(NSError(domain: "iDrug.Core", code: Int(result)))
+                let detail = self.coreLastError()
+                self.fail(.coreFailed, domain: "iDrug.Core", code: Int(result),
+                          detail: detail.isEmpty ? "DrugStart вернул код \(result)" : detail, done: done)
                 return
             }
 
@@ -150,8 +179,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 for line in uapi.split(separator: "\n") where line.hasPrefix("allowed_ip=") {
                     guard let cidr = AllowedNetwork(String(line.dropFirst("allowed_ip=".count))) else {
                         self.shutdown()
-                        self.trace(.invalidConfig)
-                        done(NEVPNError(.configurationInvalid))
+                        self.fail(.invalidConfig, domain: "iDrug.Config", code: 3, detail: "Некорректный AllowedIPs в WireGuard", done: done)
                         return
                     }
                     guard seen.insert(cidr).inserted else { continue }
@@ -173,8 +201,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 }
                 guard settings.ipv4Settings != nil || settings.ipv6Settings != nil else {
                     self.shutdown()
-                    self.trace(.invalidConfig)
-                    done(NEVPNError(.configurationInvalid))
+                    self.fail(.invalidConfig, domain: "iDrug.Config", code: 4, detail: "В WireGuard не заданы маршруты IPv4/IPv6", done: done)
                     return
                 }
                 settings.mtu = NSNumber(value: profile?["mtu"] as? Int ?? 1280)
@@ -197,9 +224,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         return
                     }
                     if let error {
+                        let ns = error as NSError
                         self.shutdown()
-                        self.trace(.settingsFailed, code: (error as NSError).code)
-                        done(error)
+                        self.fail(.settingsFailed, domain: ns.domain, code: ns.code,
+                                  detail: "setTunnelNetworkSettings: \(ns.localizedDescription)", done: done)
                         return
                     }
                     self.startPathMonitor(id: id)
@@ -316,9 +344,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         control.async {
             let shouldCancel = self.state.withLock { $0.generation == id && $0.running }
             if shouldCancel {
+                let errText = self.coreLastError()
                 self.shutdown()
-                self.trace(.outputStopped)
-                self.cancelTunnelWithError(NEVPNError(.connectionFailed))
+                self.trace(.outputStopped, note: errText.isEmpty ? "DrugReadBatch ended" : errText)
+                let msg = errText.isEmpty ? "Поток пакетов PacketTunnel завершился" : errText
+                self.cancelTunnelWithError(NSError(domain: "iDrug.Core", code: -3, userInfo: [NSLocalizedDescriptionKey: "[outputStopped] \(msg)"]))
             }
         }
     }
@@ -336,8 +366,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         if messageData == Data([2]) || messageData == Data([3]) {
             control.async {
                 do {
-                    if messageData == Data([3]) { try self.journal.clear() }
-                    completionHandler?(try JSONEncoder().encode(self.journal.lines()))
+                    if messageData == Data([3]) {
+                        try self.journal.clear()
+                        DrugClearLogs()
+                    }
+                    var lines = self.journal.lines()
+                    let coreLogs = self.coreRecentLogs()
+                    if !coreLogs.isEmpty {
+                        lines.append("--- Core (Xray/AWG) ---")
+                        lines.append(contentsOf: coreLogs)
+                    }
+                    completionHandler?(try JSONEncoder().encode(lines))
                 } catch { completionHandler?(nil) }
             }
             return

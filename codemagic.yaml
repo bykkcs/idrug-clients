@@ -1,0 +1,55 @@
+workflows:
+  ios-device-build:
+    name: iOS Device IPA (arm64 unsigned)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    cache:
+      cache_paths:
+        - $HOME/go/pkg/mod
+        - $HOME/Library/Caches/go-build
+        - $CM_BUILD_DIR/apps/ios/build/Derived/SourcePackages
+    scripts:
+      - name: Install Go 1.27.5 and XcodeGen 2.49.0
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          mkdir -p "$HOME/.local/tools"
+          curl -fsSL --retry 3 https://go.dev/dl/go1.27.5.darwin-arm64.tar.gz -o "$HOME/.local/tools/go.tgz"
+          rm -rf "$HOME/.local/tools/go"
+          tar -C "$HOME/.local/tools" -xzf "$HOME/.local/tools/go.tgz"
+          rm -f "$HOME/.local/tools/go.tgz"
+
+          curl -fsSL --retry 3 https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip -o "$HOME/.local/tools/xcodegen.zip"
+          echo "ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53  $HOME/.local/tools/xcodegen.zip" | shasum -a 256 -c -
+          rm -rf "$HOME/.local/tools/xcodegen"
+          unzip -qo "$HOME/.local/tools/xcodegen.zip" -d "$HOME/.local/tools"
+          rm -f "$HOME/.local/tools/xcodegen.zip"
+
+          "$HOME/.local/tools/go/bin/go" version
+          "$HOME/.local/tools/xcodegen/bin/xcodegen" --version
+      - name: Syntax-check Swift sources
+        script: |
+          set -euo pipefail
+          cd apps/ios
+          swiftc -frontend -parse {App,PacketTunnel,Tests,UITests,Shared,LiveVPN}/*.swift
+      - name: Build Go core (libDrug.a) for iOS arm64
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.local/tools/go/bin:$HOME/.local/tools/xcodegen/bin:$PATH"
+          cd apps/ios
+          IOS_DEVICE_ONLY=1 bash Core/build.sh
+      - name: Build and package iOS arm64 IPA
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.local/tools/go/bin:$HOME/.local/tools/xcodegen/bin:$PATH"
+          cd apps/ios
+          bash build.sh device
+          bash build.sh package
+          ls -lh dist/
+    artifacts:
+      - apps/ios/dist/*.ipa
+      - apps/ios/dist/SHA256SUMS
+      - apps/ios/dist/module.json
+      - apps/ios/dist/Tunnel.entitlements

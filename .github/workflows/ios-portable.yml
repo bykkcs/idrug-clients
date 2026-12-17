@@ -17,9 +17,9 @@ jobs:
           folder=$RUNNER_TEMP/Subscriptions
           mkdir -p "$folder/Tests/Subscriptions"
           cp apps/macos/Sources/iDrug/Core/{Models,SubscriptionParser,ConfigParser}.swift \
-             apps/ios/Shared/AllowedNetwork.swift \
+             apps/ios/Shared/{AllowedNetwork,SmartSnapshot}.swift \
              apps/ios/App/{Profile,Contracts,Direct}.swift \
-             apps/ios/Tests/{ContractsTests,ParserTests}.swift \
+             apps/ios/Tests/{ContractsTests,ParserTests,SmartSnapshotTests}.swift \
              "$folder/Tests/Subscriptions/"
           sed -i 's/^import CryptoKit$/import Crypto/' "$folder"/Tests/Subscriptions/*.swift
           export IOS_MIXED_FIXTURE="$PWD/apps/android/ui/src/test/resources/full-profile/mixed.json"

@@ -17,7 +17,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private let state = OSAllocatedUnfairLock(initialState: State())
     private var pathMonitor: NWPathMonitor?
 
-    private func resolveLaunchConfig(options: [String: NSObject]?) -> (data: Data, dns: String, isWire: Bool)? {
+    private func resolveLaunchConfig(options: [String: NSObject]?) throws -> (data: Data, dns: String, isWire: Bool)? {
         if let data = options?["profile"] as? Data, !data.isEmpty,
            let dns = options?["dns"] as? String, IPv4Address(dns) != nil || IPv6Address(dns) != nil {
             let isWire = (options?["wire"] as? NSNumber)?.boolValue == true
@@ -29,6 +29,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return nil
         }
         let isWire = (saved["wire"] as? NSNumber)?.boolValue == true
+        if let reference = saved["smartSHA256"] {
+            guard let digest = reference as? Data else { throw SmartSnapshot.Failure.invalid }
+            return (try SmartSnapshot.shared().read(digest), dns, isWire)
+        }
         if let compressed = saved["profileLzfse"] as? Data,
            let decompressed = try? (compressed as NSData).decompressed(using: .lzfse) as Data,
            !decompressed.isEmpty {
@@ -41,8 +45,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     override func startTunnel(options: [String: NSObject]?, completionHandler done: @escaping @Sendable (Error?) -> Void) {
-        guard let launch = resolveLaunchConfig(options: options) else {
-            done(NEVPNError(.configurationInvalid))
+        let launch: (data: Data, dns: String, isWire: Bool)
+        do {
+            guard let config = try resolveLaunchConfig(options: options) else {
+                done(NEVPNError(.configurationInvalid))
+                return
+            }
+            launch = config
+        } catch SmartSnapshot.Failure.unavailable {
+            done(NSError(domain: "iDrug.Smart", code: 10))
+            return
+        } catch SmartSnapshot.Failure.corrupt {
+            done(NSError(domain: "iDrug.Smart", code: 11))
+            return
+        } catch {
+            done(NSError(domain: "iDrug.Smart", code: 12))
             return
         }
         control.async {
@@ -60,8 +77,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 return
             }
 
-            guard launch.data.count <= Int(Int32.max), launch.data.withUnsafeBytes({ DrugStart($0.baseAddress, Int32($0.count), launch.isWire ? 1 : 0) }) == 0 else {
+            guard let size = Int32(exactly: launch.data.count) else {
                 done(NEVPNError(.configurationInvalid))
+                return
+            }
+            let result = launch.data.withUnsafeBytes { DrugStart($0.baseAddress, size, launch.isWire ? 1 : 0) }
+            guard result == 0 else {
+                done(NSError(domain: "iDrug.Core", code: Int(result)))
                 return
             }
 

@@ -106,7 +106,7 @@ struct LibraryState: Codable {
             guard let error else { return }
             let code = (error as NSError).code
             let domain = (error as NSError).domain
-            let category = ["NEVPNErrorDomain", "NEVPNConnectionErrorDomain", "NSPOSIXErrorDomain"].contains(domain) ? domain : "NetworkExtension"
+            let category = ["NEVPNErrorDomain", "NEVPNConnectionErrorDomain", "NSPOSIXErrorDomain", "iDrug.Smart", "iDrug.Core"].contains(domain) ? domain : "NetworkExtension"
             Task { @MainActor in
                 self?.record("Последняя ошибка iOS · \(category) · \(code)")
             }
@@ -230,7 +230,16 @@ struct LibraryState: Codable {
             do { try await action() }
             catch let e as ApiError { record("Ошибка подготовки или запуска VPN"); warning = e.localizedDescription }
             catch let e as SubscriptionError { record("Ошибка разбора профиля"); warning = e.localizedDescription }
-            catch { record("Ошибка VPN · " + String((error as NSError).code)); warning = "Ошибка VPN · \((error as NSError).code)" }
+            catch SmartSnapshot.Failure.unavailable {
+                record("Smart · нет доступа к App Group")
+                warning = "Для Smart нужна общая App Group в подписи iDrug и PacketTunnel."
+            }
+            catch {
+                let e = error as NSError
+                let message = "Ошибка VPN · \(e.domain) · \(e.code)"
+                record(message)
+                warning = message
+            }
         }
     }
 
@@ -263,10 +272,11 @@ struct LibraryState: Codable {
         let useGeo = current.isSmart && (library.official || resources.isEmpty)
         record(current.isSmart ? "Подготовка Smart" : "Подготовка Direct")
         lastLoggedMemory = .distantPast
-        let (compressed, updated) = try await Task.detached(priority: .userInitiated) {
+        let (prepared, updated) = try await Task.detached(priority: .userInitiated) {
             func prepare(_ tables: ResourceTable) throws -> Data {
                 let payload = try current.preparedConfig(dns: dns, resources: tables, policy: routing)
-                if !current.isSmart || current.wire {
+                if current.wire && current.isSmart { return payload }
+                if !current.isSmart {
                     return try (payload as NSData).compressed(using: .lzfse) as Data
                 }
                 guard let length = Int32(exactly: payload.count) else { throw SubscriptionError.tooLarge }
@@ -274,7 +284,7 @@ struct LibraryState: Codable {
                 guard let ptr = payload.withUnsafeBytes({ DrugCompile($0.baseAddress, length, &count) }),
                       count > 0 else { throw ApiError.networkError("Не удалось собрать Smart. Обновите подписку.") }
                 let binary = Data(bytesNoCopy: ptr, count: Int(count), deallocator: .free)
-                return try (binary as NSData).compressed(using: .lzfse) as Data
+                return binary
             }
             if useGeo, let cached = SmartGeo.cached() {
                 var merged = resources
@@ -286,27 +296,49 @@ struct LibraryState: Codable {
             return (try prepare(resources), false)
         }.value
         if current.isSmart {
-            record("Smart · \(updated ? "API" : "база приложения или подписки") · \(compressed.count / 1024) КиБ")
+            record("Smart · \(updated ? "API" : "база приложения или подписки") · \(prepared.count / 1024) КиБ")
         }
         guard current.id == library.selected else { throw ApiError.invalidInput }
 
+        let snapshot: Data?
+        if current.isSmart {
+            record("Smart · запись в App Group")
+            snapshot = try await Task.detached(priority: .userInitiated) {
+                try SmartSnapshot.shared().publish(prepared)
+            }.value
+            guard current.id == library.selected else { throw ApiError.invalidInput }
+        } else {
+            snapshot = nil
+        }
         let m = manager ?? NETunnelProviderManager()
         let p = (m.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         p.providerBundleIdentifier = provider
-        p.serverAddress = current.title
+        p.serverAddress = current.isSmart ? "iDrug Smart" : current.title
         p.disconnectOnSleep = false
         p.includeAllNetworks = killSwitch
         p.excludeLocalNetworks = true
-        p.providerConfiguration = [
-            "dns": dns,
-            "wire": current.wire,
-            "profileLzfse": compressed
-        ]
+        if let snapshot {
+            p.providerConfiguration = ["dns": dns, "wire": current.wire, "smartSHA256": snapshot]
+        } else {
+            p.providerConfiguration = ["dns": dns, "wire": current.wire, "profileLzfse": prepared]
+        }
         m.protocolConfiguration = p
         m.localizedDescription = "iDrug Connections"
         m.isEnabled = true
+        record("VPN · сохранение настроек")
         try await m.saveToPreferences()
+        record("VPN · проверка настроек")
         try await m.loadFromPreferences()
+        guard let saved = (m.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
+              (saved["smartSHA256"] as? Data) == snapshot,
+              snapshot != nil || (saved["profileLzfse"] as? Data) == prepared else {
+            throw ApiError.networkError("iOS не сохранила выбранный профиль VPN.")
+        }
+        if let store = try? SmartSnapshot.shared() {
+            do { try store.prune(keeping: snapshot) }
+            catch { record("Smart · не удалось удалить старые профили") }
+        }
+        guard current.id == library.selected else { throw ApiError.invalidInput }
         manager = m
 
         // PacketTunnel reads the same saved profile for app and Settings launches.

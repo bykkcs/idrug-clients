@@ -7,7 +7,7 @@ settings:
     SWIFT_VERSION: "6.0"
     TARGETED_DEVICE_FAMILY: "1"
     MARKETING_VERSION: "1.1.2"
-    CURRENT_PROJECT_VERSION: "13"
+    CURRENT_PROJECT_VERSION: "14"
     BASE_ID: pw.idrug.connections
     GENERATE_INFOPLIST_FILE: YES
 packages:
@@ -92,6 +92,7 @@ targets:
     sources:
       - PacketTunnel
       - Shared/AllowedNetwork.swift
+      - Shared/SmartSnapshot.swift
       - App/PrivacyInfo.xcprivacy
     info:
       path: build/Extension.plist
@@ -113,6 +114,7 @@ targets:
     sources:
       - Tests
       - Shared/AllowedNetwork.swift
+      - Shared/SmartSnapshot.swift
       - ../android/ui/src/test/resources/full-profile/mixed.json
       - App/Profile.swift
       - App/Direct.swift

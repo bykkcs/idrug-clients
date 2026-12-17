@@ -78,6 +78,8 @@ jobs:
           python3 "$repo/apps/ios/Core/patch-retry.py"
           mkdir -p mobilejson
           cp "$repo/apps/ios/Core/mobilejson.go" mobilejson/
+          cp "$repo/apps/ios/Core/"geotables{,_test}.go mobilejson/
+          go test ./mobilejson -run "^TestGeoTables$"
           cp "$repo/apps/ios/Core/packet.go" proxy/tun/packet_port.go
           cp "$repo/tools/ios-tests/packet_test.go" proxy/tun/
           export IOS_MIXED_FIXTURE="$repo/apps/android/ui/src/test/resources/full-profile/mixed.json"

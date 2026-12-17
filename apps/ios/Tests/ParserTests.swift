@@ -10,17 +10,19 @@ final class ParserTests: XCTestCase {
     let sample = "vless://11111111-1111-4111-8111-111111111111@example.org:443?security=tls&type=tcp#Paris"
 
     func testGeoUpdate() throws {
-        let rules: ObjectMap = ["domainSuffixes": (0..<1000).map { "s\($0).example.org" },
-                                "domainKeywords": ["test"],
-                                "ipv4Cidrs": (0..<100).map { "192.0.2.\($0)/32" },
-                                "ipv6Cidrs": ["2001:db8::/32"]]
-        let bytes = try JSONSerialization.data(withJSONObject: ["version": "unit", "proxyCurrent": rules])
-        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-        XCTAssertThrowsError(try SmartGeo.decode(bytes, digest: nil))
-        XCTAssertThrowsError(try SmartGeo.decode(bytes, digest: String(repeating: "0", count: 64)))
-        let tables = try SmartGeo.decode(bytes, digest: digest)
-        XCTAssertEqual(tables["ip"]?["ru-proxy"]?.count, 101)
-        XCTAssertEqual(tables["domain"]?["ru-proxy"]?.count, 1001)
+        let data = Data("rules".utf8)
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        try SmartGeo.verify(data, digest: digest)
+        XCTAssertThrowsError(try SmartGeo.verify(Data("broken".utf8), digest: digest))
+        XCTAssertThrowsError(try SmartGeo.verify(data, digest: ""))
+        let table: ResourceTable = ["domain": ["ru-proxy": ["domain:example.org"]],
+                                    "ip": ["ru-country": ["192.0.2.0/24"]]]
+        var doc: ObjectMap = ["routing": ["rules": [["ip": ["geoip:RU-COUNTRY"]]]],
+                              "dns": ["servers": [["domains": ["geosite:ru-proxy"]]]]]
+        try Server.expand(&doc, resources: table)
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: doc), as: UTF8.self)
+        XCTAssertTrue(text.contains("example.org"))
+        XCTAssertTrue(text.contains("192.0.2.0"))
     }
 
     func testImport() throws {

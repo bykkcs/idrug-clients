@@ -459,7 +459,7 @@ struct Root: View {
 
             Section("Smart · GeoIP и GeoSite") {
                 if let date = client.geoDate {
-                    LabeledContent("Обновлено", value: date.formatted(date: .numeric, time: .shortened))
+                    LabeledContent("Проверено", value: date.formatted(date: .numeric, time: .shortened))
                 } else {
                     Text("Встроенные базы приложения")
                 }

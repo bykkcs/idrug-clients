@@ -6,65 +6,40 @@ import Crypto
 #endif
 
 enum SmartGeo {
-    private struct Reply: Decodable {
-        let version: String
-        let proxyCurrent: Rules
-        struct Rules: Decodable {
-            let domainSuffixes: [String]
-            let domainKeywords: [String]?
-            let ipv4Cidrs: [String]
-            let ipv6Cidrs: [String]?
+    struct Snapshot: Codable, Sendable {
+        let ipHash: String
+        let siteHash: String
+        let table: ResourceTable
+
+        var count: Int {
+            table.values.reduce(0) { total, groups in
+                total + groups.values.reduce(0) { $0 + $1.count }
+            }
         }
     }
 
-    static func decode(_ data: Data, digest: String?) throws -> ResourceTable {
-        guard data.count <= 12 * 1024 * 1024, let digest, digest.count == 64,
+    static func verify(_ data: Data, digest: String) throws {
+        guard !data.isEmpty, data.count <= 4 * 1024 * 1024, digest.count == 64,
               SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest.lowercased()
         else { throw SubscriptionError.invalid }
-        let reply = try JSONDecoder().decode(Reply.self, from: data)
-        let rules = reply.proxyCurrent
-        let keywords = rules.domainKeywords ?? []
-        let v6 = rules.ipv6Cidrs ?? []
-        guard !reply.version.isEmpty, (1000...250000).contains(rules.domainSuffixes.count),
-              (100...250000).contains(rules.ipv4Cidrs.count), keywords.count <= 10000,
-              v6.count <= 250000 else { throw SubscriptionError.invalid }
-        var domains = [String]()
-        for raw in rules.domainSuffixes {
-            let name = raw.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            guard (1...253).contains(name.utf8.count),
-                  name.allSatisfy({ $0.isLetter || $0.isNumber || ".-_".contains($0) })
-            else { throw SubscriptionError.invalid }
-            domains.append("domain:" + name)
-        }
-        for word in keywords {
-            guard (1...128).contains(word.utf8.count),
-                  word.rangeOfCharacter(from: .controlCharacters) == nil else { throw SubscriptionError.invalid }
-            domains.append("keyword:" + word)
-        }
-        let ips = rules.ipv4Cidrs + v6
-        guard ips.allSatisfy({ (AllowedNetwork($0)?.prefix ?? 0) > 0 }) else { throw SubscriptionError.invalid }
-        let unique = Array(Set(domains)).sorted()
-        let nets = Array(Set(ips)).sorted()
-        guard unique.count >= 1000, nets.count >= 100,
-              2 * unique.count + nets.count <= 110000 else { throw SubscriptionError.tooLarge }
-        return ["domain": ["ru-proxy": unique], "ip": ["ru-proxy": nets]]
     }
 
     private static var file: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("SmartGeo-v1.json")
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SmartGeo-v2.json")
     }
 
-    static func save(_ table: ResourceTable) throws {
+    static func save(_ snapshot: Snapshot) throws {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(table).write(to: file, options: .atomic)
+        try JSONEncoder().encode(snapshot).write(to: file, options: .atomic)
     }
 
-    static func cached() -> ResourceTable? {
-        guard let data = try? Data(contentsOf: file) else { return nil }
-        return try? JSONDecoder().decode(ResourceTable.self, from: data)
+    static func cached() -> Snapshot? {
+        guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+              data.count <= 12 * 1024 * 1024 else { return nil }
+        return try? JSONDecoder().decode(Snapshot.self, from: data)
     }
 }
-
 
 extension Server {
     // Entry limit only. Verify PacketTunnel footprint separately on a physical device.
@@ -150,7 +125,7 @@ extension Server {
             for value in values {
                 guard !value.hasPrefix("ext:") else { throw SubscriptionError.unsupported }
                 if value.hasPrefix("geoip:") || value.hasPrefix("geosite:") {
-                    let code = String(value.drop(while: { $0 != ":" }).dropFirst())
+                    let code = String(value.drop(while: { $0 != ":" }).dropFirst()).lowercased()
                     if let items = resources[kind]?[code] ?? fallbackResources[kind]?[code] {
                         guard items.count <= budget else { throw SubscriptionError.tooLarge }
                         budget -= items.count

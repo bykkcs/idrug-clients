@@ -334,13 +334,48 @@ public final class ApiClient {
         return PromoQuote(code: code, duration: duration, finalPriceRub: finalPrice, discountRub: discount, bonusDays: bonusDays)
     }
 
-    nonisolated static func fetchGeo() async throws -> ResourceTable {
-        var request = URLRequest(url: URL(string: "https://idrug.pw/api/v1/routing/rules")!, timeoutInterval: 25)
-        request.setValue("iDrugConnections/1.1.1 (iOS)", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await bounded(request, limit: 12 * 1024 * 1024, cookies: false)
-        guard let http = response as? HTTPURLResponse else { throw ApiError.invalidResponse }
+    nonisolated private static func geoAsset(_ name: String, limit: Int) async throws -> Data {
+        let base = URL(string: "https://idrug.pw/api/v1/routing/incy-direct/")!
+        var request = URLRequest(url: base.appendingPathComponent(name), timeoutInterval: 25)
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        let (data, response) = try await bounded(request, limit: limit, cookies: false)
+        guard let http = response as? HTTPURLResponse, http.url == request.url else { throw ApiError.invalidResponse }
         guard http.statusCode == 200 else { throw ApiError.serverError(http.statusCode) }
-        return try SmartGeo.decode(data, digest: http.value(forHTTPHeaderField: "X-iDrug-Routing-SHA256"))
+        return data
+    }
+
+    nonisolated private static func geoHash(_ name: String) async throws -> String {
+        let data = try await geoAsset(name + ".sha256", limit: 256)
+        guard let hash = String(data: data, encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              hash.count == 64, hash.allSatisfy({ $0.isHexDigit }) else { throw SubscriptionError.invalid }
+        return hash.lowercased()
+    }
+
+    nonisolated static func fetchGeo() async throws -> (count: Int, changed: Bool) {
+        async let ipDigest = geoHash("geoip.dat")
+        async let siteDigest = geoHash("geosite.dat")
+        let (ipHash, siteHash) = try await (ipDigest, siteDigest)
+        if let old = SmartGeo.cached(), old.ipHash == ipHash, old.siteHash == siteHash {
+            return (old.count, false)
+        }
+        async let ipDownload = geoAsset("geoip.dat", limit: 4 * 1024 * 1024)
+        async let siteDownload = geoAsset("geosite.dat", limit: 4 * 1024 * 1024)
+        let (ip, site) = try await (ipDownload, siteDownload)
+        try SmartGeo.verify(ip, digest: ipHash)
+        try SmartGeo.verify(site, digest: siteHash)
+        var size: Int32 = 0
+        let pointer = ip.withUnsafeBytes { a in
+            site.withUnsafeBytes { b in
+                DrugGeoTables(a.baseAddress, Int32(a.count), b.baseAddress, Int32(b.count), &size)
+            }
+        }
+        guard let pointer, size > 0 else { throw SubscriptionError.invalid }
+        let decoded = Data(bytesNoCopy: pointer, count: Int(size), deallocator: .free)
+        let table = try JSONDecoder().decode(ResourceTable.self, from: decoded)
+        let snapshot = SmartGeo.Snapshot(ipHash: ipHash, siteHash: siteHash, table: table)
+        try Task.checkCancellation()
+        try SmartGeo.save(snapshot)
+        return (snapshot.count, true)
     }
 
     // MARK: - Support

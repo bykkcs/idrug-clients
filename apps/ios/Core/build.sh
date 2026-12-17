@@ -64,6 +64,7 @@ cp "$root/Core/packet.go" proxy/tun/packet_ios.go
 python3 "$root/Core/patch-retry.py"
 mkdir -p mobile mobilejson
 cp "$root/Core/mobilejson.go" mobilejson/
+cp "$root/Core/geotables.go" mobilejson/
 cp "$root/Core/bridge.go" mobile/main.go
 cp "$root/Core/awg.go" mobile/awg.go
 go get github.com/amnezia-vpn/amneziawg-go/v3/device@v3.1.20260814

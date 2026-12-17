@@ -59,7 +59,7 @@ struct LibraryState: Codable {
     @Published var memorySample: String?
     @Published private(set) var journal = UserDefaults.standard.stringArray(forKey: "vpn.events") ?? []
     @Published private(set) var geoBusy = false
-    @Published private(set) var geoDate = UserDefaults.standard.object(forKey: "geo.date") as? Date
+    @Published private(set) var geoDate = UserDefaults.standard.object(forKey: "geo.v2.checked") as? Date
     @Published private(set) var geoFailure: String?
     private var lastGeoAttempt = Date.distantPast
     private var lastLoggedMemory = Date.distantPast
@@ -84,15 +84,13 @@ struct LibraryState: Codable {
         lastGeoAttempt = Date()
         defer { geoBusy = false }
         do {
-            let count = try await Task.detached(priority: .utility) {
-                let table = try await ApiClient.fetchGeo()
-                try SmartGeo.save(table)
-                return (table["domain"]?["ru-proxy"]?.count ?? 0) + (table["ip"]?["ru-proxy"]?.count ?? 0)
+            let result = try await Task.detached(priority: .utility) {
+                try await ApiClient.fetchGeo()
             }.value
             geoDate = Date()
-            UserDefaults.standard.set(geoDate, forKey: "geo.date")
+            UserDefaults.standard.set(geoDate, forKey: "geo.v2.checked")
             geoFailure = nil
-            record("GeoIP и GeoSite обновлены · \(count) правил")
+            record((result.changed ? "Базы обновлены" : "Базы актуальны") + " · \(result.count) правил")
         } catch {
             let reason: String
             if case ApiError.serverError(let code) = error { reason = "HTTP \(code)" }
@@ -280,7 +278,7 @@ struct LibraryState: Codable {
             }
             if useGeo, let cached = SmartGeo.cached() {
                 var merged = resources
-                for (kind, groups) in cached {
+                for (kind, groups) in cached.table {
                     merged[kind, default: [:]].merge(groups) { _, fresh in fresh }
                 }
                 if let result = try? prepare(merged) { return (result, true) }

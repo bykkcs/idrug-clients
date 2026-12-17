@@ -310,3 +310,17 @@ func DrugReadBatch(data unsafe.Pointer, capBytes C.int, sizes *C.uint16_t, maxPa
 }
 
 func main() {}
+
+//export DrugGeoTables
+func DrugGeoTables(ip unsafe.Pointer, ni C.int, site unsafe.Pointer, ns C.int, size *C.int) unsafe.Pointer {
+	if ip == nil || site == nil || size == nil || ni <= 0 || ns <= 0 {
+		return nil
+	}
+	defer debug.FreeOSMemory()
+	data, err := mobilejson.GeoTables(unsafe.Slice((*byte)(ip), int(ni)), unsafe.Slice((*byte)(site), int(ns)))
+	if err != nil || len(data) > 12<<20 {
+		return nil
+	}
+	*size = C.int(len(data))
+	return C.CBytes(data)
+}

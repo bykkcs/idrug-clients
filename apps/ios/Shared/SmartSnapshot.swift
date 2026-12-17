@@ -17,6 +17,13 @@ struct SmartSnapshot: Sendable {
 
     func resolve(_ digest: Data, incoming: Data?) throws -> Data {
         guard let incoming else { return try read(digest) }
+        guard (1...Self.limit).contains(incoming.count) else { throw Failure.invalid }
+        guard Self.identifier(incoming) == digest else { throw Failure.corrupt }
+        let file = try location(digest)
+        if let existingSize = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           existingSize == incoming.count {
+            return incoming
+        }
         _ = try publish(incoming, expected: digest)
         return incoming
     }
@@ -38,7 +45,7 @@ struct SmartSnapshot: Sendable {
         var folder = directory
         var flags = URLResourceValues()
         flags.isExcludedFromBackup = true
-        try folder.setResourceValues(flags)
+        try? folder.setResourceValues(flags)
         options.insert(.completeFileProtectionUntilFirstUserAuthentication)
         #endif
         try bytes.write(to: file, options: options)

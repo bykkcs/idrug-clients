@@ -157,6 +157,12 @@ final class AndroidFixtures: XCTestCase {
                 XCTAssertNotNil(doc["stats"])
             }
             try data.write(to: URL(fileURLWithPath: directory).appendingPathComponent("smart-\(index).json"))
+            let compact = try item.preparedCompactPackage(dns: "1.1.1.1", resources: parsed.resources)
+            XCTAssertLessThan(compact.config.count, 32 * 1024)
+            try compact.config.write(to: URL(fileURLWithPath: directory).appendingPathComponent("compact-\(index).json"))
+            if index == 0 {
+                try compact.resources.write(to: URL(fileURLWithPath: directory).appendingPathComponent("compact-resources.json"))
+            }
         }
     }
 

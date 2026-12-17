@@ -46,8 +46,8 @@ var Active atomic.Pointer[PacketPort]
 
 func NewTun(*Config) (Tun, error) {
 	p := &PacketPort{
-		In:   make(chan []byte, 256),
-		Out:  make(chan []byte, 256),
+		In:   make(chan []byte, 64),
+		Out:  make(chan []byte, 64),
 		Done: make(chan struct{}),
 	}
 	if !Active.CompareAndSwap(nil, p) {

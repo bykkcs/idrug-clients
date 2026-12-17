@@ -99,13 +99,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 return
             }
 
-            guard let size = Int32(exactly: launch.data.count) else {
+            let profile = launch.isWire ? (try? JSONSerialization.jsonObject(with: launch.data) as? [String: Any]) : nil
+            let isWire = launch.isWire
+            let dns = launch.dns
+            var launchData: Data? = launch.data
+
+            guard let size = Int32(exactly: launchData?.count ?? 0), size > 0 else {
                 self.trace(.invalidConfig)
                 done(NEVPNError(.configurationInvalid))
                 return
             }
             self.trace(.coreStart)
-            let result = launch.data.withUnsafeBytes { DrugStart($0.baseAddress, size, launch.isWire ? 1 : 0) }
+            let result = launchData!.withUnsafeBytes { DrugStart($0.baseAddress, size, isWire ? 1 : 0) }
+            // Drop uncompressed protobuf/JSON buffer immediately so it does not stay live alongside Xray.
+            launchData = nil
             guard result == 0 else {
                 self.trace(.coreFailed, code: Int(result))
                 done(NSError(domain: "iDrug.Core", code: Int(result)))
@@ -132,11 +139,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             let v6 = NEIPv6Settings(addresses: ["fd71:6472:7567::1"], networkPrefixLengths: [64])
             v6.includedRoutes = [.default()]
 
-            let profile = launch.isWire ? (try? JSONSerialization.jsonObject(with: launch.data) as? [String: Any]) : nil
             let addresses = (profile?["addresses"] as? [String] ?? []).map { String($0.prefix(while: { $0 != "/" })) }
             let resolvers = (profile?["dns"] as? [String] ?? []).filter { IPv4Address($0) != nil || IPv6Address($0) != nil }
 
-            if launch.isWire {
+            if isWire {
                 var routes4 = [NEIPv4Route]()
                 var routes6 = [NEIPv6Route]()
                 var seen = Set<AllowedNetwork>()
@@ -178,7 +184,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 settings.mtu = 1400
             }
 
-            settings.dnsSettings = NEDNSSettings(servers: resolvers.isEmpty ? [launch.dns] : resolvers)
+            settings.dnsSettings = NEDNSSettings(servers: resolvers.isEmpty ? [dns] : resolvers)
             settings.dnsSettings?.matchDomains = [""]
 
             self.trace(.settingsStart)

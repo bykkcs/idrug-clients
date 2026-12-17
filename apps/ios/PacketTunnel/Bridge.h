@@ -2,6 +2,7 @@
 
 void *DrugGeoTables(const void *, int, const void *, int, int *);
 void *DrugCompile(const void *, int, int *);
+void *DrugCompilePackage(const void *, int, const void *, int, int *);
 int DrugStart(const void *, int, int);
 void DrugStop(void);
 int DrugFeed(const void *, int);

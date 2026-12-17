@@ -72,9 +72,29 @@ jobs:
           cp "$patches/hysteria_runtime.go" transport/internet/hysteria/idrug_runtime.go
           cp "$patches/grpc_runtime.go" transport/internet/grpc/idrug_runtime.go
           cp "$patches/xhttp_runtime.go" transport/internet/splithttp/idrug_runtime.go
-          sed -i 's/NewDynamicIPMatcher(rules, m)/NewDynamicIPMatcher(nil, m)/' common/geodata/ip_registry.go
-          sed -i 's/NewDynamicDomainMatcher(rules, m)/NewDynamicDomainMatcher(nil, m)/' common/geodata/domain_registry.go
-          sed -i 's/^func NewTun(/func newLinuxTun(/' proxy/tun/tun_linux.go
+          python3 - <<'PY'
+          p = "common/geodata/rule_parser.go"
+          t = open(p, "r", encoding="utf-8").read()
+          old_check = "if err := checkFile(file, code); err != nil {\n\t\treturn nil, err\n\t}"
+          new_check = "if !hasCompactGeo(file, code) {\n\t\tif err := checkFile(file, code); err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t}"
+          assert t.count(old_check) == 2
+          open(p, "w", encoding="utf-8").write(t.replace(old_check, new_check))
+          for path, old, new in [
+              ("common/geodata/ip_registry.go",
+               "func (r *IPRegistry) BuildIPMatcher(rules []*IPRule) (IPMatcher, error) {\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n",
+               "func (r *IPRegistry) BuildIPMatcher(rules []*IPRule) (IPMatcher, error) {\n\tif m, ok := tryBuildCompactIPMatcher(rules); ok {\n\t\treturn m, nil\n\t}\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n"),
+              ("common/geodata/domain_registry.go",
+               "func (r *DomainRegistry) BuildDomainMatcher(rules []*DomainRule) (DomainMatcher, error) {\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n",
+               "func (r *DomainRegistry) BuildDomainMatcher(rules []*DomainRule) (DomainMatcher, error) {\n\tif m, ok := tryBuildCompactDomainMatcher(rules); ok {\n\t\treturn m, nil\n\t}\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n"),
+              ("common/geodata/ip_registry.go", "NewDynamicIPMatcher(rules, m)", "NewDynamicIPMatcher(nil, m)"),
+              ("common/geodata/domain_registry.go", "NewDynamicDomainMatcher(rules, m)", "NewDynamicDomainMatcher(nil, m)"),
+              ("proxy/tun/tun_linux.go", "\nfunc NewTun(", "\nfunc newLinuxTun("),
+          ]:
+              text = open(path, "r", encoding="utf-8").read()
+              assert old in text
+              open(path, "w", encoding="utf-8").write(text.replace(old, new, 1))
+          PY
+          cp "$repo/apps/ios/Core/compact_geo.go" common/geodata/idrug_compact.go
           python3 "$repo/apps/ios/Core/patch-retry.py"
           mkdir -p mobilejson
           cp "$repo/apps/ios/Core/mobilejson.go" mobilejson/

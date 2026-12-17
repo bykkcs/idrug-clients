@@ -170,11 +170,7 @@ extension Server {
         }
     }
 
-    /// Produces the runtime Xray or WireGuard configuration ready for `PacketTunnelProvider`,
-    /// expanding geo resources on demand, wiring port-53 DNS interception for Smart profiles,
-    /// and clamping background observatory intervals for iOS battery & 50 MiB memory safety.
-    func preparedConfig(dns: String, resources: ResourceTable = [:], policy: SitePolicy = SitePolicy()) throws -> Data {
-        if wire { return config }
+    private func buildRuntimeDocument(dns: String, policy: SitePolicy) throws -> ObjectMap {
         guard var doc = try JSONSerialization.jsonObject(with: config) as? ObjectMap,
               Self.safe(doc),
               var outs = doc["outbounds"] as? [ObjectMap], !outs.isEmpty,
@@ -265,10 +261,33 @@ extension Server {
             routing["rules"] = rules
             doc["routing"] = routing
         }
+        return doc
+    }
 
+    /// Produces the runtime Xray or WireGuard configuration ready for `PacketTunnelProvider`,
+    /// expanding geo resources on demand, wiring port-53 DNS interception for Smart profiles,
+    /// and clamping background observatory intervals for iOS battery & 50 MiB memory safety.
+    func preparedConfig(dns: String, resources: ResourceTable = [:], policy: SitePolicy = SitePolicy()) throws -> Data {
+        if wire { return config }
+        var doc = try buildRuntimeDocument(dns: dns, policy: policy)
         try Self.expand(&doc, resources: resources)
         guard Self.safe(doc) else { throw SubscriptionError.unsupported }
         return try JSONSerialization.data(withJSONObject: doc)
+    }
+
+    /// Produces a tiny (~10 KB) unexpanded Xray JSON + merged ResourceTable JSON for `DrugCompilePackage` (`iDrugPkg1`).
+    /// Keeps all geosite:*/geoip:* rules out of protobuf so PacketTunnel starts in ~27 ms with ~3.3 MiB Go heap.
+    func preparedCompactPackage(dns: String, resources: ResourceTable = [:], policy: SitePolicy = SitePolicy()) throws -> (config: Data, resources: Data) {
+        if wire { throw SubscriptionError.unsupported }
+        let doc = try buildRuntimeDocument(dns: dns, policy: policy)
+        var merged = Self.fallbackResources
+        for (kind, groups) in resources {
+            merged[kind, default: [:]].merge(groups) { _, fresh in fresh }
+        }
+        guard Self.safe(doc) else { throw SubscriptionError.unsupported }
+        let cfgData = try JSONSerialization.data(withJSONObject: doc)
+        let resData = try JSONEncoder().encode(merged)
+        return (cfgData, resData)
     }
 }
 

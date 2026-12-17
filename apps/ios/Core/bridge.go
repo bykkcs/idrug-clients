@@ -64,15 +64,30 @@ var (
 
 func init() {
 	netAvailable.Store(true)
-	if runtime.NumCPU() > 2 {
-		runtime.GOMAXPROCS(2)
-	}
-	debug.SetGCPercent(40)
-	debug.SetMemoryLimit(24 << 20)
+	runtime.GOMAXPROCS(1)
+	debug.SetGCPercent(25)
+	debug.SetMemoryLimit(16 << 20)
 }
 
 func updatePhysicalGate() {
 	idrugpath.Physical.Set(netAvailable.Load() && !devSleeping.Load())
+}
+
+//export DrugCompilePackage
+func DrugCompilePackage(cfg unsafe.Pointer, cn C.int, res unsafe.Pointer, rn C.int, size *C.int) unsafe.Pointer {
+	if cfg == nil || cn <= 0 || res == nil || rn <= 0 || size == nil {
+		return nil
+	}
+	defer debug.FreeOSMemory()
+	payload, err := mobilejson.CompilePackage(
+		unsafe.Slice((*byte)(cfg), int(cn)),
+		unsafe.Slice((*byte)(res), int(rn)),
+	)
+	if err != nil || len(payload) == 0 || len(payload) > 16<<20 {
+		return nil
+	}
+	*size = C.int(len(payload))
+	return C.CBytes(payload)
 }
 
 //export DrugCompile
@@ -170,6 +185,7 @@ func DrugStop() {
 		hysteria.CloseRuntimeDialers()
 		splithttp.CloseRuntimeDialers()
 	}
+	mobilejson.ClearCompactGeo()
 	debug.FreeOSMemory()
 }
 

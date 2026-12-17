@@ -46,9 +46,22 @@ cp "$patches/hysteria_runtime.go" transport/internet/hysteria/idrug_runtime.go
 cp "$patches/grpc_runtime.go" transport/internet/grpc/idrug_runtime.go
 cp "$patches/xhttp_runtime.go" transport/internet/splithttp/idrug_runtime.go
 
-# Drop unused hot-reload protobuf rule slices inside DynamicMatcher (~12 MiB RAM savings in 50 MiB NE).
+# Hook CompactGeo into geodata registries + drop unused hot-reload protobuf rule slices (~35 MiB peak RAM savings in 50 MiB NE).
 python3 - <<'PY'
+p = "common/geodata/rule_parser.go"
+t = open(p, "r", encoding="utf-8").read()
+old_check = "if err := checkFile(file, code); err != nil {\n\t\treturn nil, err\n\t}"
+new_check = "if !hasCompactGeo(file, code) {\n\t\tif err := checkFile(file, code); err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t}"
+assert t.count(old_check) == 2, f"Expected 2 checkFile blocks in {p}, found {t.count(old_check)}"
+open(p, "w", encoding="utf-8").write(t.replace(old_check, new_check))
+
 for path, old, new in [
+    ("common/geodata/ip_registry.go",
+     "func (r *IPRegistry) BuildIPMatcher(rules []*IPRule) (IPMatcher, error) {\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n",
+     "func (r *IPRegistry) BuildIPMatcher(rules []*IPRule) (IPMatcher, error) {\n\tif m, ok := tryBuildCompactIPMatcher(rules); ok {\n\t\treturn m, nil\n\t}\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n"),
+    ("common/geodata/domain_registry.go",
+     "func (r *DomainRegistry) BuildDomainMatcher(rules []*DomainRule) (DomainMatcher, error) {\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n",
+     "func (r *DomainRegistry) BuildDomainMatcher(rules []*DomainRule) (DomainMatcher, error) {\n\tif m, ok := tryBuildCompactDomainMatcher(rules); ok {\n\t\treturn m, nil\n\t}\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n"),
     ("common/geodata/ip_registry.go", "NewDynamicIPMatcher(rules, m)", "NewDynamicIPMatcher(nil, m)"),
     ("common/geodata/domain_registry.go", "NewDynamicDomainMatcher(rules, m)", "NewDynamicDomainMatcher(nil, m)"),
     ("proxy/tun/tun_darwin.go", "\nfunc NewTun(", "\nfunc newDarwinTun("),
@@ -60,6 +73,7 @@ for path, old, new in [
         f.write(text.replace(old, new, 1))
 PY
 
+cp "$root/Core/compact_geo.go" common/geodata/idrug_compact.go
 cp "$root/Core/packet.go" proxy/tun/packet_ios.go
 python3 "$root/Core/patch-retry.py"
 mkdir -p mobile mobilejson

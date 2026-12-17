@@ -299,14 +299,22 @@ struct LibraryState: Codable {
         lastLoggedMemory = .distantPast
         let (prepared, updated) = try await Task.detached(priority: .userInitiated) {
             func prepare(_ tables: ResourceTable) throws -> Data {
-                let payload = try current.preparedConfig(dns: dns, resources: tables, policy: routing)
                 if current.wire || !current.isSmart {
+                    let payload = try current.preparedConfig(dns: dns, resources: tables, policy: routing)
                     return try (payload as NSData).compressed(using: .lzfse) as Data
                 }
-                guard let length = Int32(exactly: payload.count) else { throw SubscriptionError.tooLarge }
+                let (cfgData, resData) = try current.preparedCompactPackage(dns: dns, resources: tables, policy: routing)
+                guard let cfgLen = Int32(exactly: cfgData.count),
+                      let resLen = Int32(exactly: resData.count) else { throw SubscriptionError.tooLarge }
                 var count: Int32 = 0
-                guard let ptr = payload.withUnsafeBytes({ DrugCompile($0.baseAddress, length, &count) }),
-                      count > 0 else { throw ApiError.networkError("Не удалось собрать Smart. Обновите подписку.") }
+                let ptr: UnsafeMutableRawPointer? = cfgData.withUnsafeBytes { cfgPtr in
+                    resData.withUnsafeBytes { resPtr in
+                        DrugCompilePackage(cfgPtr.baseAddress, cfgLen, resPtr.baseAddress, resLen, &count)
+                    }
+                }
+                guard let ptr, count > 0 else {
+                    throw ApiError.networkError("Не удалось собрать Smart. Обновите подписку.")
+                }
                 let binary = Data(bytesNoCopy: ptr, count: Int(count), deallocator: .free)
                 return try (binary as NSData).compressed(using: .lzfse) as Data
             }

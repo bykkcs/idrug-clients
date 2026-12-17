@@ -27,6 +27,7 @@ import (
 	_ "github.com/xtls/xray-core/app/proxyman/outbound"
 	_ "github.com/xtls/xray-core/app/router"
 	_ "github.com/xtls/xray-core/app/stats"
+	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/idrugpath"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/retry"
@@ -214,6 +215,130 @@ func TestMobileSwiftProfiles(t *testing.T) {
 		debug.FreeOSMemory()
 		t.Logf("Swift smart-%d started, answered HTTPS DNS query and stopped", i)
 	}
+	if _, err := os.Stat(fmt.Sprintf("%s/compact-0.json", dir)); err == nil {
+		resData, err := os.ReadFile(fmt.Sprintf("%s/compact-resources.json", dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 6; i++ {
+			cfgData, err := os.ReadFile(fmt.Sprintf("%s/compact-%d.json", dir, i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			idrugpath.Physical.Set(false)
+			pkg, err := mobilejson.CompilePackage(cfgData, resData)
+			if err != nil {
+				t.Fatalf("compile compact Smart profile %d: %v", i, err)
+			}
+			x, err := mobilejson.Start(pkg)
+			if err != nil {
+				t.Fatalf("start compact Smart profile %d: %v", i, err)
+			}
+			p := tun.Active.Load()
+			if p == nil {
+				_ = x.Close()
+				mobilejson.ClearCompactGeo()
+				t.Fatal("no active packet port")
+			}
+			func() {
+				defer mobilejson.ClearCompactGeo()
+				defer x.Close()
+				defer p.Close()
+				checkHTTPSQuery(t, p)
+				router := x.GetFeature(routing.RouterType()).(routing.Router)
+				var spec struct{ Outbounds []struct{ Tag string } }
+				if err := json.Unmarshal(cfgData, &spec); err != nil {
+					t.Fatal(err)
+				}
+				for _, host := range []string{"chat.openai.com", "www.tiktok.com", "2ip.ru", "sberbank.ru", "192.168.1.1", "dns"} {
+					target := xnet.TCPDestination(xnet.ParseAddress(host), 443)
+					if host == "dns" {
+						target = xnet.UDPDestination(xnet.ParseAddress("1.1.1.1"), 53)
+					}
+					ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "packet", Name: "tun", Source: xnet.TCPDestination(xnet.ParseAddress("198.18.0.1"), 38121)})
+					ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: target}})
+					route, err := router.PickRoute(routingsession.AsRoutingContext(ctx))
+					if err != nil {
+						t.Fatalf("Compact Smart %d %s: %v", i, host, err)
+					}
+					got := route.GetOutboundTag()
+					want := spec.Outbounds[0].Tag
+					switch {
+					case host == "dns":
+						want = "idrug-dns-out"
+					case i != 1 && (host == "2ip.ru" || host == "sberbank.ru" || host == "192.168.1.1"):
+						want = "direct"
+					case i == 0 && strings.HasPrefix(got, "auto-entry-"):
+						continue
+					}
+					if got != want {
+						t.Errorf("Compact Smart %d %s got %q want %q", i, host, got, want)
+					}
+				}
+			}()
+			debug.FreeOSMemory()
+			t.Logf("Swift compact-%d (%d KB pkg) verified", i, len(pkg)/1024)
+		}
+	}
+}
+
+func TestMobileCompactGeoDNSIndices(t *testing.T) {
+	resJSON := []byte(`{"domain":{"ru-proxy":["domain:blocked.ru"],"ru-direct":["domain:gosuslugi.ru"],"private":["domain:localhost"]},"ip":{"ru-direct":["77.88.8.0/24"],"ru-proxy":["1.1.1.0/24"],"private":["192.168.0.0/16"]}}`)
+	geoBin, err := geodata.CompileCompactGeoFromJSON(resJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	geo, err := geodata.LoadCompactGeo(geoBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	geodata.ActiveCompactGeo.Store(geo)
+	defer geodata.ActiveCompactGeo.Store(nil)
+
+	rules, err := geodata.ParseDomainRules([]string{
+		"domain:2ip.ru",
+		"domain:openai.com",
+		"geosite:ru-proxy",
+		"geosite:ru-direct",
+		"domain:ru",
+	}, geodata.Domain_Domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := geodata.DomainReg.BuildDomainMatcher(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify exact per-rule indices (critical for app/dns server selection).
+	cases := []struct {
+		domain string
+		want   uint32
+	}{
+		{"2ip.ru", 0},
+		{"chat.openai.com", 1},
+		{"sub.blocked.ru", 2},
+		{"lk.gosuslugi.ru", 3},
+		{"sberbank.ru", 4},
+	}
+	for _, tc := range cases {
+		got := m.Match(tc.domain)
+		found := false
+		for _, idx := range got {
+			if idx == tc.want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("Match(%q) = %v, want index %d", tc.domain, got, tc.want)
+		}
+	}
+	// Ensure openai.com NEVER returns index 0 (which belongs to 2ip.ru / 77.88.8.8)!
+	for _, idx := range m.Match("chat.openai.com") {
+		if idx == 0 {
+			t.Fatalf("chat.openai.com wrongly matched rule index 0!")
+		}
+	}
 }
 
 func TestMobileSmartMemoryBudget(t *testing.T) {
@@ -243,48 +368,13 @@ func TestMobileSmartMemoryBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer gzReader.Close()
-	var res map[string]map[string][]string
-	if err := json.NewDecoder(gzReader).Decode(&res); err != nil {
+	var resBytes bytes.Buffer
+	if _, err := resBytes.ReadFrom(gzReader); err != nil {
 		t.Fatal(err)
 	}
 
-	expand := func(items []any, kind string) []string {
-		var out []string
-		for _, raw := range items {
-			s, ok := raw.(string)
-			if !ok {
-				continue
-			}
-			if strings.HasPrefix(s, "geosite:") || strings.HasPrefix(s, "geoip:") {
-				code := s[strings.IndexByte(s, ':')+1:]
-				out = append(out, res[kind][code]...)
-			} else {
-				out = append(out, s)
-			}
-		}
-		return out
-	}
-
-	routing := prof["routing"].(map[string]any)
-	for _, rAny := range routing["rules"].([]any) {
-		r := rAny.(map[string]any)
-		if d, ok := r["domain"].([]any); ok {
-			r["domain"] = expand(d, "domain")
-		}
-		if ip, ok := r["ip"].([]any); ok {
-			r["ip"] = expand(ip, "ip")
-		}
-	}
 	dnsObj := prof["dns"].(map[string]any)
-	servers := dnsObj["servers"].([]any)
-	for _, sAny := range servers {
-		if sMap, ok := sAny.(map[string]any); ok {
-			if d, ok := sMap["domains"].([]any); ok {
-				sMap["domains"] = expand(d, "domain")
-			}
-		}
-	}
-	dnsObj["servers"] = append(servers, "https://1.1.1.1/dns-query")
+	dnsObj["servers"] = append(dnsObj["servers"].([]any), "https://1.1.1.1/dns-query")
 	prof["inbounds"] = []map[string]any{
 		{"protocol": "tun", "tag": "packet", "settings": map[string]any{"name": "packetFlow", "mtu": 1400}},
 	}
@@ -294,19 +384,26 @@ func TestMobileSmartMemoryBudget(t *testing.T) {
 	}
 	prof["log"] = map[string]any{"loglevel": "none"}
 
-	payload, err := json.Marshal(prof)
+	cfgJSON, err := json.Marshal(prof)
 	if err != nil {
 		t.Fatal(err)
 	}
+	pkg, err := mobilejson.CompilePackage(cfgJSON, resBytes.Bytes())
+	if err != nil {
+		t.Fatalf("CompilePackage failed: %v", err)
+	}
+	t.Logf("Compact Smart package: cfgJSON=%d KB pkg=%d KB", len(cfgJSON)/1024, len(pkg)/1024)
 
-	runtime.GOMAXPROCS(2)
-	debug.SetGCPercent(40)
-	debug.SetMemoryLimit(24 << 20)
+	runtime.GOMAXPROCS(1)
+	debug.SetGCPercent(25)
+	debug.SetMemoryLimit(16 << 20)
 
 	defer idrugpath.Physical.Set(true)
 	for cycle := 1; cycle <= 10; cycle++ {
+		var before runtime.MemStats
+		runtime.ReadMemStats(&before)
 		idrugpath.Physical.Set(true)
-		x, err := mobilejson.Start(payload)
+		x, err := mobilejson.Start(pkg)
 		if err != nil {
 			t.Fatalf("cycle %d start failed: %v", cycle, err)
 		}
@@ -314,11 +411,18 @@ func TestMobileSmartMemoryBudget(t *testing.T) {
 		var m runtime.MemStats
 		runtime.ReadMemStats(&m)
 		heapMiB := float64(m.HeapAlloc) / (1024 * 1024)
-		t.Logf("Smart profile cycle %d active HeapAlloc=%.2f MiB HeapInuse=%.2f MiB",
-			cycle, heapMiB, float64(m.HeapInuse)/(1024*1024))
-		if heapMiB > 16.0 {
+		allocDeltaMiB := float64(m.TotalAlloc-before.TotalAlloc) / (1024 * 1024)
+		t.Logf("Compact Smart cycle %d: HeapAlloc=%.2f MiB HeapInuse=%.2f MiB TotalAllocDelta=%.2f MiB",
+			cycle, heapMiB, float64(m.HeapInuse)/(1024*1024), allocDeltaMiB)
+		if heapMiB > 8.0 {
 			_ = x.Close()
-			t.Fatalf("Smart profile HeapAlloc %.2f MiB exceeds 16 MiB mobile budget (50 MiB iOS NE limit)", heapMiB)
+			mobilejson.ClearCompactGeo()
+			t.Fatalf("Compact Smart HeapAlloc %.2f MiB exceeds 8 MiB budget", heapMiB)
+		}
+		if allocDeltaMiB > 6.0 {
+			_ = x.Close()
+			mobilejson.ClearCompactGeo()
+			t.Fatalf("Compact Smart startup TotalAllocDelta %.2f MiB exceeds 6 MiB budget", allocDeltaMiB)
 		}
 		idrugpath.Physical.Set(false)
 		if p := tun.Active.Load(); p != nil {
@@ -327,6 +431,7 @@ func TestMobileSmartMemoryBudget(t *testing.T) {
 		if err := x.Close(); err != nil {
 			t.Fatalf("cycle %d close failed: %v", cycle, err)
 		}
+		mobilejson.ClearCompactGeo()
 	}
 }
 

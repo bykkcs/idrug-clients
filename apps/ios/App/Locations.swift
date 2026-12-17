@@ -222,7 +222,7 @@ extension Root {
                     ZStack {
                         if transitioning {
                             ProgressView()
-                                 .controlSize(.large)
+                                .controlSize(.large)
                                 .tint(Color.drugMint)
                                 .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.90)))
                         } else {
@@ -231,7 +231,7 @@ extension Root {
                                 .foregroundStyle(LinearGradient(
                                     colors: connected ? [Color.drugLime, .drugLeaf] : [Color.drugLeaf, .drugMint],
                                     startPoint: .topLeading, endPoint: .bottomTrailing))
-                                .rotationEffect(.degrees(reduceMotion || connected ? 0 : -8))
+                                .scaleEffect(reduceMotion || !connected ? 1 : 1.06)
                                 .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.84)))
                                 .contentTransition(.symbolEffect(.replace))
                         }
@@ -239,6 +239,16 @@ extension Root {
                     .frame(width: 132, height: 132)
                     .contentShape(Circle())
                     .liquidGlassOrb(tint: statusTint, active: connected)
+                    .overlay {
+                        Circle()
+                            .trim(from: 0, to: connected ? 1 : 0)
+                            .stroke(LinearGradient(colors: [.drugLime, .drugMint], startPoint: .top, endPoint: .bottom),
+                                    style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                            .opacity(connected ? 0.72 : 0)
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.58), value: connected)
+                            .allowsHitTesting(false)
+                    }
                     .scaleEffect(reduceMotion || !transitioning ? 1 : 0.94)
                     .animation(reduceMotion ? nil : .spring(duration: 0.48, bounce: 0.10), value: transitioning)
                 }

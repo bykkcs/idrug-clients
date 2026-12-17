@@ -168,7 +168,7 @@ extension Server {
                 outs.append([
                     "tag": dnsTag,
                     "protocol": "dns",
-                    "settings": ["rules": [["action": "hijack", "qType": "1,28"], ["action": "drop"]]] as ObjectMap
+                    "settings": ["rules": [["action": "hijack", "qType": "1,28"], ["action": "return"]]] as ObjectMap
                 ])
                 doc["outbounds"] = outs
             }
@@ -196,7 +196,7 @@ extension Server {
             }
 
             // Guarantee an unscoped encrypted fallback DNS server so general domains never leak to scoped servers[0].
-            do {
+            if dnsObj["servers"] == nil || dnsObj["servers"] is [Any] {
                 var servers = dnsObj["servers"] as? [Any] ?? []
                 let hasUnscoped = servers.contains { entry in
                     if entry is String { return true }

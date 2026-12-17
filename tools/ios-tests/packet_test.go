@@ -18,8 +18,37 @@ import (
 
 	"github.com/xtls/xray-core/common/idrugpath"
 	"github.com/xtls/xray-core/common/retry"
-	"github.com/xtls/xray-core/core"
-	_ "github.com/xtls/xray-core/main/distro/all"
+	_ "github.com/xtls/xray-core/app/dispatcher"
+	_ "github.com/xtls/xray-core/app/dns"
+	_ "github.com/xtls/xray-core/app/dns/fakedns"
+	_ "github.com/xtls/xray-core/app/log"
+	_ "github.com/xtls/xray-core/app/observatory"
+	_ "github.com/xtls/xray-core/app/observatory/burst"
+	_ "github.com/xtls/xray-core/app/policy"
+	_ "github.com/xtls/xray-core/app/proxyman/inbound"
+	_ "github.com/xtls/xray-core/app/proxyman/outbound"
+	_ "github.com/xtls/xray-core/app/router"
+	_ "github.com/xtls/xray-core/app/stats"
+	_ "github.com/xtls/xray-core/proxy/blackhole"
+	_ "github.com/xtls/xray-core/proxy/dns"
+	_ "github.com/xtls/xray-core/proxy/freedom"
+	_ "github.com/xtls/xray-core/proxy/http"
+	_ "github.com/xtls/xray-core/proxy/loopback"
+	_ "github.com/xtls/xray-core/proxy/shadowsocks"
+	_ "github.com/xtls/xray-core/proxy/socks"
+	_ "github.com/xtls/xray-core/proxy/trojan"
+	_ "github.com/xtls/xray-core/proxy/vless/outbound"
+	_ "github.com/xtls/xray-core/proxy/vmess/outbound"
+	_ "github.com/xtls/xray-core/proxy/wireguard"
+	_ "github.com/xtls/xray-core/transport/internet/headers/http"
+	_ "github.com/xtls/xray-core/transport/internet/headers/noop"
+	_ "github.com/xtls/xray-core/transport/internet/httpupgrade"
+	_ "github.com/xtls/xray-core/transport/internet/reality"
+	_ "github.com/xtls/xray-core/transport/internet/tagged/taggedimpl"
+	_ "github.com/xtls/xray-core/transport/internet/tcp"
+	_ "github.com/xtls/xray-core/transport/internet/tls"
+	_ "github.com/xtls/xray-core/transport/internet/udp"
+	_ "github.com/xtls/xray-core/transport/internet/websocket"
 	"github.com/xtls/xray-core/mobilejson"
 	"github.com/xtls/xray-core/proxy/tun"
 )
@@ -60,7 +89,7 @@ func TestMobileUDP(t *testing.T) {
 	cfg := fmt.Sprintf(`{"inbounds":[{"protocol":"tun","settings":{"name":"packetFlow","mtu":1400}}],"outbounds":[{"protocol":"freedom","settings":{"redirect":"%s"}}]}`, server.LocalAddr())
 	for i := 0; i < 2; i++ {
 		func() {
-			x, err := core.StartInstance("json", []byte(cfg))
+			x, err := mobilejson.Start([]byte(cfg))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -90,6 +119,33 @@ func TestMobileUDP(t *testing.T) {
 	}
 }
 
+// A type 65 query should receive a local NODATA response, never wait on
+// the provider, system resolver or a remote endpoint.
+func checkHTTPSQuery(t *testing.T, p *tun.PacketPort) {
+	t.Helper()
+	packet := []byte{69, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 198, 18, 0, 1, 1, 1, 1, 1, 128, 1, 0, 53, 0, 0, 0, 0}
+	packet = append(packet, 0x47, 0x11, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+	packet = append(packet, "\x07example\x03org\x00\x00\x41\x00\x01"...)
+	binary.BigEndian.PutUint16(packet[2:], uint16(len(packet)))
+	binary.BigEndian.PutUint16(packet[24:], uint16(len(packet)-20))
+	var sum uint32
+	for n := 0; n < 20; n += 2 {
+		sum += uint32(binary.BigEndian.Uint16(packet[n:]))
+	}
+	binary.BigEndian.PutUint16(packet[10:], ^uint16(sum>>16+sum&65535))
+	p.In <- packet
+	select {
+	case reply := <-p.Out:
+		defer tun.ReleasePacket(reply)
+		if len(reply) < 40 || !bytes.Equal(reply[28:30], packet[28:30]) ||
+			reply[30]&128 == 0 || reply[31]&15 != 0 || binary.BigEndian.Uint16(reply[34:36]) != 0 {
+			t.Fatal("expected a matching NOERROR response with no answers")
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("Smart DNS: timeout waiting for HTTPS query response")
+	}
+}
+
 func TestMobileSwiftProfiles(t *testing.T) {
 	dir := os.Getenv("IOS_SMART_OUTPUT")
 	if dir == "" {
@@ -111,10 +167,13 @@ func TestMobileSwiftProfiles(t *testing.T) {
 			_ = x.Close()
 			t.Fatal("no active packet port")
 		}
-		_ = p.Close()
-		_ = x.Close()
+		func() {
+			defer x.Close()
+			defer p.Close()
+			checkHTTPSQuery(t, p)
+		}()
 		debug.FreeOSMemory()
-		t.Logf("Swift smart-%d started and stopped", i)
+		t.Logf("Swift smart-%d started, answered HTTPS DNS query and stopped", i)
 	}
 }
 

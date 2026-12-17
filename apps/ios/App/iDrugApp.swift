@@ -253,7 +253,7 @@ struct Root: View {
             }
         case .logout:
             Button("Выйти", role: .destructive) {
-                client.run { try client.logout() }
+                client.run { try await client.logout() }
             }
         }
         Button("Отмена", role: .cancel) {}

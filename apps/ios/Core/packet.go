@@ -37,17 +37,18 @@ func ReleasePacket(b []byte) {
 }
 
 type PacketPort struct {
-	In, Out chan []byte
-	Done    chan struct{}
-	once    sync.Once
+	In, Out    chan []byte
+	Done       chan struct{}
+	PendingOut []byte
+	once       sync.Once
 }
 
 var Active atomic.Pointer[PacketPort]
 
 func NewTun(*Config) (Tun, error) {
 	p := &PacketPort{
-		In:   make(chan []byte, 64),
-		Out:  make(chan []byte, 64),
+		In:   make(chan []byte, 128),
+		Out:  make(chan []byte, 128),
 		Done: make(chan struct{}),
 	}
 	if !Active.CompareAndSwap(nil, p) {
@@ -64,6 +65,10 @@ func (p *PacketPort) Close() error {
 	p.once.Do(func() {
 		Active.CompareAndSwap(p, nil)
 		close(p.Done)
+		if p.PendingOut != nil {
+			ReleasePacket(p.PendingOut)
+			p.PendingOut = nil
+		}
 	})
 	return nil
 }

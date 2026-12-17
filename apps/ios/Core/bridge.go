@@ -172,6 +172,9 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 		appendDiag("start aborted: already active or superseded")
 		return -1
 	}
+	// Reset process-global path/sleep gates on every fresh start inside a warm NE process.
+	netAvailable.Store(true)
+	devSleeping.Store(false)
 	updatePhysicalGate()
 
 	if pw != nil {
@@ -269,6 +272,7 @@ func DrugNetworkChanged(available C.int) {
 		if hasXray {
 			splithttp.RetireRuntimeDialers()
 			grpc.RetireRuntimeDialers()
+			hysteria.CloseRuntimeDialers()
 		}
 		rebindWire()
 	}
@@ -291,6 +295,7 @@ func DrugSetSleep(sleeping C.int) {
 		if hasXray {
 			splithttp.RetireRuntimeDialers()
 			grpc.RetireRuntimeDialers()
+			hysteria.CloseRuntimeDialers()
 		}
 		rebindWire()
 	}
@@ -343,10 +348,15 @@ func DrugReadBatch(data unsafe.Pointer, capBytes C.int, sizes *C.uint16_t, maxPa
 	lens := unsafe.Slice((*uint16)(unsafe.Pointer(sizes)), int(maxPackets))
 
 	var first []byte
-	select {
-	case <-p.Done:
-		return -1
-	case first = <-p.Out:
+	if p.PendingOut != nil {
+		first = p.PendingOut
+		p.PendingOut = nil
+	} else {
+		select {
+		case <-p.Done:
+			return -1
+		case first = <-p.Out:
+		}
 	}
 
 	offset := 0
@@ -359,10 +369,10 @@ func DrugReadBatch(data unsafe.Pointer, capBytes C.int, sizes *C.uint16_t, maxPa
 			return true
 		}
 		if offset+l > len(dst) {
-			// Put back only if channel has room; otherwise drop cleanly under pressure.
-			select {
-			case p.Out <- v:
-			default:
+			// Preserve strict FIFO ordering by holding the overflow packet at the head for the next batch.
+			if p.PendingOut == nil {
+				p.PendingOut = v
+			} else {
 				tun.ReleasePacket(v)
 			}
 			return false

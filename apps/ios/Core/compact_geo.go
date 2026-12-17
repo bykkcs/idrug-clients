@@ -15,7 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 )
 
-const compactGeoMagic = "iDrugGeo1"
+const compactGeoMagic = "iDrugGeo2"
 
 // CompactDomainSet stores domain rules as pointer-free sorted 64-bit FNV-1a hashes.
 // 20,000 domains occupy ~160 KB instead of ~18 MiB of protobuf + MPH structures.
@@ -27,10 +27,10 @@ type CompactDomainSet struct {
 }
 
 // CompactIPSet stores coalesced IPv4 ranges as packed (start<<32 | end) uint64s
-// and IPv6 /64 prefixes as [startHi, endHi] pairs — zero GC pointers.
+// and exact 128-bit IPv6 ranges as [startHi, startLo, endHi, endLo] — zero GC pointers.
 type CompactIPSet struct {
 	V4 []uint64
-	V6 [][2]uint64
+	V6 [][4]uint64
 }
 
 type CompactGeo struct {
@@ -147,14 +147,62 @@ func (s *CompactIPSet) MatchIP(ip net.IP) bool {
 	}
 	if len(ip) == 16 && len(s.V6) > 0 {
 		hi := binary.BigEndian.Uint64(ip[:8])
+		lo := binary.BigEndian.Uint64(ip[8:16])
 		idx := sort.Search(len(s.V6), func(i int) bool {
-			return s.V6[i][1] >= hi
+			return cmpU128(s.V6[i][2], s.V6[i][3], hi, lo) >= 0
 		})
 		if idx < len(s.V6) {
-			return hi >= s.V6[idx][0]
+			return cmpU128(hi, lo, s.V6[idx][0], s.V6[idx][1]) >= 0
 		}
 	}
 	return false
+}
+
+func cmpU128(aHi, aLo, bHi, bLo uint64) int {
+	if aHi < bHi {
+		return -1
+	}
+	if aHi > bHi {
+		return 1
+	}
+	if aLo < bLo {
+		return -1
+	}
+	if aLo > bLo {
+		return 1
+	}
+	return 0
+}
+
+func incU128(hi, lo uint64) (uint64, uint64, bool) {
+	if lo < ^uint64(0) {
+		return hi, lo + 1, true
+	}
+	if hi < ^uint64(0) {
+		return hi + 1, 0, true
+	}
+	return hi, lo, false
+}
+
+func ipv6PrefixRange(ip16 []byte, bits int) [4]uint64 {
+	hi := binary.BigEndian.Uint64(ip16[:8])
+	lo := binary.BigEndian.Uint64(ip16[8:16])
+	switch {
+	case bits <= 0:
+		return [4]uint64{0, 0, ^uint64(0), ^uint64(0)}
+	case bits < 64:
+		mask := (uint64(1) << (64 - bits)) - 1
+		sHi := hi &^ mask
+		return [4]uint64{sHi, 0, sHi | mask, ^uint64(0)}
+	case bits == 64:
+		return [4]uint64{hi, 0, hi, ^uint64(0)}
+	case bits < 128:
+		mask := (uint64(1) << (128 - bits)) - 1
+		sLo := lo &^ mask
+		return [4]uint64{hi, sLo, hi, sLo | mask}
+	default:
+		return [4]uint64{hi, lo, hi, lo}
+	}
 }
 
 func mergeV4Ranges(ranges []uint64) []uint64 {
@@ -181,31 +229,23 @@ func mergeV4Ranges(ranges []uint64) []uint64 {
 	return out
 }
 
-func mergeV6Ranges(ranges [][2]uint64) [][2]uint64 {
+func mergeV6Ranges(ranges [][4]uint64) [][4]uint64 {
 	if len(ranges) <= 1 {
 		return ranges
 	}
-	slices.SortFunc(ranges, func(a, b [2]uint64) int {
-		if a[0] < b[0] {
-			return -1
+	slices.SortFunc(ranges, func(a, b [4]uint64) int {
+		if c := cmpU128(a[0], a[1], b[0], b[1]); c != 0 {
+			return c
 		}
-		if a[0] > b[0] {
-			return 1
-		}
-		if a[1] < b[1] {
-			return -1
-		}
-		if a[1] > b[1] {
-			return 1
-		}
-		return 0
+		return cmpU128(a[2], a[3], b[2], b[3])
 	})
 	out := ranges[:0]
 	cur := ranges[0]
 	for _, r := range ranges[1:] {
-		if r[0] <= cur[1] || (cur[1] < ^uint64(0) && r[0] == cur[1]+1) {
-			if r[1] > cur[1] {
-				cur[1] = r[1]
+		nextHi, nextLo, ok := incU128(cur[2], cur[3])
+		if cmpU128(r[0], r[1], cur[2], cur[3]) <= 0 || (ok && cmpU128(r[0], r[1], nextHi, nextLo) <= 0) {
+			if cmpU128(r[2], r[3], cur[2], cur[3]) > 0 {
+				cur[2], cur[3] = r[2], r[3]
 			}
 		} else {
 			out = append(out, cur)
@@ -296,7 +336,7 @@ func CompileCompactGeoFromJSON(raw []byte) ([]byte, error) {
 	writeU32(uint32(len(table.IP)))
 	for code, entries := range table.IP {
 		var v4 []uint64
-		var v6 [][2]uint64
+		var v6 [][4]uint64
 		for _, e := range entries {
 			p, err := netip.ParsePrefix(e)
 			if err != nil {
@@ -322,17 +362,7 @@ func CompileCompactGeoFromJSON(raw []byte) ([]byte, error) {
 				v4 = append(v4, uint64(start)<<32|uint64(end))
 			} else if addr.Is6() {
 				b := addr.As16()
-				hi := binary.BigEndian.Uint64(b[:8])
-				bits := p.Bits()
-				var endHi uint64
-				if bits >= 64 {
-					endHi = hi
-				} else if bits == 0 {
-					endHi = ^uint64(0)
-				} else {
-					endHi = hi | ((uint64(1) << (64 - bits)) - 1)
-				}
-				v6 = append(v6, [2]uint64{hi, endHi})
+				v6 = append(v6, ipv6PrefixRange(b[:], p.Bits()))
 			}
 		}
 		v4 = mergeV4Ranges(v4)
@@ -347,6 +377,8 @@ func CompileCompactGeoFromJSON(raw []byte) ([]byte, error) {
 		for _, r := range v6 {
 			writeU64(r[0])
 			writeU64(r[1])
+			writeU64(r[2])
+			writeU64(r[3])
 		}
 	}
 
@@ -482,14 +514,16 @@ func LoadCompactGeo(data []byte) (*CompactGeo, error) {
 		if !ok || v6Len > 200000 {
 			return nil, errors.New("invalid v6 count")
 		}
-		v6 := make([][2]uint64, v6Len)
+		v6 := make([][4]uint64, v6Len)
 		for j := uint32(0); j < v6Len; j++ {
-			lo, ok1 := readU64()
-			hi, ok2 := readU64()
-			if !ok1 || !ok2 {
+			sHi, ok1 := readU64()
+			sLo, ok2 := readU64()
+			eHi, ok3 := readU64()
+			eLo, ok4 := readU64()
+			if !ok1 || !ok2 || !ok3 || !ok4 {
 				return nil, errors.New("truncated v6")
 			}
-			v6[j] = [2]uint64{lo, hi}
+			v6[j] = [4]uint64{sHi, sLo, eHi, eLo}
 		}
 		g.IPs[code] = &CompactIPSet{V4: v4, V6: v6}
 	}
@@ -787,7 +821,7 @@ func tryBuildCompactIPMatcher(rules []*IPRule) (IPMatcher, bool) {
 	}
 	var sets []*CompactIPSet
 	var inlineV4 []uint64
-	var inlineV6 [][2]uint64
+	var inlineV6 [][4]uint64
 	for _, r := range rules {
 		switch v := r.Value.(type) {
 		case *IPRule_Geoip:
@@ -809,16 +843,7 @@ func tryBuildCompactIPMatcher(rules []*IPRule) (IPMatcher, bool) {
 				}
 				inlineV4 = append(inlineV4, uint64(start&^mask)<<32|uint64(start|mask))
 			} else if len(c.Ip) == 16 {
-				hi := binary.BigEndian.Uint64(c.Ip[:8])
-				var endHi uint64
-				if c.Prefix >= 64 {
-					endHi = hi
-				} else if c.Prefix == 0 {
-					endHi = ^uint64(0)
-				} else {
-					endHi = hi | ((uint64(1) << (64 - c.Prefix)) - 1)
-				}
-				inlineV6 = append(inlineV6, [2]uint64{hi, endHi})
+				inlineV6 = append(inlineV6, ipv6PrefixRange(c.Ip, int(c.Prefix)))
 			}
 		}
 	}

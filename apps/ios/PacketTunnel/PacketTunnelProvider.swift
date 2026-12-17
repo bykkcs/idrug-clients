@@ -326,7 +326,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 guard !packets.isEmpty, state.withLock({ $0.generation == id && $0.running }) else {
                     return true
                 }
-                let ok = packetFlow.writePackets(packets, withProtocols: families)
+                var ok = packetFlow.writePackets(packets, withProtocols: families)
+                if !ok && state.withLock({ $0.generation == id && $0.running }) {
+                    Thread.sleep(forTimeInterval: 0.002)
+                    ok = packetFlow.writePackets(packets, withProtocols: families)
+                }
                 if ok {
                     let receivedBytes = batchBytes
                     state.withLock { s in

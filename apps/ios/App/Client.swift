@@ -459,6 +459,8 @@ struct LibraryState: Codable {
         m.protocolConfiguration = p
         m.localizedDescription = "iDrug Connections"
         m.isEnabled = true
+        m.isOnDemandEnabled = killSwitch
+        m.onDemandRules = killSwitch ? [NEOnDemandRuleConnect()] : nil
         record("VPN #\(attempt) · сохранение настроек")
         try await m.saveToPreferences()
         record("VPN · проверка настроек")
@@ -484,11 +486,29 @@ struct LibraryState: Codable {
         sync()
     }
 
+    private func stopActiveTunnel() async {
+        if let m = manager, m.isOnDemandEnabled {
+            m.isOnDemandEnabled = false
+            m.onDemandRules = nil
+            try? await m.saveToPreferences()
+        }
+        manager?.connection.stopVPNTunnel()
+    }
+
+    private func purgeSystemVPNProfile() async {
+        await stopActiveTunnel()
+        if let m = manager {
+            try? await m.removeFromPreferences()
+            manager = nil
+        }
+        sync()
+    }
+
     func toggle(dns: String, killSwitch: Bool = false) async throws {
         await restoreVPN()
         if let vpnIssue { throw ApiError.networkError(vpnIssue) }
         if !inactive {
-            manager?.connection.stopVPNTunnel()
+            await stopActiveTunnel()
             sync()
             return
         }
@@ -502,7 +522,7 @@ struct LibraryState: Codable {
         runVPN {
             await self.restoreVPN()
             if let issue = self.vpnIssue { throw ApiError.networkError(issue) }
-            self.manager?.connection.stopVPNTunnel()
+            await self.stopActiveTunnel()
             for _ in 0..<40 {
                 self.sync()
                 if self.inactive { break }
@@ -535,6 +555,7 @@ struct LibraryState: Codable {
         UserDefaults.standard.removeObject(forKey: "lastRefresh")
         bytes = []
         started = nil
+        await purgeSystemVPNProfile()
     }
 
     func restoreSubscription() async throws {
@@ -776,9 +797,9 @@ struct LibraryState: Codable {
         expiry = ""
     }
 
-    func logout() throws {
+    func logout() async throws {
         if library.official {
-            manager?.connection.stopVPNTunnel()
+            await purgeSystemVPNProfile()
             try commit(LibraryState())
         }
         try Vault.save("jwt", nil)

@@ -124,6 +124,12 @@ final class ExtendedTests: XCTestCase {
         let obs = try XCTUnwrap(runtimeDoc["observatory"] as? [String: Any])
         XCTAssertEqual(obs["probeInterval"] as? String, "180s")
         XCTAssertEqual(obs["enableConcurrency"] as? Bool, false)
+
+        var burstDoc: ObjectMap = ["burstObservatory": ["pingConfig": ["interval": "30s", "sampling": 10]]]
+        Server.clampMobileObservatory(&burstDoc)
+        let burstPing = try XCTUnwrap((burstDoc["burstObservatory"] as? ObjectMap)?["pingConfig"] as? ObjectMap)
+        XCTAssertEqual(burstPing["interval"] as? String, "180s")
+        XCTAssertEqual(burstPing["sampling"] as? Int, 2)
     }
 
     func testWire() throws {

@@ -9,11 +9,23 @@ import UIKit
         _ application: UIApplication,
         didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        if Bundle.main.url(forResource: "GoogleService-Info", withExtension: "plist") != nil {
-            FirebaseApp.configure()
-            Analytics.setAnalyticsCollectionEnabled(UserDefaults.standard.bool(forKey: "analytics"))
-        }
+        Self.configureFirebaseIfNeeded()
         return true
+    }
+
+    func application(
+        _ app: UIApplication,
+        open url: URL,
+        options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+    ) -> Bool {
+        GIDSignIn.sharedInstance.handle(url)
+    }
+
+    static func configureFirebaseIfNeeded() {
+        guard FirebaseApp.app() == nil,
+              Bundle.main.url(forResource: "GoogleService-Info", withExtension: "plist") != nil else { return }
+        FirebaseApp.configure()
+        Analytics.setAnalyticsCollectionEnabled(UserDefaults.standard.bool(forKey: "analytics"))
     }
 
     static func changeAnalytics(_ enabled: Bool) {
@@ -25,11 +37,12 @@ import UIKit
 
 extension Client {
     func renewFirebaseSessionToken() async throws -> String? {
+        AppDelegate.configureFirebaseIfNeeded()
         guard let app = FirebaseApp.app(),
               let user = Auth.auth().currentUser else { return nil }
         let firebaseToken = try await user.getIDToken(forcingRefresh: true)
         let bundleId = app.options.bundleID
-        let versionCode = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 7
+        let versionCode = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 16
         let body: [String: Any] = [
             "idToken": firebaseToken,
             "redirect": "ios",
@@ -47,22 +60,34 @@ extension Client {
 
     func googleLogin() {
         guard !busy, !loginActive else { return }
+        AppDelegate.configureFirebaseIfNeeded()
         guard let config = FirebaseApp.app()?.options,
-              let id = config.clientID,
-              config.bundleID == Bundle.main.bundleIdentifier else {
-            warning = "Настройки Google не совпадают с Bundle ID. При подписи сохраните pw.idrug.connections."
+              let id = config.clientID, !id.isEmpty else {
+            record("Firebase: GoogleService-Info.plist не настроен или отсутствует CLIENT_ID")
+            warning = "Firebase не настроен в сборке. Проверьте GoogleService-Info.plist."
             return
         }
-        guard let controller = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .first(where: { $0.activationState == .foregroundActive })?
-            .keyWindow?.rootViewController else {
+        let actualBundleID = Bundle.main.bundleIdentifier ?? ""
+        let bundleMismatch = actualBundleID != config.bundleID
+        if bundleMismatch {
+            record("Firebase: Bundle ID '\(actualBundleID)' отличается от '\(config.bundleID)'")
+        }
+
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let keyWindow = activeScene?.windows.first(where: \.isKeyWindow)
+            ?? activeScene?.windows.first
+            ?? scenes.flatMap(\.windows).first(where: \.isKeyWindow)
+            ?? scenes.flatMap(\.windows).first
+        guard let controller = keyWindow?.rootViewController else {
+            record("Google Sign-In: не найден rootViewController")
             warning = "Не удалось открыть окно Google. Повторите вход."
             return
         }
         var presenter = controller
         while let next = presenter.presentedViewController { presenter = next }
 
+        record("Google/Firebase: запуск входа")
         run {
             let google = GIDSignIn.sharedInstance
             google.configuration = GIDConfiguration(clientID: id)
@@ -70,12 +95,20 @@ extension Client {
             do {
                 result = try await google.signIn(withPresenting: presenter)
             } catch {
-                if (error as NSError).code == -5 { return }
-                throw ApiError.networkError("Google · ошибка входа \((error as NSError).code)")
+                let ns = error as NSError
+                if ns.code == -5 {
+                    self.record("Google Sign-In: отменено пользователем")
+                    return
+                }
+                let hint = bundleMismatch ? " (при подписи сохраните Bundle ID \(config.bundleID))" : ""
+                self.record("Google Sign-In ошибка: \(ns.domain) (\(ns.code)) · \(ns.localizedDescription)")
+                throw ApiError.networkError("Google · \(ns.localizedDescription) (\(ns.code))\(hint)")
             }
             guard let token = result.user.idToken?.tokenString else {
+                self.record("Google Sign-In: отсутствует idToken")
                 throw ApiError.invalidResponse
             }
+            self.record("Google Sign-In: токен получен, вход в Firebase")
             let credential = GoogleAuthProvider.credential(
                 withIDToken: token,
                 accessToken: result.user.accessToken.tokenString
@@ -83,7 +116,8 @@ extension Client {
             do {
                 let session = try await Auth.auth().signIn(with: credential)
                 let firebase = try await session.user.getIDToken(forcingRefresh: true)
-                let versionCode = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 7
+                self.record("Firebase Auth: токен получен, обмен с сервером iDrug")
+                let versionCode = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 16
                 let body: [String: Any] = [
                     "idToken": firebase,
                     "redirect": "ios",
@@ -97,21 +131,30 @@ extension Client {
                     body: JSONSerialization.data(withJSONObject: body)
                 )
                 guard let jwt = SessionExchange.token(data) else {
+                    self.record("Backend /auth/firebase: ответ без JWT")
                     throw ApiError.invalidResponse
                 }
                 try await self.refresh(jwt)
                 self.google = true
+                self.record("Firebase: вход в аккаунт iDrug выполнен")
             } catch {
                 if !self.signedIn { self.clearGoogle() }
+                let ns = error as NSError
+                self.record("Firebase ошибка: \(ns.domain) (\(ns.code)) · \(ns.localizedDescription)")
                 if error is ApiError || error is SubscriptionError { throw error }
-                throw ApiError.networkError("Firebase · ошибка авторизации \((error as NSError).code)")
+                let hint = bundleMismatch ? " (проверьте Bundle ID \(config.bundleID))" : ""
+                throw ApiError.networkError("Firebase · \(ns.localizedDescription) (\(ns.code))\(hint)")
             }
         }
     }
 
     func googleCallback(_ url: URL) -> Bool {
+        AppDelegate.configureFirebaseIfNeeded()
         guard let id = FirebaseApp.app()?.options.clientID,
-              url.scheme == id.split(separator: ".").reversed().joined(separator: ".") else { return false }
+              let scheme = url.scheme?.lowercased(),
+              scheme == id.split(separator: ".").reversed().joined(separator: ".").lowercased() else {
+            return false
+        }
         return GIDSignIn.sharedInstance.handle(url)
     }
 

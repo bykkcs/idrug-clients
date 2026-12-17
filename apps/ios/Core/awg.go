@@ -151,7 +151,7 @@ func prepareWire(raw []byte) (*preparedWire, error) {
 				return nil, fmt.Errorf("wire endpoint resolve %s: %w", trimmed, err)
 			}
 			lines[i] = "endpoint=" + resolved
-			if currentPub != "" && net.ParseIP(strings.Split(trimmed, ":")[0]) == nil {
+			if epHost, _, splitErr := net.SplitHostPort(trimmed); splitErr == nil && currentPub != "" && net.ParseIP(epHost) == nil {
 				endpoints = append(endpoints, wireEndpoint{pubHex: currentPub, host: trimmed})
 			}
 		}

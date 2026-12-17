@@ -234,6 +234,14 @@ public final class ApiClient {
                 throw ApiError.expired
             }
             guard (200...299).contains(http.statusCode) else {
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let detail = (obj["detail"] as? String)
+                        ?? (obj["message"] as? String)
+                        ?? (obj["error"] as? String)
+                    if let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        throw ApiError.networkError("\(detail) (HTTP \(http.statusCode))")
+                    }
+                }
                 throw ApiError.serverError(http.statusCode)
             }
             return data
@@ -346,7 +354,8 @@ public final class ApiClient {
 
     nonisolated private static func geoHash(_ name: String) async throws -> String {
         let data = try await geoAsset(name + ".sha256", limit: 256)
-        guard let hash = String(data: data, encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let raw = String(data: data, encoding: .ascii),
+              let hash = raw.split(whereSeparator: \.isWhitespace).first.map(String.init),
               hash.count == 64, hash.allSatisfy({ $0.isHexDigit }) else { throw SubscriptionError.invalid }
         return hash.lowercased()
     }

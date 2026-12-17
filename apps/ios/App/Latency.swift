@@ -36,30 +36,46 @@ extension Server {
     }
 
     func measure() async throws -> Int {
+        // UDP is connectionless in Network.framework and reports .ready locally (~1 ms) without contacting the peer.
+        guard !wire else {
+            throw ApiError.networkError("Замер TCP-задержки недоступен для WireGuard/AmneziaWG")
+        }
         guard let target = endpointAddress(),
               let port = NWEndpoint.Port(rawValue: target.port) else {
             throw ApiError.invalidInput
         }
-        // WireGuard endpoints speak UDP only; probing TCP on a WG port often times out, so use TCP for Xray and fast DNS+UDP/TCP reachability as appropriate.
-        let params: NWParameters = wire ? .udp : .tcp
-        let connection = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: params)
+        let connection = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: .tcp)
         let start = DispatchTime.now()
         let stream = AsyncStream<Int> { continuation in
+            let timer = DispatchSource.makeTimerSource(queue: Self.latencyQueue)
+            timer.schedule(deadline: .now() + 4)
+            timer.setEventHandler {
+                connection.cancel()
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                timer.cancel()
+                connection.cancel()
+            }
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
                     let elapsed = Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
+                    timer.cancel()
                     continuation.yield(max(1, elapsed))
                     continuation.finish()
                 case .failed, .cancelled:
+                    timer.cancel()
+                    continuation.finish()
+                case .waiting:
+                    timer.cancel()
+                    connection.cancel()
                     continuation.finish()
                 default:
                     break
                 }
             }
-            Self.latencyQueue.asyncAfter(deadline: .now() + 4) {
-                continuation.finish()
-            }
+            timer.resume()
             connection.start(queue: Self.latencyQueue)
         }
         defer { connection.cancel() }

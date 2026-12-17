@@ -80,8 +80,11 @@ extension Server {
         if var burst = doc["burstObservatory"] as? ObjectMap {
             var ping = burst["pingConfig"] as? ObjectMap ?? [:]
             ping["interval"] = clampedInterval(ping["interval"] as? String, minimumSeconds: 180)
-            if let sampling = ping["samplingCount"] as? Int, sampling > 2 {
-                ping["samplingCount"] = 2
+            if let sampling = ping["sampling"] as? Int, sampling > 2 {
+                ping["sampling"] = 2
+            } else if let legacy = ping["samplingCount"] as? Int {
+                ping.removeValue(forKey: "samplingCount")
+                ping["sampling"] = min(legacy, 2)
             }
             burst["pingConfig"] = ping
             doc["burstObservatory"] = burst
@@ -126,7 +129,11 @@ extension Server {
                 guard !value.hasPrefix("ext:") else { throw SubscriptionError.unsupported }
                 if value.hasPrefix("geoip:") || value.hasPrefix("geosite:") {
                     let code = String(value.drop(while: { $0 != ":" }).dropFirst()).lowercased()
-                    if let items = resources[kind]?[code] ?? fallbackResources[kind]?[code] {
+                    let alias = (kind == "ip" && code == "ru") ? "ru-country" : code
+                    if let items = resources[kind]?[code]
+                        ?? fallbackResources[kind]?[code]
+                        ?? resources[kind]?[alias]
+                        ?? fallbackResources[kind]?[alias] {
                         guard items.count <= budget else { throw SubscriptionError.tooLarge }
                         budget -= items.count
                         rows.append(contentsOf: items)
@@ -185,15 +192,41 @@ extension Server {
         var rules = routing["rules"] as? [ObjectMap] ?? []
 
         try policy.apply(to: &rules, outbounds: &outs)
+
+        let prefs = UserDefaults.standard
+        let enableSniffer = prefs.object(forKey: "ruleSniffer") as? Bool ?? true
+        let enableDnsHijack = prefs.object(forKey: "ruleDnsHijack") as? Bool ?? true
+        let blockQuic = prefs.bool(forKey: "ruleBlockQuic")
+
+        if blockQuic {
+            let existingBlockTag = outs.first(where: { ($0["protocol"] as? String) == "blackhole" })?["tag"] as? String
+            var blockTag = existingBlockTag ?? "idrug-block"
+            let tags = Set(outs.compactMap { $0["tag"] as? String })
+            while existingBlockTag == nil && tags.contains(blockTag) { blockTag += "-" }
+            if existingBlockTag == nil {
+                outs.append(["tag": blockTag, "protocol": "blackhole"])
+            }
+            rules.insert([
+                "type": "field",
+                "inboundTag": ["packet"],
+                "network": "udp",
+                "port": "443",
+                "outboundTag": blockTag
+            ] as ObjectMap, at: 0)
+        }
+
         doc["outbounds"] = outs
-        // Ensure TUN sniffing is active whenever routing rules inspect domains.
+        // Ensure TUN sniffing is active whenever routing rules inspect domains and user enabled Sniffer.
         let hasDomainRules = rules.contains { $0["domain"] != nil }
-        if hasDomainRules || doc["dns"] != nil {
+        if enableSniffer && (hasDomainRules || doc["dns"] != nil) {
             inputs[0]["sniffing"] = [
                 "enabled": true,
                 "destOverride": ["http", "tls", "quic"],
                 "routeOnly": true
             ] as ObjectMap
+            doc["inbounds"] = inputs
+        } else if !enableSniffer {
+            inputs[0]["sniffing"] = ["enabled": false] as ObjectMap
             doc["inbounds"] = inputs
         }
 
@@ -204,10 +237,17 @@ extension Server {
             let tags = Set(outs.compactMap { $0["tag"] as? String })
             while existingDnsTag == nil && tags.contains(dnsTag) { dnsTag += "-" }
             if existingDnsTag == nil {
+                // Hijack A/AAAA (1,28), suppress HTTPS/SVCB (64,65) to prevent ECH/QUIC leaks, forward TXT/SRV/MX/PTR via proxy.
                 outs.append([
                     "tag": dnsTag,
                     "protocol": "dns",
-                    "settings": ["rules": [["action": "hijack", "qType": "1,28"], ["action": "return"]]] as ObjectMap
+                    "settings": [
+                        "rules": [
+                            ["action": "hijack", "qType": "1,28"],
+                            ["action": "return", "qType": "64,65"],
+                            ["action": "direct"]
+                        ]
+                    ] as ObjectMap
                 ])
                 doc["outbounds"] = outs
             }
@@ -223,7 +263,7 @@ extension Server {
                     && r["ip"] == nil && r["domain"] == nil
                     && (r["outboundTag"] != nil || r["balancerTag"] != nil)
             }
-            if !hasPort53Rule {
+            if enableDnsHijack && !hasPort53Rule {
                 let hijack: ObjectMap = [
                     "type": "field",
                     "inboundTag": ["packet"],
@@ -234,28 +274,51 @@ extension Server {
                 rules.insert(hijack, at: 0)
             }
 
-            // Guarantee an unscoped encrypted fallback DNS server so general domains never leak to scoped servers[0].
+            // Guarantee an unscoped encrypted fallback DNS server and align DNS with SitePolicy (no RU DNS leaks in Global/Proxy mode).
             if dnsObj["servers"] == nil || dnsObj["servers"] is [Any] {
+                let dohMap = [
+                    "1.1.1.1": "https://1.1.1.1/dns-query",
+                    "1.0.0.1": "https://1.0.0.1/dns-query",
+                    "8.8.8.8": "https://8.8.8.8/dns-query",
+                    "8.8.4.4": "https://8.8.4.4/dns-query",
+                    "9.9.9.9": "https://dns.quad9.net/dns-query",
+                    "94.140.14.14": "https://dns.adguard-dns.com/dns-query",
+                    "94.140.15.15": "https://dns.adguard-dns.com/dns-query"
+                ]
+                let trimmedDns = dns.trimmingCharacters(in: .whitespacesAndNewlines)
+                let preferredServer = dohMap[trimmedDns] ?? (trimmedDns.isEmpty ? "https://1.1.1.1/dns-query" : trimmedDns)
                 var servers = dnsObj["servers"] as? [Any] ?? []
-                let hasUnscoped = servers.contains { entry in
-                    if entry is String { return true }
-                    if let map = entry as? ObjectMap {
-                        return map["skipFallback"] as? Bool != true && (map["domains"] as? [String] ?? []).isEmpty
+
+                if policy.global {
+                    // Strip scoped Russian direct resolvers so "Всё через VPN" never leaks DNS to 77.88.8.8.
+                    servers = [preferredServer]
+                } else {
+                    if let forcedDomains = try? SitePolicy.domains(policy.proxy), !forcedDomains.isEmpty {
+                        servers.insert([
+                            "address": preferredServer,
+                            "domains": forcedDomains
+                        ] as ObjectMap, at: 0)
                     }
-                    return false
+                    let hasUnscoped = servers.contains { entry in
+                        if entry is String { return true }
+                        if let map = entry as? ObjectMap {
+                            return map["skipFallback"] as? Bool != true && (map["domains"] as? [String] ?? []).isEmpty
+                        }
+                        return false
+                    }
+                    if !hasUnscoped {
+                        servers.append(preferredServer)
+                    } else if trimmedDns != "1.1.1.1" {
+                        // Respect explicit user DNS choice when replacing the default unscoped resolver.
+                        for idx in servers.indices {
+                            if let s = servers[idx] as? String, s == "https://1.1.1.1/dns-query" || s == "1.1.1.1" {
+                                servers[idx] = preferredServer
+                            }
+                        }
+                    }
                 }
-                if !hasUnscoped {
-                    let dohMap = [
-                        "1.1.1.1": "https://1.1.1.1/dns-query",
-                        "1.0.0.1": "https://1.0.0.1/dns-query",
-                        "8.8.8.8": "https://8.8.8.8/dns-query",
-                        "8.8.4.4": "https://8.8.4.4/dns-query",
-                        "9.9.9.9": "https://9.9.9.9/dns-query"
-                    ]
-                    servers.append(dohMap[dns] ?? "https://1.1.1.1/dns-query")
-                    dnsObj["servers"] = servers
-                    doc["dns"] = dnsObj
-                }
+                dnsObj["servers"] = servers
+                doc["dns"] = dnsObj
             }
         }
 
@@ -344,7 +407,14 @@ struct SitePolicy: Sendable {
         }
         if global {
             let directTags = Set(outbounds.filter { $0["protocol"] as? String == "freedom" }.compactMap { $0["tag"] as? String })
-            rules.removeAll { directTags.contains($0["outboundTag"] as? String ?? "") }
+            rules.removeAll { rule in
+                guard directTags.contains(rule["outboundTag"] as? String ?? "") else { return false }
+                let ips = (rule["ip"] as? [String] ?? []).map { $0.lowercased() }
+                let doms = (rule["domain"] as? [String] ?? []).map { $0.lowercased() }
+                let isPrivateLAN = (!ips.isEmpty && ips.allSatisfy { $0 == "geoip:private" })
+                    || (!doms.isEmpty && doms.allSatisfy { $0 == "geosite:private" })
+                return !isPrivateLAN
+            }
             var fallback = target
             fallback["type"] = "field"
             fallback["network"] = "tcp,udp"

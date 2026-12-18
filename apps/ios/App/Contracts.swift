@@ -78,6 +78,67 @@ struct Usage: Codable, Sendable, Equatable {
     }
 }
 
+@MainActor enum VPNPreferenceDeadline {
+    // A missing preferences callback must not leave the UI locked. Both paths
+    // are serialized on MainActor and a late reply cannot replace our manager.
+    static func run<Value>(timeout duration: Duration = .seconds(8),
+        _ work: @escaping @MainActor () async throws -> Value
+    ) async throws -> Value {
+        var result: Result<Value, Error>?
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            let timeout = Task { @MainActor in
+                do { try await Task.sleep(for: duration) } catch { return }
+                guard result == nil else { return }
+                result = .failure(URLError(.timedOut))
+                done.resume()
+            }
+            Task { @MainActor in
+                let loaded: Result<Value, Error>
+                do { loaded = .success(try await work()) }
+                catch { loaded = .failure(error) }
+                guard result == nil else { return }
+                result = loaded
+                timeout.cancel()
+                done.resume()
+            }
+        }
+        guard let result else { throw CancellationError() }
+        return try result.get()
+    }
+}
+
+enum ProfileImportPolicy {
+    // Failure to read NetworkExtension preferences alone is not a library lock.
+    static func allows(vpnLoaded: Bool, restoring: Bool, inactive: Bool,
+                       vpnBusy: Bool, managerInactive: Bool) -> Bool {
+        vpnLoaded && !restoring && inactive && !vpnBusy && managerInactive
+    }
+}
+
+enum VPNConnectionTime {
+    // App tolerance for repeated clock samples, not an identifier. Call only
+    // inside one observed session. Compare to the original, never a moving date.
+    static func normalized(_ sample: Date?, previous: Date?) -> Date? {
+        guard let previous else { return sample }
+        guard let sample else { return previous }
+        return abs(sample.timeIntervalSince(previous)) < 0.1 ? previous : sample
+    }
+}
+
+/// Short-lived guard for one user command. Never log the IPC identifier.
+struct VPNStopIntent {
+    let nonce: String
+    let connectedAt: Date?
+    let sessionID: UUID?
+
+    func matches(nonce current: String, connectedAt date: Date?, sessionID currentID: UUID?) -> Bool {
+        guard nonce == current, sessionID == currentID else { return false }
+        // Connecting can acquire a date and reasserting can temporarily lose it.
+        guard let connectedAt, let date else { return true }
+        return VPNConnectionTime.normalized(date, previous: connectedAt) == connectedAt
+    }
+}
+
 /// Keep the URL used for consent identical to the one sent to the subscription client.
 struct SubscriptionInput: Sendable {
     let text: String
@@ -256,6 +317,13 @@ struct DiagnosticSummary {
     let peakBytes: UInt64?
     let stages: [String]
 
+    // Match only the fixed suffix after the timestamp. Never forward the prefix.
+    private static let stopStages = [
+        "VPN · stop requested", "VPN · On Demand off", "VPN · On Demand save failed",
+        "VPN · stopVPNTunnel sent", "VPN · stop already in progress or complete",
+        "VPN · stop confirmed", "VPN · stop unconfirmed"
+    ]
+
     init(_ lines: [String]) {
         events = lines.count
         var peak: UInt64?
@@ -265,6 +333,8 @@ struct DiagnosticSummary {
             if let item = TunnelCheckpoint(line) {
                 steps.append(item.description)
                 if let value = item.peakBytes { peak = max(peak ?? 0, value) }
+            } else if let stage = Self.stopStages.first(where: { line.hasSuffix("  " + $0) }) {
+                steps.append(stage)
             } else if let range = line.range(of: " · peakBytes=", options: .backwards),
                       let value = UInt64(line[range.upperBound...]) {
                 peak = max(peak ?? 0, value)
@@ -444,6 +514,34 @@ enum IdleMemoryBudget {
 
     static func excess(_ current: UInt64) -> Int {
         current > target ? Int(clamping: current - target) : 0
+    }
+}
+
+/// Only one IPC query may be in flight. A foreground/manual request supersedes
+/// a reply that was already being collected, including a detailed reply.
+struct TunnelPollQueue {
+    private var running = false
+    private var wantsSample = false
+
+    mutating func enqueue(diagnostics: Bool) -> Bool {
+        wantsSample = wantsSample || diagnostics
+        guard !running else { return false }
+        running = true
+        return true
+    }
+
+    mutating func takeSampleRequest() -> Bool {
+        defer { wantsSample = false }
+        return wantsSample
+    }
+
+    mutating func finishAndNeedsRefresh() -> Bool {
+        running = false
+        return takeSampleRequest()
+    }
+
+    mutating func clearPending() {
+        wantsSample = false
     }
 }
 

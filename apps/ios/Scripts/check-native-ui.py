@@ -23,13 +23,14 @@ for name, source in sources.items():
         errors.append(f"{name}: review Liquid Glass functional surfaces in Glass.swift")
 
 for name, patterns in {
-    "Glass.swift": [".buttonStyle(.glass)", ".buttonStyle(.glassProminent)", ".buttonBorderShape(.circle)", ".tabBarMinimizeBehavior(.never)"],
+    "Glass.swift": [".tint(Color.gray)", ".tint(Color.drugForest)", ".buttonStyle(.glass)", ".buttonStyle(.glassProminent)", ".buttonBorderShape(.circle)", ".tabBarMinimizeBehavior(.never)"],
     "iDrugApp.swift": ["TabView(selection: $tab)", "NavigationStack", "arrow.trianglehead.swap", "arrow.triangle.swap"],
     "Account.swift": ['"tab.support"', '"profile.settings"', "SettingsScreen(client: client)", "LinkedAccounts(client: client)"],
+    "TunnelLogView.swift": [".task(id: refreshKey)", '"memory.app"', '"memory.app.timestamp"', '"memory.tunnel"'],
     "LinkedAccounts.swift": ["Привязать Telegram", "Привязать Google"],
     "SubscriptionImporter.swift": ["LiveQRScannerSheet", ".fileImporter(", "UIPasteboard.general", "client.install(input,"],
     "Locations.swift": ['"import.clipboard"', '"import.qr"', '"import.file"', "connectionHero(reader)", "LocationSection.catalogue(", '"locations.section.',
-                        "connectionButtonStyle(connected:", "dynamicTypeSize.isAccessibilitySize", '"import.add"', '"locations.menu"', '"subscription.refresh"', "ToolbarItem(placement: .topBarTrailing)", ".lineLimit(2, reservesSpace: true)"],
+                        "connectionButtonStyle(connected: connected)", '"vpn.search.stop"', 'if client.canStopSession { return "stop.fill" }', "dynamicTypeSize.isAccessibilitySize", '"import.add"', '"locations.menu"', '"subscription.refresh"', "ToolbarItem(placement: .topBarTrailing)", ".lineLimit(2, reservesSpace: true)"],
 }.items():
     for pattern in patterns:
         if pattern not in sources.get(name, ""):

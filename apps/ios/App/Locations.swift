@@ -78,22 +78,20 @@ struct ConnectionScreen: View {
     private var useGrid: Bool { locationsGrid && dynamicTypeSize < .xxLarge }
     private var expired: Bool { client.library.servers.isExpiryNotice }
     private var missingSelection: Bool { client.current == nil && !client.library.servers.isEmpty && !cannotEditLocations }
-    private var waiting: Bool { !client.vpnLoaded || client.vpnBusy || client.status == .disconnecting }
-    private var simulatorUnavailable: Bool {
-        #if targetEnvironment(simulator)
-        client.vpnIssue != nil
-        #else
-        false
-        #endif
+    private var waiting: Bool { !client.vpnLoaded || client.vpnBusy }
+    private var checking: Bool {
+        !client.canStopSession && (client.vpnIssue != nil || client.status == .disconnecting)
     }
     private var visibleError: String? {
-        simulatorUnavailable ? client.vpnError : client.vpnIssue ?? client.vpnError
+        if let message = client.vpnError { return message }
+        if client.vpnIssue != nil && client.inactive {
+            return String(localized: "Можно импортировать и выбирать локации без VPN. Подробности в журнале VPN.")
+        }
+        return client.vpnIssue
     }
     private var actionTitle: String {
-        if simulatorUnavailable, !waiting { return String(localized: "Подключить") }
-        if !waiting && client.vpnIssue != nil { return String(localized: "Проверить VPN") }
         if waiting && client.vpnLoaded { return String(localized: "Подождите…") }
-        if missingSelection && client.vpnLoaded { return String(localized: "Выбрать сервер") }
+        if missingSelection && !checking && !client.canStopSession { return String(localized: "Выбрать сервер") }
         return client.vpnActionTitle
     }
 
@@ -167,12 +165,22 @@ struct ConnectionScreen: View {
 
     private func connectionList(_ reader: ScrollViewProxy) -> some View {
         List {
+            if !query.isEmpty && client.canStopSession {
+                Button { performAction(reader) } label: {
+                    Label(actionTitle, systemImage: "stop.fill")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .tint(connected ? Color.drugMint : Color.secondary)
+                .disabled(!client.canToggleVPN)
+                .accessibilityValue(client.label)
+                .accessibilityIdentifier("vpn.search.stop")
+            }
             if !query.isEmpty, !expired, let issue = visibleError {
                 Label(issue, systemImage: "exclamationmark.triangle")
                     .font(.callout)
             }
             if query.isEmpty || expired || client.library.servers.isEmpty {
-                if !client.inactive || !client.vpnLoaded || visibleError != nil || (!expired && !client.library.servers.isEmpty) {
+                if !client.inactive || !client.vpnLoaded || (!expired && !client.library.servers.isEmpty) {
                     Section {
                         connectionHero(reader)
                             .listRowBackground(Color.clear)
@@ -278,12 +286,10 @@ struct ConnectionScreen: View {
     private func performAction(_ reader: ScrollViewProxy) {
         guard client.canToggleVPN else { return }
         latencyTask?.cancel()
-        if simulatorUnavailable {
-            client.warning = client.vpnIssue
-        } else if missingSelection && client.vpnIssue == nil {
+        if missingSelection && !checking && !client.canStopSession {
             showServers(reader)
         } else {
-            client.runVPN { try await client.toggle(dns: dns, killSwitch: killSwitch) }
+            client.toggle(dns: dns, killSwitch: killSwitch)
         }
     }
 
@@ -381,16 +387,15 @@ struct ConnectionScreen: View {
     // receives the system's Liquid Glass button style on iOS 26.
 
     private var powerSymbol: String {
-        if simulatorUnavailable { return "power" }
-        if client.vpnIssue != nil { return "arrow.clockwise" }
-        if missingSelection { return "list.bullet" }
-        return client.status == .connecting ? "stop.fill" : "power"
+        if client.canStopSession { return "stop.fill" }
+        if checking { return "arrow.clockwise" }
+        return missingSelection ? "list.bullet" : "power"
     }
 
     private func connectionHero(_ reader: ScrollViewProxy) -> some View {
         let compact = verticalSizeClass == .compact
         let diameter = compact ? 76 : min(max(powerSize, 88), 112)
-        let state = simulatorUnavailable ? String(localized: "VPN недоступен в симуляторе") : client.label
+        let state = client.label
         return VStack(spacing: compact ? 8 : 12) {
             Label(state, systemImage: connected ? "checkmark.shield.fill" : "shield")
                 .font(.headline)
@@ -422,6 +427,9 @@ struct ConnectionScreen: View {
             VStack(spacing: 0) {
                 Text(actionTitle)
                     .font(.title3.weight(.semibold))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                    .onTapGesture { performAction(reader) }
                     .accessibilityHidden(true)
                 if connected, let id = client.activeServerID, id != client.current?.id,
                    let active = client.library.servers.first(where: { $0.id == id }) {
@@ -478,6 +486,11 @@ struct ConnectionScreen: View {
                 }
             }
             .listRowBackground(Color.clear)
+        } footer: {
+            if let issue = visibleError, client.inactive, client.vpnLoaded {
+                Label(issue, systemImage: "info.circle")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 

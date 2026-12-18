@@ -160,6 +160,7 @@ extension Root {
                     Button { client.googleLogin() } label: {
                         Text("Войти через Google")
                             .font(.headline)
+                            .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
                     }
                     .contentPrimaryButton()
@@ -385,6 +386,9 @@ private struct PlanScreen: View {
         case .idle:
             Button(action: startPayment) {
                 Label(ctaTitle, systemImage: "creditcard.fill")
+                    .labelStyle(.titleAndIcon)
+                    .symbolRenderingMode(.monochrome)
+                    .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
             }
             .contentPrimaryButton()

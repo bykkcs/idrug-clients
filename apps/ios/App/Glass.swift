@@ -63,25 +63,26 @@ extension View {
     @ViewBuilder func connectionButtonStyle(connected: Bool) -> some View {
         if #available(iOS 26, *) {
             if connected {
-                self.buttonStyle(.glassProminent)
+                self.foregroundStyle(.white)
+                    .buttonStyle(.glassProminent)
                     .tint(Color.drugForest)
                     .buttonBorderShape(.circle)
             } else {
-                self.buttonStyle(.glass)
-                    .tint(Color.drugLeaf)
+                self.foregroundStyle(.primary)
+                    .buttonStyle(.glass)
+                    .tint(Color.gray)
                     .buttonBorderShape(.circle)
             }
+        } else if connected {
+            self.foregroundStyle(.white)
+                .buttonStyle(.borderedProminent)
+                .tint(Color.drugForest)
+                .circularBorderShape()
         } else {
-            // Previous OS versions use their own standard controls, not simulated glass.
-            if connected {
-                self.buttonStyle(.borderedProminent)
-                    .tint(Color.drugForest)
-                    .circularBorderShape()
-            } else {
-                self.buttonStyle(.bordered)
-                    .tint(Color.drugLeaf)
-                    .circularBorderShape()
-            }
+            self.foregroundStyle(.primary)
+                .buttonStyle(.bordered)
+                .tint(Color.gray)
+                .circularBorderShape()
         }
     }
 

@@ -336,6 +336,7 @@ private struct SupportComposer: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.verticalSizeClass) private var height
     @Binding var draft: String
+    @FocusState private var draftFocused: Bool
     let sending: Bool
     let canSubmit: Bool
     let send: () -> Void
@@ -352,12 +353,19 @@ private struct SupportComposer: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Сообщение…", text: $draft, axis: .vertical)
+                    .focused($draftFocused)
                     .lineLimit(1...(compact ? 2 : 5))
                     .textFieldStyle(.plain)
                     .padding(.leading, 8)
-                    .frame(minHeight: 44)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                    // Keep the text field's own caret, selection and paste gestures.
+                    .simultaneousGesture(TapGesture().onEnded {
+                        if !sending && !draftFocused { draftFocused = true }
+                    })
                     .privacySensitive()
                     .accessibilityLabel("Сообщение")
+                    .accessibilityIdentifier("support.message")
                     .disabled(sending)
 
                 if sending {

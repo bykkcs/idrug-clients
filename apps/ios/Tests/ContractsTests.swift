@@ -1,6 +1,69 @@
 import XCTest
 
 final class ContractsTests: XCTestCase {
+    func testLibraryDoesNotRequireProviderPermissionOrAnInstalledProfile() {
+        for mask in 0..<32 {
+            let allowed = ProfileImportPolicy.allows(vpnLoaded: mask & 1 != 0, restoring: mask & 2 != 0,
+                                                     inactive: mask & 4 != 0, vpnBusy: mask & 8 != 0,
+                                                     managerInactive: mask & 16 != 0)
+            XCTAssertEqual(allowed, mask == 21)
+        }
+    }
+
+    func testNoClockDriftAcrossRepeatedStatusReads() {
+        let start = Date(timeIntervalSince1970: 100)
+        let smallChange = start.addingTimeInterval(0.005)
+        XCTAssertEqual(VPNConnectionTime.normalized(smallChange, previous: start), start)
+        XCTAssertEqual(VPNConnectionTime.normalized(nil, previous: start), start)
+        XCTAssertEqual(VPNConnectionTime.normalized(smallChange, previous: nil), smallChange)
+        let newSession = start.addingTimeInterval(0.2)
+        XCTAssertEqual(VPNConnectionTime.normalized(newSession, previous: start), newSession)
+    }
+
+    func testStopCanFollowProgressButCannotTargetAReplacementSession() {
+        let start = Date(timeIntervalSince1970: 100)
+        let id = UUID()
+        let connecting = VPNStopIntent(nonce: "a", connectedAt: nil, sessionID: id)
+        XCTAssertTrue(connecting.matches(nonce: "a", connectedAt: start, sessionID: id))
+        XCTAssertFalse(connecting.matches(nonce: "b", connectedAt: nil, sessionID: id))
+        XCTAssertFalse(connecting.matches(nonce: "a", connectedAt: nil, sessionID: UUID()))
+        let active = VPNStopIntent(nonce: "a", connectedAt: start, sessionID: id)
+        XCTAssertTrue(active.matches(nonce: "a", connectedAt: nil, sessionID: id))
+        XCTAssertTrue(active.matches(nonce: "a", connectedAt: start, sessionID: id))
+        XCTAssertTrue(active.matches(nonce: "a", connectedAt: start.addingTimeInterval(0.005), sessionID: id))
+        XCTAssertFalse(active.matches(nonce: "a", connectedAt: start.addingTimeInterval(0.005), sessionID: UUID()))
+        XCTAssertFalse(active.matches(nonce: "b", connectedAt: start, sessionID: id))
+        XCTAssertFalse(active.matches(nonce: "a", connectedAt: start.addingTimeInterval(1), sessionID: id))
+        XCTAssertFalse(active.matches(nonce: "a", connectedAt: start, sessionID: nil))
+    }
+
+    @MainActor
+    func testPreferenceDeadlineForwardsResultAndIgnoresLateCallback() async throws {
+        let value = try await VPNPreferenceDeadline.run { 42 }
+        XCTAssertEqual(value, 42)
+        do {
+            try await VPNPreferenceDeadline.run { throw URLError(.noPermissionsToReadFile) }
+            XCTFail("Missing error")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .noPermissionsToReadFile)
+        }
+
+        var pending: CheckedContinuation<Void, Never>?
+        do {
+            try await VPNPreferenceDeadline.run(timeout: .milliseconds(20)) {
+                await withCheckedContinuation { pending = $0 }
+            }
+            XCTFail("Missing timeout")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        }
+        let late = try XCTUnwrap(pending)
+        late.resume()
+        await Task.yield()
+        let retry = try await VPNPreferenceDeadline.run { 123 }
+        XCTAssertEqual(retry, 123)
+    }
+
     func testImportConsentIsBoundToOneOrigin() throws {
         let trusted = try SubscriptionInput("  https://idrug.pw/sub/test\n")
         XCTAssertFalse(trusted.external)
@@ -35,6 +98,34 @@ final class ContractsTests: XCTestCase {
         let start = try XCTUnwrap(AppCPU.milliseconds())
         XCTAssertGreaterThanOrEqual(start, 0)
         XCTAssertGreaterThanOrEqual(try XCTUnwrap(AppCPU.milliseconds()), start)
+    }
+
+    func testForegroundRefreshSupersedesAnOlderDetailedReplyOnlyOnce() {
+        var queue = TunnelPollQueue()
+        XCTAssertTrue(queue.enqueue(diagnostics: true))
+        XCTAssertTrue(queue.takeSampleRequest())
+        // Home → foreground while the first IPC call is outstanding.
+        XCTAssertFalse(queue.enqueue(diagnostics: true))
+        XCTAssertFalse(queue.enqueue(diagnostics: true))
+        XCTAssertFalse(queue.enqueue(diagnostics: false))
+        XCTAssertTrue(queue.finishAndNeedsRefresh())
+        XCTAssertTrue(queue.enqueue(diagnostics: true))
+        XCTAssertTrue(queue.takeSampleRequest())
+        XCTAssertFalse(queue.finishAndNeedsRefresh())
+    }
+
+    func testClearingJournalDropsPendingRefreshAndKeepsSingleFlight() {
+        var queue = TunnelPollQueue()
+        XCTAssertTrue(queue.enqueue(diagnostics: false))
+        XCTAssertFalse(queue.enqueue(diagnostics: true))
+        XCTAssertTrue(queue.takeSampleRequest())
+        XCTAssertFalse(queue.enqueue(diagnostics: true))
+        queue.clearPending()
+        XCTAssertFalse(queue.enqueue(diagnostics: false))
+        XCTAssertFalse(queue.finishAndNeedsRefresh())
+        XCTAssertTrue(queue.enqueue(diagnostics: false))
+        XCTAssertFalse(queue.takeSampleRequest())
+        XCTAssertFalse(queue.finishAndNeedsRefresh())
     }
 
     func testCombinedMemoryUsesPairedReadingsOnly() {
@@ -170,6 +261,15 @@ final class DiagnosticSummaryTests: XCTestCase {
             "VPN · peakBytes=42 token"
         ]
         XCTAssertEqual(DiagnosticSummary(lines).description, "events=6\npeakBytes=12400000\ncoreReady 111 KiB")
+    }
+
+    func testOnlyKnownStopStagesLeaveJournal() {
+        let summary = DiagnosticSummary([
+            "private  VPN · stop requested", "time  VPN · On Demand save failed",
+            "time  VPN · stopVPNTunnel sent", "time  VPN · stop confirmed",
+            "time  VPN · stop confirmed https://example.invalid", "time  VPN · secret"
+        ])
+        XCTAssertEqual(summary.description, "events=6\nVPN · stop requested\nVPN · On Demand save failed\nVPN · stopVPNTunnel sent\nVPN · stop confirmed")
     }
 
     func testLimitsSummaryToRecentStages() {

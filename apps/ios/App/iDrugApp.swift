@@ -49,6 +49,50 @@ enum SectionTab: Hashable {
     case connection, routing, account
 }
 
+// UIKit derives the next screen's Back button from the source navigation item.
+// Leave SwiftUI in charge of the button, its frame, the history menu and the pop gesture.
+private struct BackButtonSource: UIViewControllerRepresentable {
+    final class Controller: UIViewController {
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            if parent != nil { configureSource() }
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            configureSource()
+        }
+
+        private func configureSource() {
+            guard let navigationController, let top = navigationController.topViewController else { return }
+            var ancestor = parent
+            while let owner = ancestor, owner !== navigationController {
+                if owner === top {
+                    let item = owner.navigationItem
+                    guard item.backBarButtonItem == nil, item.backButtonDisplayMode != .minimal else { return }
+                    item.backButtonDisplayMode = .minimal
+                    return
+                }
+                ancestor = owner.parent
+            }
+        }
+    }
+
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ controller: Controller, context: Context) {}
+}
+
+extension View {
+    func minimalSystemBackTitle() -> some View {
+        background {
+            BackButtonSource()
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
 struct Root: View {
     @ObservedObject var client: Client
     @Environment(\.scenePhase) var phase
@@ -85,24 +129,24 @@ struct Root: View {
         if #available(iOS 18, *) {
             TabView(selection: $tab) {
                 Tab("VPN", systemImage: "shield.lefthalf.filled", value: SectionTab.connection) {
-                    NavigationStack { home }
+                    NavigationStack { home.minimalSystemBackTitle() }
                 }
                 Tab("Маршруты", systemImage: "arrow.trianglehead.swap", value: SectionTab.routing) {
-                    NavigationStack { RoutingView(client: client) }
+                    NavigationStack { RoutingView(client: client).minimalSystemBackTitle() }
                 }
                 Tab("Профиль", systemImage: "person.crop.circle", value: SectionTab.account) {
-                    NavigationStack { account }
+                    NavigationStack { account.minimalSystemBackTitle() }
                 }
             }
         } else {
             TabView(selection: $tab) {
-                NavigationStack { home }
+                NavigationStack { home.minimalSystemBackTitle() }
                     .tabItem { Label("VPN", systemImage: "shield.lefthalf.filled") }
                     .tag(SectionTab.connection)
-                NavigationStack { RoutingView(client: client) }
+                NavigationStack { RoutingView(client: client).minimalSystemBackTitle() }
                     .tabItem { Label("Маршруты", systemImage: "arrow.triangle.swap") }
                     .tag(SectionTab.routing)
-                NavigationStack { account }
+                NavigationStack { account.minimalSystemBackTitle() }
                     .tabItem { Label("Профиль", systemImage: "person.crop.circle") }
                     .tag(SectionTab.account)
             }

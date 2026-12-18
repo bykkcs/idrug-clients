@@ -85,5 +85,6 @@ struct SettingsScreen: View {
         }
         .navigationTitle("Настройки")
         .navigationBarTitleDisplayMode(.inline)
+        .minimalSystemBackTitle()
     }
 }

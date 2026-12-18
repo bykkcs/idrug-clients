@@ -1,4 +1,3 @@
-import FirebaseAnalytics
 @preconcurrency import FirebaseAuth
 import FirebaseCore
 @preconcurrency import GoogleSignIn
@@ -9,9 +8,7 @@ import UIKit
         _ application: UIApplication,
         didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        if UserDefaults.standard.bool(forKey: "analytics") {
-            Self.configureFirebaseIfNeeded()
-        }
+        UserDefaults.standard.removeObject(forKey: "analytics")
         return true
     }
 
@@ -27,14 +24,6 @@ import UIKit
         guard FirebaseApp.app() == nil,
               Bundle.main.url(forResource: "GoogleService-Info", withExtension: "plist") != nil else { return }
         FirebaseApp.configure()
-        Analytics.setAnalyticsCollectionEnabled(UserDefaults.standard.bool(forKey: "analytics"))
-    }
-
-    static func changeAnalytics(_ enabled: Bool) {
-        if enabled { configureFirebaseIfNeeded() }
-        if FirebaseApp.app() != nil {
-            Analytics.setAnalyticsCollectionEnabled(enabled)
-        }
     }
 }
 

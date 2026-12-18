@@ -83,11 +83,13 @@ extension Root {
                 }
             }
             .padding(.vertical, 4)
+            #if IDRUG_SIDELOAD
             NavigationLink {
                 PlanScreen(client: client)
             } label: {
                 SettingsLabel(title: "Управление тарифом", symbol: "creditcard.fill", color: .drugLeaf)
             }
+            #endif
         }
     }
 
@@ -263,6 +265,7 @@ private func accountThumbnail(url: URL, pixels: Int) async throws -> CGImage? {
 
 // MARK: - Pricing and promo codes
 
+#if IDRUG_SIDELOAD
 private struct PlanScreen: View {
     @ObservedObject var client: Client
     @Environment(\.openURL) private var openURL
@@ -279,6 +282,8 @@ private struct PlanScreen: View {
     @State private var quote: PromoQuote?
     @State private var promoError: String?
     @State private var payError: String?
+    @State private var previousExpiry: String?
+    @State private var previousDays: Int?
 
     private var promo: String {
         promoCode.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -370,8 +375,8 @@ private struct PlanScreen: View {
         }
         .onChange(of: selectedDuration) { _ in resetQuote() }
         .onChange(of: promoCode) { _ in resetQuote() }
-        .onChange(of: readyToRefresh) { ready in
-            if ready { refreshAfterPayment() }
+        .onChange(of: phase) { phase in
+            if phase == .active { refreshAfterPayment() }
         }
     }
 
@@ -381,10 +386,12 @@ private struct PlanScreen: View {
             ProgressView("Подготовка оплаты…")
         case .awaitingReturn:
             // A browser can open beside the app without a scene phase change.
-            Button("Проверить подписку", systemImage: "arrow.clockwise") {
-                refreshAfterPayment()
+            Button(action: refreshAfterPayment) {
+                Label("Проверить подписку", systemImage: "arrow.clockwise")
             }
             .disabled(!readyToRefresh)
+            Button("Закрыть проверку оплаты") { paymentStage = .idle; payError = nil }
+                .disabled(!readyToRefresh)
         case .idle:
             Button(action: startPayment) {
                 Label(ctaTitle, systemImage: "creditcard.fill")
@@ -399,11 +406,16 @@ private struct PlanScreen: View {
     }
 
     private func refreshAfterPayment() {
-        guard readyToRefresh, paymentStage == .awaitingReturn || paymentStage == .opening else { return }
-        paymentStage = .idle
+        guard readyToRefresh, paymentStage == .awaitingReturn else { return }
         client.run {
             guard let token = Vault.token else { throw ApiError.loginRequired }
             try await client.refresh(token, afterPayment: true)
+            if client.expiry != previousExpiry || client.daysLeft != previousDays {
+                payError = nil
+                paymentStage = .idle
+            } else {
+                payError = String(localized: "Срок подписки пока не изменился. Проверьте зачисление позже, прежде чем повторять оплату.")
+            }
         }
     }
 
@@ -440,6 +452,8 @@ private struct PlanScreen: View {
         let duration = selectedDuration
         let appliedPromo = currentQuote?.code ?? ""
         let owner = Vault.token
+        previousExpiry = client.expiry
+        previousDays = client.daysLeft
         paymentStage = .requesting
         payError = nil
         request = Task {
@@ -510,6 +524,7 @@ private struct PlanScreen: View {
         }
     }
 }
+#endif
 
 // MARK: - Devices
 

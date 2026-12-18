@@ -27,7 +27,7 @@ jobs:
       - run: swiftc -frontend -parse {App,PacketTunnel,Tests,UITests,Shared,LiveVPN}/*.swift
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
           cache: false
       - run: |
           sudo xcode-select -s /Applications/Xcode_26.3.app
@@ -66,6 +66,10 @@ jobs:
           symbols=$(xcrun nm -gU build/iphoneos/libDrug.a)
           for sym in _DrugLastError _DrugRecentLogs _DrugClearLogs; do
             grep -q " T ${sym}$" <<<"$symbols" || { echo "Missing native export: ${sym}" >&2; exit 1; }
+          done
+          tsymbols=$(xcrun nm -gU build/iphoneos/libDrugTunnel.a)
+          for sym in _DrugStartAtEpoch _DrugCancelStart _DrugStartEpoch _DrugMemoryPressure _DrugSetLogLevel _DrugClearLogs _DrugSetIPC; do
+            grep -q " T ${sym}$" <<<"$tsymbols" || { echo "Missing tunnel export: $sym" >&2; exit 1; }
           done
       - name: Restore SwiftPM checkouts and binaries
         uses: actions/cache@v4

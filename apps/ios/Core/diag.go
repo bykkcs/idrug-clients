@@ -1,6 +1,11 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,22 +34,52 @@ var (
 	tunnelHead  int
 	tunnelCount int
 
-	coreVerbose atomic.Bool
+	verboseUntil atomic.Int64
+	verboseSample atomic.Int64
 )
 
-func setCoreVerbose(v bool) {
-	prev := coreVerbose.Swap(v)
-	if prev != v {
-		if v {
-			appendDiag("log level -> info (verbose)")
-		} else {
-			appendDiag("log level -> warning")
-		}
+func setCoreVerbose(enabled bool) {
+	var until int64
+	if enabled {
+		until = time.Now().Add(10 * time.Minute).Unix()
 	}
+	verboseUntil.Store(until)
 }
 
 func isCoreVerbose() bool {
-	return coreVerbose.Load()
+	until := verboseUntil.Load()
+	return until != 0 && time.Now().Unix() < until
+}
+
+// Do not format raw access records or DNS names, even in a diagnostic session.
+func sampleEvent(kind string) {
+	if !isCoreVerbose() {
+		return
+	}
+	now := time.Now().Unix()
+	if verboseSample.Swap(now) != now {
+		appendDiag(kind)
+	}
+}
+
+func errorCategory(err error) string {
+	var dns *net.DNSError
+	var syntax *json.SyntaxError
+	var network net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.As(err, &syntax):
+		return "invalid JSON at byte " + strconv.FormatInt(syntax.Offset, 10)
+	case errors.As(err, &dns):
+		return "DNS resolution failed"
+	case errors.As(err, &network):
+		return "network failure"
+	default:
+		return "core operation failed"
+	}
 }
 
 func sanitizeDiag(s string, maxLen int) string {
@@ -80,7 +115,7 @@ func setLastError(err error) {
 		clearLastError()
 		return
 	}
-	setLastErrorText(err.Error())
+	setLastErrorText(errorCategory(err))
 }
 
 func setLastErrorText(msg string) {
@@ -194,7 +229,7 @@ func (diagLogHandler) Handle(msg clog.Message) {
 		return
 	}
 	limit := clog.Severity_Warning
-	if coreVerbose.Load() {
+	if isCoreVerbose() {
 		limit = clog.Severity_Info
 	}
 	switch m := msg.(type) {
@@ -202,22 +237,20 @@ func (diagLogHandler) Handle(msg clog.Message) {
 		if m == nil || m.Severity > limit {
 			return
 		}
-		appendDiag(m.String())
+		if m.Severity > clog.Severity_Warning {
+			sampleEvent("xray info")
+		} else {
+			appendDiag("xray severity=" + strconv.Itoa(int(m.Severity)))
+		}
 	case *clog.AccessMessage:
-		if m != nil && coreVerbose.Load() {
-			safe := *m
-			safe.Email, safe.Reason = "", nil
-			appendDiag(safe.String())
-		}
+		sampleEvent("xray access")
 	case *clog.DNSLog:
-		if m != nil && coreVerbose.Load() {
-			appendDiag(m.String())
-		}
+		sampleEvent("xray dns")
 	}
 }
 
 func (diagLogHandler) Severity() clog.Severity {
-	if coreVerbose.Load() {
+	if isCoreVerbose() {
 		return clog.Severity_Info
 	}
 	return clog.Severity_Warning

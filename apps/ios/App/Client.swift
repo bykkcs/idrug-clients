@@ -47,10 +47,10 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
 
     @Published fileprivate(set) var memorySample: TunnelSample?
     @Published fileprivate(set) var appMemorySample: ProcessSample?
-    @Published fileprivate(set) var journal = UserDefaults.standard.stringArray(forKey: "vpn.events") ?? []
-    @Published fileprivate(set) var coreLogVerbose = UserDefaults.standard.bool(forKey: "coreLogVerbose")
+    @Published fileprivate(set) var journal = [String]()
+    @Published fileprivate(set) var coreLogVerbose = false
     @Published fileprivate(set) var ipcChannelName: String?
-    @Published fileprivate(set) var tunnelEvents = UserDefaults.standard.stringArray(forKey: "vpn.tunnelEvents") ?? []
+    @Published fileprivate(set) var tunnelEvents = [String]()
     @Published fileprivate(set) var lastDisconnect = UserDefaults.standard.data(forKey: "vpn.lastDisconnect").flatMap {
         try? JSONDecoder().decode(TunnelDisconnect.self, from: $0)
     }
@@ -142,6 +142,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     @Published private(set) var geoBusy = false
     @Published private(set) var geoDate = UserDefaults.standard.object(forKey: "geo.v2.checked") as? Date
     @Published private(set) var geoFailure: String?
+    @Published private var geoFallback = false
     private var lastGeoAttempt = Date.distantPast
     private var lastAutoRefreshAttempt = [UUID: Date]()
     @Published private(set) var refreshingID: UUID?
@@ -161,18 +162,20 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     private var diagnosticSession: TunnelDiagnosticSession?
     @Published private var restoreTask: Task<Void, Never>?
     private var stoppingVPN = false
-    private var pendingKillSwitchToken: String?
+    private var arming: Task<Void, Never>?
+    @Published private(set) var onDemandConfirmed = false
     private var configuredServerID: String?
     private var configuredSubscriptionID: UUID?
     private var statusWait: (untilInactive: Bool, timeout: Task<Void, Never>)?
 
     func record(_ event: String) {
-        log.journal = Array((log.journal + [Date().formatted(date: .numeric, time: .standard) + "  " + event]).suffix(120))
-        UserDefaults.standard.set(log.journal, forKey: "vpn.events")
+        log.journal = Array((log.journal + [Date().formatted(date: .numeric, time: .standard) + "  " + String(event.prefix(512))]).suffix(120))
+
     }
 
     // A SwiftUI ShareLink can read this on every refresh. Never decode rule tables here.
     var geoSummary: String {
+        if geoFallback { return String(localized: "Встроенные базы (резерв)") }
         guard geoDate != nil else { return String(localized: "Встроенные базы") }
         let count = UserDefaults.standard.integer(forKey: "geo.v2.lastCount")
         return count > 0 ? String(localized: "API (\(count.formatted()) правил)") : "API"
@@ -255,7 +258,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         }
         guard trimmed != log.tunnelEvents else { return }
         log.tunnelEvents = trimmed
-        defaults.set(trimmed, forKey: "vpn.tunnelEvents")
+
     }
 
     // The local selection can change while the previous session is still up.
@@ -344,18 +347,23 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         let token = activeIPCToken
         let date = started
         let sessionID = diagnosticSession?.id
-        if !xpcFailedForSession {
+        if !xpcFailedForSession || xpcPayload == Data([3]) || xpcPayload.first == 7 {
             let (data, reason) = await sendXPCMessage(xpcPayload)
             guard status == .connected, started == date,
                   activeIPCToken == token, diagnosticSession?.id == sessionID else { return nil }
             if let data, !data.isEmpty { return (data, "xpc") }
-            if !xpcFailedForSession { record("PacketTunnel · XPC · " + reason) }
+            if !xpcFailedForSession || xpcPayload == Data([3]) || xpcPayload.first == 7 { record("PacketTunnel · XPC · " + reason) }
             xpcFailedForSession = true
         }
         guard port > 0, !token.isEmpty else { xpcFailedForSession = false; return nil }
+        let clock = ContinuousClock()
+        let budget = clock.now.advanced(by: .milliseconds(1500))
         let hosts = activeIPCIsWire ? [TunnelIPC.loopbackHost] : [TunnelIPC.loopbackHost, TunnelIPC.virtualHost]
         for host in hosts {
-            let data = await TunnelIPC.request(host: host, port: port, token: token, path: httpPath)
+            let remaining = clock.now.duration(to: budget).components
+            let ms = Int(remaining.seconds * 1000 + remaining.attoseconds / 1_000_000_000_000_000)
+            guard ms > 0, !Task.isCancelled else { break }
+            let data = await TunnelIPC.request(host: host, port: port, token: token, path: httpPath, timeoutMs: min(1000, ms))
             guard status == .connected, started == date,
                   activeIPCToken == token, diagnosticSession?.id == sessionID else { return nil }
             if let data { return (data, host == TunnelIPC.loopbackHost ? "loopback" : "tun-ipc") }
@@ -371,12 +379,25 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         }
     }
 
+    private var verboseExpiry: Task<Void, Never>?
+    private var logLevelRevision = 0
+
     func setCoreLogVerbose(_ enabled: Bool) {
+        verboseExpiry?.cancel()
+        logLevelRevision += 1
+        let revision = logLevelRevision
+        if enabled && status != .connected { return }
+        if enabled {
+            verboseExpiry = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(600)) } catch { return }
+                self?.setCoreLogVerbose(false)
+            }
+        }
         log.coreLogVerbose = enabled
-        UserDefaults.standard.set(enabled, forKey: "coreLogVerbose")
         guard status == .connected else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
+            guard self.logLevelRevision == revision else { return }
             let xpc = Data([enabled ? 4 : 5])
             let path = "/loglevel?verbose=\(enabled ? 1 : 0)"
             if let (_, ch) = await self.queryTunnel(xpcPayload: xpc, httpPath: path) {
@@ -384,14 +405,16 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
                 self.record("Ядро · уровень логов: \(enabled ? "подробный (info)" : "обычный (warning)")")
                 self.refreshTunnelJournal()
             } else {
-                self.record("Ядро · изменение уровня журнала не подтверждено. Повтор при подключении.")
+                guard self.logLevelRevision == revision else { return }
+                if enabled { self.log.coreLogVerbose = false }
+                self.warning = String(localized: "Уровень диагностики не подтверждён. Подробный режим ограничен десятью минутами.")
             }
         }
     }
 
     private var needsCoreLogClear: Bool {
         let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: "vpn.pendingLogClear"), !defaults.bool(forKey: "vpn.coreLogsCleared") else { return false }
+        guard defaults.bool(forKey: "vpn.pendingLogClear") else { return false }
         // A fresh provider already cleared its volatile ring. Keep its startup events.
         if let cutoff = defaults.object(forKey: "vpn.logCutoff") as? Date,
            let launch = diagnosticSession?.requestedAt, launch > cutoff {
@@ -408,14 +431,21 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         let sessionID = diagnosticSession?.id
         Task { @MainActor [weak self] in
             guard let self, self.journalRequest == request, self.diagnosticSession?.id == sessionID else { return }
-            let xpc = Data([shouldClear ? 3 : 2])
+            let pending = UserDefaults.standard.bool(forKey: "vpn.pendingLogClear")
+            var xpc = Data([shouldClear ? 3 : 2])
+            if pending, !shouldClear, let cutoff = UserDefaults.standard.object(forKey: "vpn.logCutoff") as? Date {
+                xpc = Data([7]) + Data(TunnelJournal.timestamp(cutoff).utf8)
+            }
             let path = shouldClear ? "/logs?clear=1" : "/logs"
             let result = await self.queryTunnel(xpcPayload: xpc, httpPath: path)
             guard self.journalRequest == request else { return }
             if let (data, ch) = result,
                let events = try? JSONDecoder().decode([String].self, from: data) {
                 self.noteIPCChannel(ch)
-                if shouldClear { UserDefaults.standard.set(true, forKey: "vpn.coreLogsCleared") }
+                if pending && ch != "xpc" {
+                    self.warning = String(localized: "Очистка файла журнала ещё не подтверждена. Повторите при подключённом VPN.")
+                    return
+                }
                 self.storeTunnelEvents(events, channel: ch)
                 self.lastJournalSnapshot = Date()
             } else if retry && self.status == .connected {
@@ -429,7 +459,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     }
 
     private func snapshotTunnelJournal() async {
-        guard status == .connected, !needsCoreLogClear else { return }
+        guard status == .connected, !UserDefaults.standard.bool(forKey: "vpn.pendingLogClear") else { return }
         let request = journalRequest
         if let (data, ch) = await queryTunnel(xpcPayload: Data([2]), httpPath: "/logs"),
            journalRequest == request,
@@ -466,6 +496,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         UserDefaults.standard.removeObject(forKey: "vpn.coreLogsCleared")
         UserDefaults.standard.set(true, forKey: "vpn.pendingLogClear")
         if status == .connected { refreshTunnelJournal(clear: true) }
+        else { warning = String(localized: "Журнал приложения удалён. Очистка VPN завершится при подключении.") }
     }
 
     var shouldRefreshGeo: Bool {
@@ -496,6 +527,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
             let result = try await ApiClient.fetchGeo()
             UserDefaults.standard.set(result.count, forKey: "geo.v2.lastCount")
             captureFootprint(.smartGeoReady)
+            geoFallback = false
             geoDate = Date()
             UserDefaults.standard.set(geoDate, forKey: "geo.v2.checked")
             geoFailure = nil
@@ -525,7 +557,9 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     private func saveDisconnect(_ incident: TunnelDisconnect) {
         log.lastDisconnect = incident
         let defaults = UserDefaults.standard
-        defaults.set(try? JSONEncoder().encode(incident), forKey: "vpn.lastDisconnect")
+        var summary = incident
+        summary.localCoreEvents = []
+        defaults.set(try? JSONEncoder().encode(summary), forKey: "vpn.lastDisconnect")
         if log.previousCrash != nil {
             log.previousCrash = nil
             defaults.removeObject(forKey: "vpn.lastCrashEvents")
@@ -603,7 +637,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         // A pending stop keeps the lock until the bounded wait finishes. A later
         // tap during disconnecting can only recheck, never issue a start.
         if canStopSession || status == .disconnecting { return true }
-        return !busy && !loginActive
+        return libraryReady && !libraryWriting && !busy && !loginActive
     }
 
     var canSelectServer: Bool {
@@ -614,7 +648,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     // as a status notification may still be queued when a download finishes.
     private var canImportProfiles: Bool {
         let currentStatus = manager?.connection.status ?? .invalid
-        return ProfileImportPolicy.allows(
+        return libraryReady && !libraryWriting && ProfileImportPolicy.allows(
             vpnLoaded: vpnLoaded, restoring: restoreTask != nil, inactive: inactive,
             vpnBusy: vpnBusy, managerInactive: currentStatus == .invalid || currentStatus == .disconnected
         )
@@ -662,21 +696,14 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     override init() {
         super.init()
         captureFootprint(.startup)
-        do {
-            library = try autoreleasepool {
-                guard let data = Vault.readDocument("library") else { return LibraryState() }
-                let decoder = JSONDecoder()
-                var state = try decoder.decode(LibraryState.self, from: data)
-                if state.generation != nil, let bytes = Vault.readDocument("library-choices"),
-                   let choices = try? decoder.decode(LibraryChoices.self, from: bytes) {
-                    choices.apply(to: &state)
-                }
-                return state
-            }
-        } catch {
-            warning = String(localized: "Не удалось прочитать сохранённые профили")
+        UserDefaults.standard.removeObject(forKey: "vpn.tunnelEvents")
+        UserDefaults.standard.removeObject(forKey: "vpn.lastCrashEvents")
+        UserDefaults.standard.removeObject(forKey: "coreLogVerbose")
+        UserDefaults.standard.removeObject(forKey: "vpn.events")
+        if var previous = log.lastDisconnect, !previous.localCoreEvents.isEmpty {
+            previous.localCoreEvents = []
+            saveDisconnect(previous)
         }
-        captureFootprint(.libraryReady)
         NotificationCenter.default.addObserver(self, selector: #selector(changed(_:)), name: .NEVPNStatusDidChange, object: nil)
     }
 
@@ -746,12 +773,8 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
                 lastJournalPeakBytes = 0
                 lastJournalSnapshot = Date()
                 record(label + timing)
-                if let ksToken = pendingKillSwitchToken, ksToken == activeIPCToken {
-                    pendingKillSwitchToken = nil
-                    Task { @MainActor [weak self] in
-                        await self?.armDeferredKillSwitch(token: ksToken)
-                    }
-                }
+                reconcileProtection()
+                if log.coreLogVerbose { setCoreLogVerbose(false) }
                 let sessionID = diagnosticSession?.id
                 Task { @MainActor [weak self] in
                     do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
@@ -759,7 +782,8 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
                     self?.refreshTunnelJournal()
                 }
             } else if next == .disconnected || next == .invalid {
-                pendingKillSwitchToken = nil
+                onDemandConfirmed = false
+                if log.coreLogVerbose { setCoreLogVerbose(false) }
                 xpcFailedForSession = false
                 log.ipcChannelName = nil
                 record(label)
@@ -1029,7 +1053,26 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         }
     }
 
+    @Published private(set) var libraryReady = false
+    private var libraryLoading = false
+    private var libraryWriting = false
+
+    private func restoreLibrary() async {
+        guard !libraryReady, !libraryLoading else { return }
+        libraryLoading = true
+        defer { libraryLoading = false }
+        do {
+            library = try await ProfileWork.shared.perform { try Vault.loadLibrary() }
+            libraryReady = true
+            captureFootprint(.libraryReady)
+            restoreIPCFromManager()
+        } catch {
+            warning = String(localized: "Хранилище профилей недоступно. Запись заблокирована. Разблокируйте устройство и откройте приложение снова.")
+        }
+    }
+
     func restoreVPN() async {
+        await restoreLibrary()
         if let restoreTask {
             await restoreTask.value
             return
@@ -1042,7 +1085,10 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         // Leave the stop button available even when preferences are slow.
         if manager != nil {
             sync()
-            if canStopSession && vpnIssue == nil { return }
+            if canStopSession && vpnIssue == nil {
+                reconcileProtection()
+                return
+            }
         }
         let task = Task<Void, Never> { [weak self] in
             guard let self else { return }
@@ -1133,6 +1179,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         }
         let prepared = result.payload
         captureFootprint(.prepared)
+        geoFallback = result.fallbackNote != nil
         if let fallbackNote = result.fallbackNote {
             record("Smart API кэш пропущен: \(fallbackNote)")
         }
@@ -1140,32 +1187,30 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         sync()
         guard inactive, current.id == library.selected else { return }
 
-        let snapshot = result.smart ? SmartSnapshot.identifier(prepared) : nil
+        let snapshot = SmartSnapshot.identifier(prepared)
         let m = manager ?? NETunnelProviderManager()
         let p = (m.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         p.providerBundleIdentifier = provider
-        p.serverAddress = result.smart ? "iDrug Smart" : current.title
+        p.serverAddress = result.smart ? "iDrug Smart" : "iDrug Direct"
         p.disconnectOnSleep = false
         p.includeAllNetworks = killSwitch
         p.excludeLocalNetworks = true
-        if let snapshot {
-            p.providerConfiguration = ["dns": dns, "wire": current.wire, "smartLzfseSHA256": snapshot]
-        } else {
-            p.providerConfiguration = ["dns": dns, "wire": current.wire, "profileLzfse": prepared]
-        }
+        p.providerConfiguration = ["dns": dns, "wire": current.wire,
+                                   "smartLzfseSHA256": snapshot, "directSnapshot": !result.smart]
         let attempt = Int.random(in: 100000...999999)
         let ipcPort = Int.random(in: 49152...60999)
         let ipcToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         p.providerConfiguration?["attempt"] = attempt
         p.providerConfiguration?["ipcPort"] = ipcPort
         p.providerConfiguration?["ipcToken"] = ipcToken
-        p.providerConfiguration?["coreLogVerbose"] = log.coreLogVerbose
+        p.providerConfiguration?["armOnConnect"] = killSwitch
         m.protocolConfiguration = p
         m.localizedDescription = "iDrug Connections"
         m.isEnabled = true
-        let deferOnDemand = killSwitch && snapshot != nil
-        m.isOnDemandEnabled = killSwitch && !deferOnDemand
-        m.onDemandRules = (killSwitch && !deferOnDemand) ? [NEOnDemandRuleConnect()] : nil
+        // A system start cannot consume a new snapshot until the extension has staged it.
+        m.isOnDemandEnabled = false
+        m.onDemandRules = nil
+        onDemandConfirmed = false
         record("VPN #\(attempt) · сохранение настроек")
         try await VPNPreferenceDeadline.run {
             try await m.saveToPreferences()
@@ -1176,7 +1221,9 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         }
         guard let saved = (m.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
               (saved["smartLzfseSHA256"] as? Data) == snapshot,
-              snapshot != nil || (saved["profileLzfse"] as? Data) == prepared else {
+              saved["ipcToken"] as? String == ipcToken,
+              saved["armOnConnect"] as? Bool == killSwitch,
+              (m.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == killSwitch else {
             throw VPNCommandError(message: String(localized: "iOS не сохранила выбранный профиль VPN."))
         }
         guard current.id == library.selected else { throw ApiError.invalidInput }
@@ -1194,19 +1241,13 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         guard inactive else { return }
 
         // Only the identifier persists in system preferences. PacketTunnel owns its cached profile.
-        pendingKillSwitchToken = deferOnDemand ? ipcToken : nil
         record("Запуск PacketTunnel #\(attempt)")
         connectStartedAt = Date()
         beginDiagnostics(requestedAt: connectStartedAt)
         do {
-            if snapshot != nil {
-                guard let session = m.connection as? NETunnelProviderSession else { throw ApiError.invalidInput }
-                try session.startTunnel(options: ["smartLzfse": prepared as NSData])
-            } else {
-                try m.connection.startVPNTunnel()
-            }
+            guard let session = m.connection as? NETunnelProviderSession else { throw ApiError.invalidInput }
+            try session.startTunnel(options: ["smartLzfse": prepared as NSData])
         } catch {
-            pendingKillSwitchToken = nil
             diagnosticSession?.phase = .startRejected
             finishDiagnostics(startError: error)
             connectStartedAt = nil
@@ -1214,28 +1255,40 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         }
     }
 
-    private func armDeferredKillSwitch(token: String) async {
-        guard !stoppingVPN, status == .connected, activeIPCToken == token,
-              let m = manager, !m.isOnDemandEnabled else { return }
-        m.isOnDemandEnabled = true
-        m.onDemandRules = [NEOnDemandRuleConnect()]
-        do {
-            try await VPNPreferenceDeadline.run(timeout: .seconds(4)) {
-                try await m.saveToPreferences()
+    private func reconcileProtection() {
+        guard status == .connected, !stoppingVPN, arming == nil, let m = manager,
+              let proto = m.protocolConfiguration as? NETunnelProviderProtocol,
+              proto.includeAllNetworks, let config = proto.providerConfiguration,
+              config["armOnConnect"] as? Bool == true,
+              let token = config["ipcToken"] as? String, activeIPCToken == token else { return }
+        if m.isOnDemandEnabled, m.onDemandRules?.first is NEOnDemandRuleConnect, onDemandConfirmed {
+            return
+        }
+        onDemandConfirmed = false
+        arming = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.arming = nil }
+            guard !self.stoppingVPN, self.manager === m, self.status == .connected,
+                  self.activeIPCToken == token else { return }
+            m.isOnDemandEnabled = true
+            m.onDemandRules = [NEOnDemandRuleConnect()]
+            do {
+                try await VPNPreferenceDeadline.run(timeout: .seconds(4)) { try await m.saveToPreferences() }
+                try await VPNPreferenceDeadline.run(timeout: .seconds(4)) { try await m.loadFromPreferences() }
+                guard self.manager === m, self.activeIPCToken == token, self.status == .connected,
+                      !self.stoppingVPN else { return }
+                guard let actual = m.protocolConfiguration as? NETunnelProviderProtocol,
+                      actual.providerConfiguration?["ipcToken"] as? String == token,
+                      actual.includeAllNetworks, m.isOnDemandEnabled,
+                      m.onDemandRules?.first is NEOnDemandRuleConnect else { throw ApiError.stale }
+                self.onDemandConfirmed = true
+                self.record("VPN · On Demand verified")
+            } catch {
+                guard self.manager === m, self.activeIPCToken == token, !self.stoppingVPN else { return }
+                self.onDemandConfirmed = false
+                self.vpnError = String(localized: "Автоподключение VPN не подтверждено. Переподключитесь и проверьте настройки VPN в iOS.")
+                self.record("VPN · On Demand verification failed")
             }
-            if stoppingVPN || status != .connected || activeIPCToken != token {
-                m.isOnDemandEnabled = false
-                m.onDemandRules = nil
-                try? await VPNPreferenceDeadline.run(timeout: .seconds(4)) {
-                    try await m.saveToPreferences()
-                }
-                return
-            }
-            record("VPN · On Demand on")
-        } catch {
-            m.isOnDemandEnabled = false
-            m.onDemandRules = nil
-            record("VPN · On Demand arm failed")
         }
     }
 
@@ -1264,9 +1317,18 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         }
 
         try checkSession()
-        pendingKillSwitchToken = nil
+        await arming?.value
+        try checkSession()
+        onDemandConfirmed = false
         var onDemandFailed = false
-        if m.isOnDemandEnabled {
+        let savedProtocol = m.protocolConfiguration as? NETunnelProviderProtocol
+        let arm = savedProtocol?.providerConfiguration?["armOnConnect"] as? Bool == true
+        if m.isOnDemandEnabled || arm {
+            let wasEnabled = m.isOnDemandEnabled
+            if let savedProtocol, arm {
+                savedProtocol.providerConfiguration?["armOnConnect"] = false
+                m.protocolConfiguration = savedProtocol
+            }
             let rules = m.onDemandRules
             m.isOnDemandEnabled = false
             m.onDemandRules = nil
@@ -1278,7 +1340,11 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
             } catch {
                 // Preserve the actual policy in memory so the next attempt can retry.
                 m.onDemandRules = rules
-                m.isOnDemandEnabled = true
+                m.isOnDemandEnabled = wasEnabled
+                if let savedProtocol, arm {
+                    savedProtocol.providerConfiguration?["armOnConnect"] = true
+                    m.protocolConfiguration = savedProtocol
+                }
                 onDemandFailed = true
                 record("VPN · On Demand save failed")
             }
@@ -1390,11 +1456,16 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         }
     }
 
-    private func commit(_ value: LibraryState) throws {
+    private func commit(_ value: LibraryState) async throws {
+        guard libraryReady, !libraryWriting else { throw SubscriptionEditError.stale }
+        libraryWriting = true
+        defer { libraryWriting = false }
         var next = value
         next.generation = next.servers.isEmpty ? nil : UUID()
-        try autoreleasepool {
-            try Vault.saveDocument("library", JSONEncoder().encode(next))
+        let snapshot = next
+        try await ProfileWork.shared.perform {
+            try Task.checkCancellation()
+            try Vault.saveDocument("library", JSONEncoder().encode(snapshot))
         }
         // A crash between these writes is safe because the previous choices
         // cannot be applied to another generation, even with identical IDs.
@@ -1428,7 +1499,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     }
 
     private func savePresentation(_ next: LibraryState, favoritesChanged: Bool) throws {
-        guard let choices = LibraryChoices(next) else { return try commit(next) }
+        guard libraryReady, !libraryWriting, let choices = LibraryChoices(next) else { throw SubscriptionEditError.stale }
         try autoreleasepool {
             try Vault.saveDocument("library-choices", JSONEncoder().encode(choices))
         }
@@ -1472,7 +1543,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
             try await purgeSystemVPNProfile(disconnectIfNeeded: false)
         }
         guard next.generation == library.generation, canImportProfiles else { throw SubscriptionEditError.stale }
-        try commit(next)
+        try await commit(next)
         if next.servers.isEmpty {
             traffic.update([])
             started = nil
@@ -1553,7 +1624,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         if let id = item?.id, next.onlyUsageChanged(from: library, id: id) {
             try savePresentation(next, favoritesChanged: false)
         } else if next != library {
-            try commit(next)
+            try await commit(next)
         }
         if let id = item?.id { saveRefreshDate(for: id) }
         captureFootprint(.importSaved)
@@ -1845,6 +1916,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     }
 
     func logout() async throws {
+        guard libraryReady, !libraryWriting else { throw SubscriptionEditError.stale }
         if library.accountSubscription != nil {
             guard vpnLoaded, restoreTask == nil, !vpnBusy, vpnIssue == nil else {
                 throw ApiError.networkError(String(localized: "Дождитесь завершения операции VPN."))
@@ -1854,7 +1926,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
             }
             var next = library
             next.removeAccount()
-            try commit(next)
+            try await commit(next)
         }
         try Vault.save("jwt", nil)
         clearSessionState()

@@ -166,7 +166,7 @@ func prepareWire(raw []byte, gen uint64) (*preparedWire, error) {
 			trimmed := strings.TrimSpace(name)
 			resolved, err := resolveEndpoint(ctx, trimmed)
 			if err != nil {
-				return nil, fmt.Errorf("wire endpoint resolve %s: %w", trimmed, err)
+				return nil, fmt.Errorf("wire endpoint resolve: %w", err)
 			}
 			lines[i] = "endpoint=" + resolved
 			// Clone both fields so long-lived rebind metadata never pins the UAPI string & private key.
@@ -212,7 +212,7 @@ func startPreparedWire(pw *preparedWire) error {
 	logger := &device.Logger{
 		Verbosef: device.DiscardLogf,
 		Errorf: func(format string, args ...any) {
-			appendDiag("AWG: " + fmt.Sprintf(format, args...))
+			appendDiag("AWG device error")
 		},
 	}
 	d := device.NewDevice(p, conn.NewDefaultBind(), logger)

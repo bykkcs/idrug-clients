@@ -107,6 +107,8 @@ final class ClientTests: XCTestCase {
         app.launchEnvironment["IOS_IMPORT_FIXTURE"] = links.joined(separator: "\n")
         app.launchArguments += ["-AppleLanguages", "(ru)", "-AppleLocale", "ru_RU", "-globalSites", "NO"]
         app.launch()
+        let notice = app.buttons["privacy.continue"]
+        if notice.waitForExistence(timeout: 3) { notice.tap() }
 
         let add = app.buttons["import.add"]
         XCTAssertTrue(add.waitForExistence(timeout: 20))

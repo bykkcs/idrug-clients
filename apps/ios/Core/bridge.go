@@ -218,7 +218,7 @@ func DrugStartAtEpoch(data unsafe.Pointer, n C.int, isWire C.int, epoch C.uint64
 				err = errors.New("wire config preparation failed")
 			}
 			setLastError(err)
-			appendDiag("wire prepare failed: " + err.Error())
+			appendDiag("wire prepare failed: " + errorCategory(err))
 			return -2
 		}
 	}
@@ -246,7 +246,7 @@ func DrugStartAtEpoch(data unsafe.Pointer, n C.int, isWire C.int, epoch C.uint64
 			stopIPCServers()
 			idrugpath.Physical.Set(false)
 			setLastError(err)
-			appendDiag("wire start failed: " + err.Error())
+			appendDiag("wire start failed: " + errorCategory(err))
 			return -2
 		}
 		cur, _, peak := readProcessMemory()
@@ -261,7 +261,7 @@ func DrugStartAtEpoch(data unsafe.Pointer, n C.int, isWire C.int, epoch C.uint64
 			err = errors.New("tun inbound did not activate")
 		}
 		setLastError(err)
-		appendDiag(fmt.Sprintf("xray start failed (%s %dKiB): %v", kind, rawLen/1024, err))
+		appendDiag(fmt.Sprintf("xray start failed (%s %dKiB): %v", kind, rawLen/1024, errorCategory(err)))
 		stopIPCServers()
 		idrugpath.Physical.Set(false)
 		if p := tun.Active.Load(); p != nil {

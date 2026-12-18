@@ -222,11 +222,12 @@ enum SubscriptionIdentity {
         return SHA256.hash(data:Data((installation + "|" + scope).utf8)).prefix(16).map { String(format:"%02x",$0) }.joined()
     }
     static func headers(url: URL, installation: String, os: String, partnerHWID: Bool) -> [String:String] {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1.2"
         let trusted = trusted(url)
-        guard trusted || partnerHWID else { return ["User-Agent":"iDrugConnections/1.1.2 (iOS; private)"] }
+        guard trusted || partnerHWID else { return ["User-Agent":"iDrugConnections/\(version) (iOS; private)"] }
         let scoped = scopedID(url,installation)
         let incy = trusted && url.host?.lowercased() == "idrug.pw" && url.path.hasPrefix("/api/v1/")
-        let ua = "iDrugConnections/1.1.2 (iOS \(os); Apple iPhone)"
+        let ua = "iDrugConnections/\(version) (iOS \(os); Apple iPhone)"
         var fields = ["User-Agent":incy ? "Incy (compatible; \(ua))" : ua,
                       "X-Hwid":trusted ? installation : scoped, "X-Device-OS":"iOS",
                       "X-Ver-OS":os,"X-Device-Model":"Apple iPhone"]
@@ -596,5 +597,23 @@ struct CombinedFootprint {
         guard app > 0, tunnel > 0, !overflow else { return }
         current = total
         maximum = max(maximum ?? 0, total)
+    }
+}
+
+
+enum ReleasePolicy {
+    static func paymentURL(_ value: String) -> URL? {
+        guard let url = URL(string: value), url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil, (url.port ?? 443) == 443,
+              let host = url.host?.lowercased(), !host.contains(".."), !host.hasPrefix("."),
+              host == "mulenpay.com" || host.hasSuffix(".mulenpay.com") else { return nil }
+        return url
+    }
+
+    static func deviceHeaders(mode: Int, url: URL, identity: () throws -> String) rethrows -> [String: String] {
+        guard mode == 1 || mode == 2 else { return [:] }
+        let raw = try identity()
+        let id = mode == 2 ? SubscriptionIdentity.scopedID(url, raw) : raw
+        return ["X-Hwid": id, "X-iDRUG-Device-ID": id, "X-Device-Id": id]
     }
 }

@@ -76,7 +76,7 @@ private final class BoundedTransferDelegate: NSObject, URLSessionDataDelegate, @
         guard let original = task.originalRequest?.url,
               let next = request.url,
               !original.path.hasPrefix("/api/v1/support/"),
-              next.scheme == "https",
+              next.scheme == "https", next.user == nil, next.password == nil,
               original.host == next.host,
               original.port == next.port
         else {
@@ -165,16 +165,15 @@ public final class ApiClient {
     public init() {}
 
     public func defaultHeaders(token: String? = nil, guestToken: String? = nil) throws -> [String: String] {
-        let deviceId = try Vault.identity()
+        let mode = UserDefaults.standard.object(forKey: "hwid") as? Int ?? 1
+        guard let service = URL(string: baseURL) else { throw ApiError.invalidInput }
+        let deviceHeaders = try ReleasePolicy.deviceHeaders(mode: mode, url: service) { try Vault.identity() }
         let model = "iPhone"
         let osVer = ProcessInfo.processInfo.operatingSystemVersion
         let osVerStr = "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
 
         var headers: [String: String] = [
             "User-Agent": "iDrugConnections/\(appVersion) (iOS; \(model))",
-            "X-Hwid": deviceId,
-            "X-iDRUG-Device-ID": deviceId,
-            "X-Device-Id": deviceId,
             "X-Device-OS": "iOS",
             "X-Device-Model": model,
             "X-Ver-OS": osVerStr,
@@ -182,6 +181,7 @@ public final class ApiClient {
             "Cache-Control": "no-store",
             "Accept": "application/json"
         ]
+        headers.merge(deviceHeaders) { _, value in value }
         if let token = token, !token.isEmpty {
             headers["Authorization"] = "Bearer \(token)"
         }
@@ -201,7 +201,7 @@ public final class ApiClient {
         let version = [os.majorVersion, os.minorVersion, os.patchVersion].map(String.init).joined(separator: ".")
         let mode = UserDefaults.standard.object(forKey: "hwid") as? Int ?? 1
         var fields: [String: String]
-        if mode == 0 || (!partnerHWID && !SubscriptionIdentity.trusted(url)) {
+        if (mode != 1 && mode != 2) || (!partnerHWID && !SubscriptionIdentity.trusted(url)) {
             fields = ["User-Agent": "iDrugConnections/\(appVersion) (iOS; private)"]
         } else {
             let identity = try Vault.identity()
@@ -398,6 +398,7 @@ public final class ApiClient {
         return PromoQuote(code: code, duration: duration, finalPriceRub: finalPrice, discountRub: discount, bonusDays: bonusDays)
     }
 
+    #if IDRUG_SIDELOAD
     public func createPayment(duration: UInt32, promoCode: String, token: String?) async throws -> URL {
         guard let token, !token.isEmpty else { throw ApiError.loginRequired }
         var components = URLComponents()
@@ -411,7 +412,7 @@ public final class ApiClient {
             items.append(URLQueryItem(name: "promo_code", value: trimmedPromo))
         }
         components.queryItems = items
-        let body = Data((components.percentEncodedQuery ?? "").utf8)
+        let body = Data((components.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B").utf8)
         let data = try await request(
             path: "/api/pay",
             method: "POST",
@@ -421,12 +422,13 @@ public final class ApiClient {
         )
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawURL = (json["payment_url"] as? String) ?? (json["paymentUrl"] as? String),
-              let url = URL(string: rawURL),
-              url.scheme?.lowercased() == "https" else {
+              let url = ReleasePolicy.paymentURL(rawURL) else {
             throw ApiError.invalidResponse
         }
         return url
     }
+
+    #endif
 
     nonisolated private static func geoAsset(_ name: String, limit: Int) async throws -> Data {
         let base = URL(string: "https://idrug.pw/api/v1/routing/incy-direct/")!

@@ -1,3 +1,4 @@
+import NetworkExtension
 import Network
 import SwiftUI
 
@@ -51,6 +52,9 @@ struct RoutingView: View {
         } header: {
             Text("Системные правила")
         } footer: {
+            if killSwitch && client.status == .connected {
+                Text(client.onDemandConfirmed ? "Автоподключение подтверждено iOS" : "Автоподключение не подтверждено")
+            }
             Text("На iOS выбор отдельных приложений недоступен без MDM, поэтому разделение трафика выполняется по доменам и Smart-базам GeoIP/GeoSite.")
         }
     }

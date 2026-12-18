@@ -29,7 +29,7 @@ func DrugCompilePackage(cfg unsafe.Pointer, cn C.int, res unsafe.Pointer, rn C.i
 	)
 	if err != nil {
 		setLastError(err)
-		appendDiag("compilePackage failed: " + err.Error())
+		appendDiag("compilePackage failed: " + errorCategory(err))
 		return nil
 	}
 	if len(payload) == 0 || len(payload) > 16<<20 {
@@ -51,7 +51,7 @@ func DrugCompile(data unsafe.Pointer, n C.int, size *C.int) unsafe.Pointer {
 	payload, err := mobilejson.Compile(unsafe.Slice((*byte)(data), int(n)))
 	if err != nil {
 		setLastError(err)
-		appendDiag("compile failed: " + err.Error())
+		appendDiag("compile failed: " + errorCategory(err))
 		return nil
 	}
 	if len(payload) == 0 || len(payload) > 32<<20 {

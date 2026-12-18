@@ -56,10 +56,11 @@ struct TunnelLogView: View {
                 )) {
                     Label("Подробный журнал", systemImage: "text.magnifyingglass")
                 }
+                .disabled(client.inactive)
             } header: {
                 Text("События")
             } footer: {
-                Text("Подробные события могут содержать адреса и маршруты. Они доступны только при просмотре на устройстве.")
+                Text("Подробный режим работает до 10 минут в текущем подключении. Для поддержки доступна только сводка.")
             }
 
             Section {
@@ -90,7 +91,7 @@ struct TunnelLogView: View {
                             Button("Очистить", role: .destructive) { client.clearJournal() }
                             Button("Отмена", role: .cancel) {}
                         } message: {
-                            Text("Сохранённые события и снимок последнего обрыва будут удалены.")
+                            Text("События приложения будут удалены сразу. Для очистки журнала VPN нужно подключение.")
                         }
                 }
             }

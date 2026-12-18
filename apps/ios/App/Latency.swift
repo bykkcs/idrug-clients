@@ -46,7 +46,7 @@ extension Server {
         }
         let connection = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: .tcp)
         let start = DispatchTime.now()
-        let stream = AsyncStream<Int> { continuation in
+        let stream = AsyncThrowingStream<Int, Error> { continuation in
             let timer = DispatchSource.makeTimerSource(queue: Self.latencyQueue)
             timer.schedule(deadline: .now() + 4)
             timer.setEventHandler { [weak connection] in
@@ -58,20 +58,19 @@ extension Server {
                 timer.cancel()
                 connection?.cancel()
             }
-            connection.stateUpdateHandler = { [weak connection] state in
+            connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
                     let elapsed = Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
                     timer.cancel()
                     continuation.yield(max(1, elapsed))
                     continuation.finish()
-                case .failed, .cancelled:
-                    timer.cancel()
-                    continuation.finish()
+                case .failed(let error):
+                    continuation.finish(throwing: error)
+                case .cancelled:
+                    continuation.finish(throwing: CancellationError())
                 case .waiting:
-                    timer.cancel()
-                    connection?.cancel()
-                    continuation.finish()
+                    break // A transient path change can recover before the deadline.
                 default:
                     break
                 }
@@ -83,7 +82,8 @@ extension Server {
             connection.stateUpdateHandler = nil
             connection.cancel()
         }
-        for await ms in stream { return ms }
+        for try await ms in stream { return ms }
+        try Task.checkCancellation()
         throw ApiError.networkError("Сервер не ответил за 4 секунды")
     }
 }

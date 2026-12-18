@@ -31,17 +31,43 @@ struct LoginBrowser: UIViewControllerRepresentable {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var client = Client()
     @AppStorage("appearance") var appearance = 0
+    @AppStorage("privacy.notice.v1") private var noticeRead = false
 
     var body: some Scene {
         WindowGroup {
-            Root(client: client)
+            if noticeRead {
+                application
+            } else {
+                NavigationStack {
+                    Form {
+                        Section("Подключение") {
+                            Text("VPN направляет трафик через выбранный сервер. В режиме Smart часть соединений идёт напрямую. DNS-запросы обрабатывает выбранный резолвер.")
+                        }
+                        Section("Аккаунт и подписки") {
+                            Text("iDrug использует данные аккаунта, срок подписки и идентификатор устройства для входа и проверки доступа. HWID можно отключить в настройках. При входе через Google используются Google Sign-In и Firebase Authentication.")
+                            Text("Содержимое обращений получает поддержка. Подробная диагностика выключена по умолчанию. Вы сами решаете, делиться ли сводкой.")
+                            #if IDRUG_SIDELOAD
+                            Text("При оплате открывается сайт MulenPay. Для оформления передаются тариф и применённый промокод.")
+                            #endif
+                            Link("Политика конфиденциальности", destination: URL(string: "https://idrug.pw/privacy")!)
+                        }
+                        Button("Продолжить") { noticeRead = true }
+                            .accessibilityIdentifier("privacy.continue")
+                    }
+                    .navigationTitle("Ваши данные")
+                }
+            }
+        }
+    }
+
+    private var application: some View {
+        Root(client: client)
                 .preferredColorScheme(appearance == 0 ? nil : appearance == 1 ? .light : .dark)
                 .onOpenURL { url in
                     if !client.googleCallback(url) {
                         client.handleURL(url)
                     }
                 }
-        }
     }
 }
 
@@ -169,11 +195,14 @@ struct Root: View {
             }
         }
         .onChange(of: liveVPN) { _ in client.updateLiveStatus(force: true) }
-        .task(id: phase == .active && !importing && client.shouldRefreshGeo, priority: .utility) {
-            guard phase == .active, !importing, client.shouldRefreshGeo else { return }
+        .task(id: phase == .active && !importing && client.libraryReady, priority: .utility) {
+            guard phase == .active, !importing, client.libraryReady else { return }
             // Let foreground restoration and pending imports take priority.
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
-            await client.refreshGeo()
+            while !Task.isCancelled {
+                if client.shouldRefreshGeo { await client.refreshGeo() }
+                do { try await Task.sleep(for: .seconds(3601)) } catch { return }
+            }
         }
         .task(id: phase) {
             guard phase == .active else { return }

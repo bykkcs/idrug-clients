@@ -75,3 +75,27 @@ final class TunnelJournalTests: XCTestCase {
         XCTAssertTrue(lines.last?.contains("#\(TunnelJournal.capacity) coreFailed") == true)
     }
 }
+
+extension SmartSnapshotTests {
+    #if canImport(Compression) && os(iOS)
+    func testBoundedDecode() throws {
+        let input = Data(repeating: 47, count: 131073)
+        let compressed = try (input as NSData).compressed(using: .lzfse) as Data
+        XCTAssertEqual(try SmartSnapshot.decodeProfile(compressed, limit: input.count), input)
+        XCTAssertThrowsError(try SmartSnapshot.decodeProfile(compressed, limit: input.count - 1))
+        XCTAssertThrowsError(try SmartSnapshot.decodeProfile(Data([1, 2, 3]), limit: input.count))
+    }
+    #endif
+
+    func testDeferredClearKeepsNewConnection() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let journal = TunnelJournal(file: file)
+        try "2025-01-01T00:00:00.000Z #1 stop\n2025-01-03T00:00:00.000Z #2 start".write(to: file, atomically: true, encoding: .utf8)
+        try journal.clear(through: Date.ISO8601FormatStyle().parse("2025-01-02T00:00:00Z"))
+        XCTAssertEqual(journal.lines(), ["2025-01-03T00:00:00.000Z #2 start"])
+        try journal.clear()
+        try journal.clear()
+        XCTAssertTrue(journal.lines().isEmpty)
+    }
+}

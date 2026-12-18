@@ -11,7 +11,7 @@ case "${1:-all}" in
     gzip -dc ../android/ui/src/main/resources/idrug/incy-routing.json.gz > App/Routing.json
     xcodegen generate
     xcodebuild -resolvePackageDependencies -project iDrug.xcodeproj -scheme iDrug -derivedDataPath build/Derived
-    xcodebuild -quiet -showBuildTimingSummary -disableAutomaticPackageResolution -project iDrug.xcodeproj -scheme iDrug -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/Derived CODE_SIGNING_ALLOWED=NO ARCHS=arm64 build
+    xcodebuild -quiet -showBuildTimingSummary -disableAutomaticPackageResolution -project iDrug.xcodeproj -scheme iDrug -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/Derived CODE_SIGNING_ALLOWED=NO ARCHS=arm64 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) IDRUG_SIDELOAD' build
     ;;
   test)
     gzip -dc ../android/ui/src/main/resources/idrug/incy-routing.json.gz > App/Routing.json
@@ -52,7 +52,9 @@ case "${1:-all}" in
     test "$(plutil -extract BUNDLE_ID raw "$config")" = "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")"
     test "$(plutil -extract REVERSED_CLIENT_ID raw "$config")" = "$(plutil -extract CFBundleURLTypes.1.CFBundleURLSchemes.0 raw "$app/Info.plist")"
     test "$(plutil -extract CLIENT_ID raw "$config")" != ""
-    ipa=iDrug-Connections-iOS-1.1.2-arm64-unsigned.ipa
+    version=$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")
+    build_number=$(plutil -extract CFBundleVersion raw "$app/Info.plist")
+    ipa="iDrug-Connections-iOS-$version-$build_number-arm64-unsigned.ipa"
     (cd build && zip -qry "../dist/$ipa" Payload)
     cp build/module.json Tunnel.entitlements dist/
     (cd dist && unzip -tq "$ipa" && shasum -a 256 "$ipa" | tee SHA256SUMS)

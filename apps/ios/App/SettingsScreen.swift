@@ -4,7 +4,6 @@ struct SettingsScreen: View {
     @ObservedObject var client: Client
     @AppStorage("appearance") private var appearance = 0
     @AppStorage("liveVPN") private var liveVPN = true
-    @AppStorage("analytics") private var analytics = false
     @AppStorage("hwid") private var hwid = 1
     @AppStorage("autoUpdate") private var autoUpdate = true
     @AppStorage("deferLow") private var deferLow = true
@@ -56,16 +55,10 @@ struct SettingsScreen: View {
                     SettingsLabel(title: "Режим HWID", symbol: "iphone", color: .drugMint)
                 }
 
-                Toggle(isOn: $analytics) {
-                    SettingsLabel(title: "Аналитика Firebase", symbol: "chart.bar.fill", color: .orange)
-                }
-                .onChange(of: analytics) { enabled in
-                    AppDelegate.changeAnalytics(enabled)
-                }
             } header: {
                 Text("Конфиденциальность")
             } footer: {
-                Text("Внешние подписки получают изолированный HWID только с вашего согласия при импорте.")
+                Text("Режим HWID применяется к API iDrug и подпискам. Внешним подпискам отдельный ID передаётся только с вашего согласия. Без ID некоторые серверы могут отказать в доступе.")
             }
 
             Section {

@@ -439,3 +439,33 @@ final class TunnelDisconnectTests: XCTestCase {
         XCTAssertTrue(TunnelCheckpoint.afterClear([event(0)], cutoff: epoch).isEmpty)
     }
 }
+
+final class ReleasePolicyTests: XCTestCase {
+    func testPaymentDestinations() {
+        for address in ["https://mulenpay.com", "https://checkout.mulenpay.com:443/pay"] {
+            XCTAssertNotNil(ReleasePolicy.paymentURL(address))
+        }
+        for address in ["http://mulenpay.com", "https://mulenpay.com.example.org", "https://notmulenpay.com",
+                        "https://user@mulenpay.com", "https://mulenpay.com:8443", "https://example.org"] {
+            XCTAssertNil(ReleasePolicy.paymentURL(address))
+        }
+    }
+
+    func testIdentityPolicy() throws {
+        let first = try XCTUnwrap(URL(string: "https://idrug.pw"))
+        let second = try XCTUnwrap(URL(string: "https://sub.idrug.pw"))
+        for mode in [0, -1, 3] {
+            XCTAssertTrue(ReleasePolicy.deviceHeaders(mode: mode, url: first) {
+                XCTFail("Disabled identifiers must not touch the Keychain")
+                return "installation"
+            }.isEmpty)
+        }
+        let raw = ReleasePolicy.deviceHeaders(mode: 1, url: first) { "installation" }
+        let scoped = ReleasePolicy.deviceHeaders(mode: 2, url: first) { "installation" }
+        XCTAssertEqual(raw.count, 3)
+        XCTAssertEqual(Set(raw.values), ["installation"])
+        XCTAssertEqual(Set(scoped.keys), Set(raw.keys))
+        XCTAssertEqual(Set(scoped.values), [SubscriptionIdentity.scopedID(first, "installation")])
+        XCTAssertNotEqual(scoped, ReleasePolicy.deviceHeaders(mode: 2, url: second) { "installation" })
+    }
+}

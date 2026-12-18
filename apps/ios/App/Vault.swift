@@ -99,35 +99,58 @@ enum Vault {
         return dir
     }
 
-    static func readDocument(_ name: String) -> Data? {
-        if let dir = try? storageDirectory() {
-            let file = dir.appendingPathComponent(name + ".enc")
-            if let ciphertext = try? Data(contentsOf: file, options: .mappedIfSafe),
-               let symKey = try? documentKey(),
-               let box = try? AES.GCM.SealedBox(combined: ciphertext),
-               let compressed = try? AES.GCM.open(box, using: symKey) {
-                if let decompressed = try? (compressed as NSData).decompressed(using: .lzfse) as Data {
-                    return decompressed
-                }
-                return compressed
+    // Only a genuinely missing item is an empty library. Preserve the file on
+    // permission failures, invalid authentication tags and transient Keychain errors.
+    static func readChecked(_ name: String) throws -> Data? {
+        let file = try storageDirectory().appendingPathComponent(name + ".enc")
+        let ciphertext: Data
+        do {
+            ciphertext = try Data(contentsOf: file, options: .mappedIfSafe)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            var query = key(name)
+            query[kSecReturnData as String] = true
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &item)
+            if status == errSecItemNotFound { return nil }
+            guard status == errSecSuccess, let legacy = item as? Data else {
+                throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
             }
-        }
-        // Seamless one-time migration from legacy Keychain blob storage.
-        if let legacy = read(name) {
-            if (try? saveDocument(name, legacy)) != nil {
-                try? save(name, nil)
-            }
+            try saveDocument(name, legacy)
+            try save(name, nil)
             return legacy
         }
-        return nil
+        guard let raw = read("storage_key"), raw.count == 32 else { throw ApiError.invalidResponse }
+        let box = try AES.GCM.SealedBox(combined: ciphertext)
+        let bytes = try AES.GCM.open(box, using: SymmetricKey(data: raw))
+        // Legacy writers could store uncompressed JSON. Never accept undecodable
+        // bytes as an empty document. Decoding is checked by the caller.
+        return (try? (bytes as NSData).decompressed(using: .lzfse) as Data) ?? bytes
+    }
+
+    static func readDocument(_ name: String) -> Data? {
+        try? readChecked(name)
+    }
+
+    static func loadLibrary() throws -> LibraryState {
+        guard let data = try readChecked("library") else { return LibraryState() }
+        var state = try JSONDecoder().decode(LibraryState.self, from: data)
+        if state.generation != nil, let bytes = try readChecked("library-choices") {
+            try JSONDecoder().decode(LibraryChoices.self, from: bytes).apply(to: &state)
+        }
+        if state.generation == nil && !state.servers.isEmpty {
+            state.generation = UUID()
+            try saveDocument("library", JSONEncoder().encode(state))
+        }
+        return state
     }
 
     static func saveDocument(_ name: String, _ value: Data?) throws {
         let dir = try storageDirectory()
         let file = dir.appendingPathComponent(name + ".enc")
         guard let value else {
-            try? FileManager.default.removeItem(at: file)
-            try? save(name, nil)
+            try save(name, nil)
+            do { try FileManager.default.removeItem(at: file) }
+            catch let error as CocoaError where error.code == .fileNoSuchFile { }
             return
         }
         let symKey = try documentKey()

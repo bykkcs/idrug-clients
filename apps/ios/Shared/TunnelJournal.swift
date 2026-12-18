@@ -71,6 +71,10 @@ struct TunnelJournal: Sendable {
             totalBytes -= oldest.utf8.count + 1
             retained = retained.dropFirst()
         }
+        try writeUnlocked(Array(retained))
+    }
+
+    private func writeUnlocked(_ retained: [String]) throws {
         let data = Data(retained.joined(separator: "\n").utf8)
         #if os(iOS)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -80,9 +84,19 @@ struct TunnelJournal: Sendable {
         #endif
     }
 
-    func clear() throws {
+    func clear(through cutoff: Date? = nil) throws {
         Self.lock.lock()
         defer { Self.lock.unlock() }
-        if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+        if let cutoff {
+            let style = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+            let keep = readLinesUnlocked().filter { line in
+                guard let first = line.split(separator: " ").first,
+                      let date = try? style.parse(String(first)) else { return false }
+                return date > cutoff
+            }
+            if !keep.isEmpty { try writeUnlocked(keep); return }
+        }
+        do { try FileManager.default.removeItem(at: file) }
+        catch let error as CocoaError where error.code == .fileNoSuchFile { }
     }
 }

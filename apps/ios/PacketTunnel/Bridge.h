@@ -10,6 +10,7 @@ uint64_t DrugStartEpoch(void);
 void DrugCancelStart(void);
 int DrugStartAtEpoch(const void *, int, int, uint64_t);
 int DrugFeedAtEpoch(const void *, int, uint64_t);
+int DrugFeedBatchAtEpoch(const void *, const uint16_t *, int, uint64_t);
 int DrugReadBatchAtEpoch(void *, int, uint16_t *, int, uint64_t);
 void DrugStop(void);
 int DrugFeed(const void *, int);

@@ -89,42 +89,67 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     private var pathMonitor: NWPathMonitor?
+    private var pathDebounce: DispatchWorkItem?
     // Confined to control. No periodic wakeups while idle.
     private var pressureSource: DispatchSourceMemoryPressure?
     private var constrained = false
     private var loggedPressure = 0
     private var lastTrim: TimeInterval = -.infinity
     private var lastEmergencyTrim: TimeInterval = -.infinity
+    private var lastTrimFootprint: UInt64 = 0
+    private var lastBeatUptime: TimeInterval = -.infinity
 
     private func checkBudget(systemPressure: DispatchSource.MemoryPressureEvent = []) {
         guard pressureSource != nil else { return }
         let current = DrugFootprint()
         let now = ProcessInfo.processInfo.systemUptime
-        // Each trim already samples the heap. Avoid two consecutive ReadMemStats
-        // pauses when the heartbeat becomes due at the same time.
-        if (systemPressure.contains(.critical) || current >= 32_000_000) && now - lastEmergencyTrim >= 10 {
+        if systemPressure.contains(.critical) || current >= 32_000_000 {
+            let escalating = loggedPressure < 2 || systemPressure.contains(.critical)
+            let grew = current >= lastTrimFootprint &+ 2_000_000
+            let due = escalating
+                ? (now - lastEmergencyTrim >= 10)
+                : ((now - lastEmergencyTrim >= 20 && grew) || now - lastEmergencyTrim >= 45)
+            guard due else { return }
             lastEmergencyTrim = now
             lastTrim = now
+            lastTrimFootprint = current
             constrained = true
             DrugMemoryPressure(2)
             if loggedPressure < 2 {
                 loggedPressure = 2
                 trace(.memoryEmergency, code: systemPressure.contains(.critical) ? 2 : 0)
             }
-        } else if !systemPressure.isEmpty || current >= 24_000_000 {
-            guard now - lastTrim >= 6 else { return }
+            return
+        }
+        if !systemPressure.isEmpty || current >= 24_000_000 {
+            let escalating = !constrained
+            let grew = current >= lastTrimFootprint &+ 2_000_000
+            let due: Bool
+            if escalating {
+                due = true
+            } else if !systemPressure.isEmpty {
+                due = now - lastTrim >= 10
+            } else {
+                due = (now - lastTrim >= 30 && grew) || now - lastTrim >= 60
+            }
+            guard due else { return }
             lastTrim = now
+            lastTrimFootprint = current
             constrained = true
             DrugMemoryPressure(1)
             if loggedPressure < 1 {
                 loggedPressure = 1
                 trace(.memoryPressure, code: systemPressure.isEmpty ? 0 : 1)
             }
-        } else {
-            if constrained && current > 0 && current < 20_000_000 && now - lastTrim >= 10 {
-                constrained = false
-                DrugMemoryPressure(0)
-            }
+            return
+        }
+        if constrained && current > 0 && current < 20_000_000 && now - lastTrim >= 10 {
+            constrained = false
+            lastTrimFootprint = 0
+            DrugMemoryPressure(0)
+        }
+        if now - lastBeatUptime >= 60 {
+            lastBeatUptime = now
             DrugRecordMemoryBeat(0)
         }
     }
@@ -145,6 +170,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let dns: String?
         let wire: Bool
         let smart: Data?
+    }
+
+    private final class OneShotLaunch: @unchecked Sendable {
+        private var value: LaunchOptions?
+        init(_ value: LaunchOptions) { self.value = value }
+        func take() -> LaunchOptions? {
+            defer { value = nil }
+            return value
+        }
     }
 
     private func resolveLaunchConfig(options: LaunchOptions) throws -> (data: Data, dns: String, isWire: Bool)? {
@@ -236,16 +270,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             done(NEVPNError(.connectionFailed))
             return
         }
-        let input = LaunchOptions(profile: options?["profile"] as? Data,
-                                  dns: options?["dns"] as? String,
-                                  wire: (options?["wire"] as? NSNumber)?.boolValue == true,
-                                  smart: options?["smartLzfse"] as? Data)
+        let launchBox = OneShotLaunch(LaunchOptions(profile: options?["profile"] as? Data,
+                                                    dns: options?["dns"] as? String,
+                                                    wire: (options?["wire"] as? NSNumber)?.boolValue == true,
+                                                    smart: options?["smartLzfse"] as? Data))
         control.async {
             // A stale queued launch must never reserve a new Go epoch.
-            guard self.starting(id) else { return }
+            guard self.starting(id) else {
+                _ = launchBox.take()
+                return
+            }
             let epoch = DrugStartEpoch()
             // Stop can invalidate either generation in the gap before the C call.
-            guard self.starting(id) else { return }
+            guard self.starting(id) else {
+                _ = launchBox.take()
+                return
+            }
             let saved = (self.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
             let request = (saved?["attempt"] as? NSNumber)?.intValue ?? 0
             self.attempt.withLock { $0 = request }
@@ -258,11 +298,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             } else {
                 DrugSetIPC(0, nil)
             }
-            guard self.starting(id) else { return }
+            guard self.starting(id) else {
+                _ = launchBox.take()
+                return
+            }
             DrugClearLogs() // Reset the in-process ring. Keep the durable tunnel journal.
             self.tracedGeneration = id
             self.trace(.start)
-            guard self.starting(id) else { return }
+            guard self.starting(id), let input = launchBox.take() else { return }
             guard let (profile, dns, isWire) = autoreleasepool(invoking: {
                 self.startCore(options: input, generation: id, epoch: epoch)
             }) else { return }
@@ -351,7 +394,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     self.watchMemory(id: id)
                     guard self.starting(id) else { return }
                     self.startPathMonitor(id: id)
-                    self.read(id, epoch: epoch)
+                    self.read(id, epoch: epoch, staging: TxStaging())
                     self.output.async { self.write(id, epoch: epoch) }
                     guard self.starting(id) else { return }
                     self.trace(.ready)
@@ -363,21 +406,37 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     private func startPathMonitor(id: Int) {
+        pathDebounce?.cancel()
+        pathDebounce = nil
         pathMonitor?.cancel()
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
-            let active = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }.map(\.name).sorted()
-            let sig = "\(path.status)-\(active.joined(separator: ","))"
+            // Ignore `.other` interfaces (utun*, ipsec0 VoWiFi/IMS/Relay) so internal virtual
+            // interface churn never tears down live Xray transports or rebinds AmneziaWG.
+            let physical = path.availableInterfaces.filter { iface in
+                guard path.usesInterfaceType(iface.type) else { return false }
+                switch iface.type {
+                case .wifi, .cellular, .wiredEthernet: return true
+                default: return false
+                }
+            }.map(\.name).sorted()
+            let sig = "\(path.status)-\(physical.joined(separator: ","))"
             let shouldNotify = self.state.withLock { s -> Bool in
                 guard s.generation == id && s.running else { return false }
                 let previous = s.pathSignature
                 s.pathSignature = sig
                 return previous.map { $0 != sig } ?? (path.status != .satisfied)
             }
-            if shouldNotify {
-                DrugNetworkChanged(path.status == .satisfied ? 1 : 0)
+            guard shouldNotify else { return }
+            let satisfied = path.status == .satisfied
+            self.pathDebounce?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.state.withLock({ $0.generation == id && $0.running }) else { return }
+                DrugNetworkChanged(satisfied ? 1 : 0)
             }
+            self.pathDebounce = work
+            self.control.asyncAfter(deadline: .now() + .milliseconds(350), execute: work)
         }
         pathMonitor = monitor
         monitor.start(queue: control)
@@ -404,23 +463,57 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         return active
     }
 
-    private func read(_ id: Int, epoch: UInt64) {
+    // Per-session uplink staging buffer confined strictly to the sequential readPackets chain.
+    private final class TxStaging: @unchecked Sendable {
+        var buf = [UInt8]()
+        var sizes = [UInt16]()
+    }
+
+    private func read(_ id: Int, epoch: UInt64, staging: TxStaging) {
         packetFlow.readPackets { [weak self] packets, _ in
             guard let self else { return }
             guard self.state.withLock({ $0.generation == id && $0.running }) else { return }
             let totalSent: UInt64 = autoreleasepool {
+                if packets.count == 1, let packet = packets.first {
+                    let n = packet.withUnsafeBytes { DrugFeedAtEpoch($0.baseAddress, Int32($0.count), epoch) }
+                    return n > 0 ? UInt64(packet.count) : 0
+                }
+                staging.buf.removeAll(keepingCapacity: true)
+                staging.sizes.removeAll(keepingCapacity: true)
                 var sum: UInt64 = 0
                 for packet in packets {
-                    let n = packet.withUnsafeBytes { DrugFeedAtEpoch($0.baseAddress, Int32($0.count), epoch) }
-                    guard n >= 0 else { break }
-                    if n > 0 { sum += UInt64(n) }
+                    let len = packet.count
+                    guard len >= 1, len <= 65535 else { continue }
+                    if staging.buf.count + len > 65536 && !staging.sizes.isEmpty {
+                        let sent = self.flushTxBatch(staging: staging, epoch: epoch)
+                        guard sent >= 0 else { return sum }
+                        sum += UInt64(sent)
+                        staging.buf.removeAll(keepingCapacity: true)
+                        staging.sizes.removeAll(keepingCapacity: true)
+                    }
+                    staging.buf.append(contentsOf: packet)
+                    staging.sizes.append(UInt16(len))
+                }
+                if !staging.sizes.isEmpty {
+                    let sent = self.flushTxBatch(staging: staging, epoch: epoch)
+                    if sent > 0 { sum += UInt64(sent) }
                 }
                 return sum
             }
             if self.recordTraffic(id, sent: totalSent) {
-                self.read(id, epoch: epoch)
+                self.read(id, epoch: epoch, staging: staging)
             }
         }
+    }
+
+    private func flushTxBatch(staging: TxStaging, epoch: UInt64) -> Int {
+        let count = Int32(staging.sizes.count)
+        let sentBytes: Int32 = staging.buf.withUnsafeBytes { bufPtr in
+            staging.sizes.withUnsafeBufferPointer { sizePtr in
+                DrugFeedBatchAtEpoch(bufPtr.baseAddress, sizePtr.baseAddress, count, epoch)
+            }
+        }
+        return Int(sentBytes)
     }
 
     private func write(_ id: Int, epoch: UInt64) {
@@ -434,15 +527,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let ipv4 = NSNumber(value: AF_INET)
         let ipv6 = NSNumber(value: AF_INET6)
 
-        while state.withLock({ $0.generation == id && $0.running }) {
+        var active = state.withLock { $0.generation == id && $0.running }
+        while active {
             let count = buffer.withUnsafeMutableBytes { bufPtr in
                 sizes.withUnsafeMutableBufferPointer { sizePtr in
                     DrugReadBatchAtEpoch(bufPtr.baseAddress, Int32(bufPtr.count), sizePtr.baseAddress, Int32(maxBatch), epoch)
                 }
             }
             guard count >= 0 else { break }
-            if count == 0 { continue }
-            let accepted = autoreleasepool { () -> Bool in
+            if count == 0 {
+                active = state.withLock { $0.generation == id && $0.running }
+                continue
+            }
+            active = autoreleasepool { () -> Bool in
                 let packetCount = Int(count)
                 defer {
                     packets.removeAll(keepingCapacity: true)
@@ -451,33 +548,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 var offset = 0
                 var batchBytes: UInt64 = 0
 
-                for i in 0..<packetCount {
-                    let length = Int(sizes[i])
-                    guard length > 0, offset + length <= buffer.count else { break }
-                    let firstByte = buffer[offset]
-                    // The bridge reuses buffer immediately after this batch.
-                    packets.append(buffer.withUnsafeBytes { raw in
-                        Data(bytes: raw.baseAddress!.advanced(by: offset), count: length)
-                    })
-                    families.append((firstByte >> 4) == 6 ? ipv6 : ipv4)
-                    offset += length
-                    batchBytes += UInt64(length)
+                buffer.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    for i in 0..<packetCount {
+                        let length = Int(sizes[i])
+                        guard length > 0, offset + length <= buffer.count else { break }
+                        let firstByte = buffer[offset]
+                        // The bridge reuses buffer immediately after this batch.
+                        packets.append(Data(bytes: base.advanced(by: offset), count: length))
+                        families.append((firstByte >> 4) == 6 ? ipv6 : ipv4)
+                        offset += length
+                        batchBytes += UInt64(length)
+                    }
                 }
-                guard !packets.isEmpty, state.withLock({ $0.generation == id && $0.running }) else {
-                    return true
+                guard !packets.isEmpty else {
+                    return state.withLock { $0.generation == id && $0.running }
                 }
                 var ok = packetFlow.writePackets(packets, withProtocols: families)
                 if !ok && state.withLock({ $0.generation == id && $0.running }) {
                     Thread.sleep(forTimeInterval: 0.002)
-                    guard state.withLock({ $0.generation == id && $0.running }) else { return true }
+                    guard state.withLock({ $0.generation == id && $0.running }) else { return false }
                     ok = packetFlow.writePackets(packets, withProtocols: families)
                 }
-                _ = recordTraffic(id, received: ok ? batchBytes : 0)
-                return ok
-            }
-
-            if !accepted {
-                Thread.sleep(forTimeInterval: 0.002)
+                return recordTraffic(id, received: ok ? batchBytes : 0)
             }
         }
 
@@ -569,6 +662,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         loggedPressure = 0
         lastTrim = -.infinity
         lastEmergencyTrim = -.infinity
+        lastTrimFootprint = 0
+        lastBeatUptime = -.infinity
+        pathDebounce?.cancel()
+        pathDebounce = nil
         pathMonitor?.cancel()
         pathMonitor = nil
         let wasRunning = state.withLock { s -> Bool in

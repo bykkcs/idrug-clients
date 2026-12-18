@@ -1,6 +1,26 @@
 import ActivityKit
 import UIKit
 
+@MainActor private final class BackgroundLease {
+    var id: UIBackgroundTaskIdentifier = .invalid
+    var expired = false
+
+    func end() {
+        guard id != .invalid else { return }
+        let token = id
+        id = .invalid
+        UIApplication.shared.endBackgroundTask(token)
+    }
+
+    nonisolated static func runOnMainSync(_ body: @MainActor @Sendable () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(body)
+        } else {
+            DispatchQueue.main.sync { MainActor.assumeIsolated(body) }
+        }
+    }
+}
+
 @MainActor final class LiveStatus {
     private var last: Date?
     private var pending: Task<Void, Never>?
@@ -45,16 +65,17 @@ import UIKit
                 guard let created = try? Activity.request(attributes: VPNActivity(), content: content, pushType: nil) else { return }
                 activityID = created.id
             }
-            let background = UIApplication.shared.beginBackgroundTask(withName: "VPN confirmation") { [weak self] in
-                Task { @MainActor in
+            let lease = BackgroundLease()
+            lease.id = UIApplication.shared.beginBackgroundTask(withName: "VPN confirmation") { [weak self, lease] in
+                BackgroundLease.runOnMainSync {
+                    lease.expired = true
+                    lease.end()
                     if self?.revision == request { self?.pending?.cancel() }
                 }
             }
-            defer {
-                if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
-            }
+            defer { lease.end() }
             try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
-            if !Task.isCancelled || self?.revision == request || self?.last != session || Date() >= deadline {
+            if !lease.expired && (!Task.isCancelled || self?.revision == request || self?.last != session || Date() >= deadline) {
                 await Self.dismiss(activityID)
             }
         }

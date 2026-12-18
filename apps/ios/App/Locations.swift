@@ -34,8 +34,15 @@ struct ConnectionScreen: View {
     private var connected: Bool { client.status == .connected && client.vpnIssue == nil }
     private var cannotEditLocations: Bool { client.locationChangesBlocked }
     private var useGrid: Bool { locationsGrid && dynamicTypeSize < .xxLarge }
-    private var expired: Bool { client.library.servers.isExpiryNotice }
-    private var missingSelection: Bool { client.current == nil && !client.library.servers.isEmpty && !cannotEditLocations }
+    private var allExpired: Bool {
+        let groups = client.locationCatalogue(favoritesOnly: favoritesOnly).groups
+        return !groups.isEmpty && groups.values.allSatisfy(\.expired)
+    }
+    private var selectedExpired: Bool {
+        guard let current = client.current else { return false }
+        return client.locationCatalogue(favoritesOnly: favoritesOnly).groups[current.subscriptionID]?.expired == true
+    }
+    private var missingSelection: Bool { (client.current == nil || selectedExpired) && !allExpired && !client.library.servers.isEmpty && !cannotEditLocations }
     private var waiting: Bool { !client.vpnLoaded || client.vpnBusy }
     private var checking: Bool {
         !client.canStopSession && (client.vpnIssue != nil || client.status == .disconnecting)
@@ -121,7 +128,7 @@ struct ConnectionScreen: View {
 
     private func connectionList(_ reader: ScrollViewProxy) -> some View {
         List {
-            if !client.inactive || !client.vpnLoaded || (!expired && !client.library.servers.isEmpty) {
+            if !client.inactive || !client.vpnLoaded || (!allExpired && !client.library.servers.isEmpty) {
                 Section {
                     connectionHero(reader)
                         .listRowBackground(Color.clear)
@@ -412,7 +419,7 @@ struct ConnectionScreen: View {
                    let active = client.library.servers.first(where: { $0.id == id }) {
                     Text("Подключено через \(active.title)").font(.subheadline)
                 }
-                if !expired, let server = client.current {
+                if !selectedExpired, let server = client.current {
                     Button { showServers(reader) } label: {
                         HStack(spacing: 6) {
                             if connected && client.activeServerID == server.id {

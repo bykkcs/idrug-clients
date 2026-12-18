@@ -180,11 +180,15 @@ struct Root: View {
             await client.restoreVPN()
             guard !Task.isCancelled else { return }
             if !refreshedAccount {
-                refreshedAccount = true
-                if let token = Vault.token {
-                    client.run { try await client.refresh(token) }
+                if Vault.token != nil {
+                    if await client.refreshAccount() {
+                        refreshedAccount = true
+                    }
+                } else {
+                    refreshedAccount = true
                 }
             }
+            guard !Task.isCancelled else { return }
             if !importing { client.autoRefresh() }
         }
         .task(id: subscriptionInterval, priority: .utility) {
@@ -198,12 +202,12 @@ struct Root: View {
         }
         .task(id: pollMode) { [pollMode] in
             guard pollMode != .stopped else { return }
-            // Keep the 30-second diagnostic snapshot even when the counters are offscreen.
-            let initialDelay: Duration = pollMode == .visible ? .milliseconds(250) : .seconds(15)
+            // Keep a low-frequency 60-second diagnostic snapshot when the counters are offscreen.
+            let initialDelay: Duration = pollMode == .visible ? .milliseconds(250) : .seconds(60)
             do { try await Task.sleep(for: initialDelay) } catch { return }
             while !Task.isCancelled {
                 client.poll()
-                let delay = pollMode == .visible ? (ProcessInfo.processInfo.isLowPowerModeEnabled ? 5 : 2) : 15
+                let delay = pollMode == .visible ? (ProcessInfo.processInfo.isLowPowerModeEnabled ? 5 : 2) : 60
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             }
         }

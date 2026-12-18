@@ -7,6 +7,7 @@ enum TunnelIPC {
     static let virtualHost = "198.18.0.10"
     static let loopbackHost = "127.0.0.1"
     private static let maxResponseBytes = 600_000
+    private static let queue = DispatchQueue(label: "pw.idrug.ipc.client")
 
     struct Stats: Decodable, Sendable {
         let sent: UInt64
@@ -23,80 +24,104 @@ enum TunnelIPC {
         let verbose: Bool
     }
 
+    private struct RequestState {
+        var done = false
+        var buffer = Data()
+        var timeout: DispatchWorkItem?
+        var continuation: CheckedContinuation<Data?, Never>?
+    }
+
     static func request(host: String, port: UInt16, token: String, path: String, timeoutMs: Int = 1200) async -> Data? {
         guard port > 0, !token.isEmpty, let nwPort = NWEndpoint.Port(rawValue: port) else { return nil }
-        return await withCheckedContinuation { continuation in
-            let stamp = String(Int(Date().timeIntervalSince1970))
-            let key = SymmetricKey(data: Data(token.utf8))
-            let mac = HMAC<SHA256>.authenticationCode(for: Data((stamp + " " + path).utf8), using: key)
-            let signature = mac.map { String(format: "%02x", $0) }.joined()
-            let proof = stamp + "." + signature
-            let queue = DispatchQueue(label: "pw.idrug.ipc.client")
-            let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
-            let state = OSAllocatedUnfairLock(initialState: (done: false, buffer: Data()))
+        let stamp = String(Int(Date().timeIntervalSince1970))
+        let key = SymmetricKey(data: Data(token.utf8))
+        let mac = HMAC<SHA256>.authenticationCode(for: Data((stamp + " " + path).utf8), using: key)
+        let signature = mac.map { String(format: "%02x", $0) }.joined()
+        let proof = stamp + "." + signature
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        let state = OSAllocatedUnfairLock(uncheckedState: RequestState())
 
-            let finish: @Sendable (Data?) -> Void = { result in
-                let shouldResume = state.withLock { s -> Bool in
+        let finish: @Sendable (Data?) -> Void = { result in
+            let (shouldClose, timer, cont) = state.withLock { s -> (Bool, DispatchWorkItem?, CheckedContinuation<Data?, Never>?) in
+                guard !s.done else { return (false, nil, nil) }
+                s.done = true
+                s.buffer = Data()
+                let t = s.timeout
+                s.timeout = nil
+                let c = s.continuation
+                s.continuation = nil
+                return (true, t, c)
+            }
+            timer?.cancel()
+            if shouldClose {
+                conn.stateUpdateHandler = nil
+                conn.cancel()
+            }
+            cont?.resume(returning: result)
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let timer = DispatchWorkItem { finish(nil) }
+                let attached = state.withLock { s -> Bool in
                     guard !s.done else { return false }
-                    s.done = true
-                    s.buffer = Data()
+                    s.continuation = continuation
+                    s.timeout = timer
                     return true
                 }
-                if shouldResume {
-                    conn.stateUpdateHandler = nil
-                    conn.cancel()
-                    continuation.resume(returning: result)
+                guard attached else {
+                    continuation.resume(returning: nil)
+                    return
                 }
-            }
+                queue.asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: timer)
 
-            queue.asyncAfter(deadline: .now() + .milliseconds(timeoutMs)) {
-                finish(nil)
-            }
-
-            @Sendable func receiveMore() {
-                conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { chunk, _, isComplete, error in
-                    if let chunk, !chunk.isEmpty {
-                        let overflow = state.withLock { s -> Bool in
-                            guard !s.done else { return true }
-                            if s.buffer.count + chunk.count > maxResponseBytes {
-                                return true
+                @Sendable func receiveMore() {
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { chunk, _, isComplete, error in
+                        if let chunk, !chunk.isEmpty {
+                            let overflow = state.withLock { s -> Bool in
+                                guard !s.done else { return true }
+                                if s.buffer.count + chunk.count > maxResponseBytes {
+                                    return true
+                                }
+                                s.buffer.append(chunk)
+                                return false
                             }
-                            s.buffer.append(chunk)
-                            return false
+                            if overflow {
+                                finish(nil)
+                                return
+                            }
                         }
-                        if overflow {
-                            finish(nil)
-                            return
-                        }
-                    }
-                    if isComplete || error != nil {
-                        let raw = state.withLock { $0.buffer }
-                        finish(parseHTTPBody(raw, token: token, proof: proof))
-                        return
-                    }
-                    receiveMore()
-                }
-            }
-
-            conn.stateUpdateHandler = { connState in
-                switch connState {
-                case .ready:
-                    let req = "GET \(path) HTTP/1.1\r\nHost: \(host)\r\nX-Token: \(proof)\r\nConnection: close\r\n\r\n"
-                    conn.send(content: Data(req.utf8), completion: .contentProcessed { sendErr in
-                        if sendErr != nil {
-                            finish(nil)
+                        if isComplete || error != nil {
+                            let raw = state.withLock { $0.buffer }
+                            finish(parseHTTPBody(raw, token: token, proof: proof))
                             return
                         }
                         receiveMore()
-                    })
-                case .failed, .cancelled:
-                    finish(nil)
-                default:
-                    break
+                    }
                 }
-            }
 
-            conn.start(queue: queue)
+                conn.stateUpdateHandler = { connState in
+                    switch connState {
+                    case .ready:
+                        let req = "GET \(path) HTTP/1.1\r\nHost: \(host)\r\nX-Token: \(proof)\r\nConnection: close\r\n\r\n"
+                        conn.send(content: Data(req.utf8), completion: .contentProcessed { sendErr in
+                            if sendErr != nil {
+                                finish(nil)
+                                return
+                            }
+                            receiveMore()
+                        })
+                    case .failed, .cancelled:
+                        finish(nil)
+                    default:
+                        break
+                    }
+                }
+
+                conn.start(queue: queue)
+            }
+        } onCancel: {
+            finish(nil)
         }
     }
 

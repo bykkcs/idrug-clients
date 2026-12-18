@@ -43,12 +43,21 @@ func (p *applePort) Read(b [][]byte, s []int, off int) (int, error) {
 	if len(b) == 0 || len(s) == 0 || len(b[0]) < off {
 		return 0, io.ErrShortBuffer
 	}
-	data, err := p.ReadPacket(b[0][off:])
-	if err != nil {
-		return 0, err
+	for {
+		data, err := p.ReadPacket(b[0][off:])
+		if err == io.ErrShortBuffer {
+			// Drop single oversized packet instead of letting RoutineReadFromTUN kill the AWG device.
+			continue
+		}
+		if err == io.EOF {
+			return 0, os.ErrClosed
+		}
+		if err != nil {
+			return 0, err
+		}
+		s[0] = len(data)
+		return 1, nil
 	}
-	s[0] = len(data)
-	return 1, nil
 }
 
 func (p *applePort) Write(b [][]byte, off int) (int, error) {
@@ -104,14 +113,8 @@ func resolveEndpoint(ctx context.Context, raw string) (string, error) {
 	if err != nil || len(ips) == 0 {
 		return "", io.ErrUnexpectedEOF
 	}
-	chosen := ips[0].IP
-	for _, candidate := range ips {
-		if candidate.IP.To4() != nil {
-			chosen = candidate.IP
-			break
-		}
-	}
-	return net.JoinHostPort(chosen.String(), portStr), nil
+	// Preserve OS address sorting (RFC 6724 / iOS NAT64 DNS64) so IPv6-only cellular works.
+	return net.JoinHostPort(ips[0].IP.String(), portStr), nil
 }
 
 // prepareWire parses and resolves WireGuard endpoints outside mu.Lock so DrugStop never blocks on DNS.
@@ -151,8 +154,13 @@ func prepareWire(raw []byte, gen uint64) (*preparedWire, error) {
 	lines := strings.Split(c.UAPI, "\n")
 	var currentPub string
 	var endpoints []wireEndpoint
+	var s4 int
 	for i, v := range lines {
-		if pub, ok := strings.CutPrefix(v, "public_key="); ok {
+		if val, ok := strings.CutPrefix(v, "s4="); ok {
+			if parsed, pErr := strconv.Atoi(strings.TrimSpace(val)); pErr == nil && parsed > 0 {
+				s4 = parsed
+			}
+		} else if pub, ok := strings.CutPrefix(v, "public_key="); ok {
 			currentPub = strings.TrimSpace(pub)
 		} else if name, ok := strings.CutPrefix(v, "endpoint="); ok {
 			trimmed := strings.TrimSpace(name)
@@ -169,6 +177,10 @@ func prepareWire(raw []byte, gen uint64) (*preparedWire, error) {
 				})
 			}
 		}
+	}
+	// Keep MTU within iOS MaxSegmentSize (1700) minus transport header (16), Poly1305 tag (16), and AWG S4 padding.
+	if maxSafeMTU := 1668 - s4; maxSafeMTU >= 1280 && c.MTU > maxSafeMTU {
+		c.MTU = maxSafeMTU
 	}
 	return &preparedWire{
 		uapi:      strings.Join(lines, "\n"),
@@ -212,10 +224,18 @@ func startPreparedWire(pw *preparedWire) error {
 		d.Close()
 		return fmt.Errorf("wire up: %w", err)
 	}
-	p.events <- wg.EventUp
 	wire = d
 	wireEndpoints = pw.endpoints
 	return nil
+}
+
+func pauseWire() {
+	mu.Lock()
+	defer mu.Unlock()
+	cancelRebindLocked()
+	if wire != nil {
+		_ = wire.Down()
+	}
 }
 
 func cancelRebindLocked() {
@@ -274,6 +294,7 @@ func rebindWire() {
 			if !current() {
 				return context.Canceled
 			}
+			_ = target.Up()
 			return target.BindUpdate()
 		})
 		if err != nil {
@@ -291,12 +312,13 @@ func rebindWire() {
 				updates = append(updates, "public_key="+ep.pubHex, "endpoint="+resolved)
 			}
 		}
-		if len(updates) == 0 {
-			return
-		}
 		mu.Lock()
 		if current() {
-			_ = target.IpcSet(strings.Join(updates, "\n") + "\n")
+			if len(updates) > 0 {
+				_ = target.IpcSet(strings.Join(updates, "\n") + "\n")
+			}
+			// Re-establish NAT mapping immediately so downlink resumes without waiting for keepalive.
+			target.SendKeepalivesToPeersWithCurrentKeypair()
 		}
 		mu.Unlock()
 	}(d, eps)

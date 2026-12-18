@@ -18,6 +18,7 @@ import (
 	"time"
 	"unsafe"
 
+	appdns "github.com/xtls/xray-core/app/dns"
 	"github.com/xtls/xray-core/common/idrugpath"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/mobilejson"
@@ -73,23 +74,26 @@ var (
 	sleepSeq        uint64
 	sleepTimer      *time.Timer
 	sleepStartedAt  time.Time
+	sleepWallUnix   int64
+	sleepGraceSec   int64
 	lastSleepRetire time.Time
 	lastEmergency   time.Time
 	darkWakeCount   atomic.Uint64
 )
 
 const (
-	normalGoBudget      = 9 << 20
-	pressureGoBudget    = 6 << 20
+	normalGoBudget      = 10 << 20
+	pressureGoBudget    = 7 << 20
 	sleepGracePeriod    = 20 * time.Second
 	sleepRetireCooldown = 2 * time.Minute
-	emergencyCooldown   = 15 * time.Second
+	emergencyCooldown   = 20 * time.Second
 )
 
 func init() {
 	netAvailable.Store(true)
 	runtime.GOMAXPROCS(1)
-	debug.SetGCPercent(15)
+	// Let GOMEMLIMIT pace collection smoothly near the ceiling instead of thrashing every ~600 KiB at GOGC=15.
+	debug.SetGCPercent(60)
 	debug.SetMemoryLimit(normalGoBudget)
 }
 
@@ -98,7 +102,7 @@ func DrugMemoryPressure(active C.int) {
 	if active == 0 {
 		tun.SetMobilePressure(false)
 		debug.SetMemoryLimit(normalGoBudget)
-		appendDiag("pressure off (budget=9MiB)")
+		appendDiag("pressure off (budget=10MiB)")
 		return
 	}
 	// The Go target is soft and excludes Swift, packetFlow and Mach dirty pages.
@@ -118,12 +122,16 @@ func DrugMemoryPressure(active C.int) {
 			if hasXray {
 				splithttp.TrimIdleRuntimeDialers()
 				grpc.TrimIdleRuntimeDialers()
+				appdns.TrimIdleTransports()
 			}
 			appendDiag("pressure L2: retired idle dialers")
 		}
 	}
 	debug.FreeOSMemory()
-	recordMemoryHeartbeat(true)
+	// Throttle diagnostic heartbeat on repeated trims so diagRing isn't flooded.
+	if time.Now().Unix()-ipcLastBeat.Load() >= 30 {
+		recordMemoryHeartbeat(true)
+	}
 }
 
 func cancelPendingSleepLocked() {
@@ -138,6 +146,8 @@ func resetSleepState() {
 	sleepSeq++
 	cancelPendingSleepLocked()
 	sleepStartedAt = time.Time{}
+	sleepWallUnix = 0
+	sleepGraceSec = 0
 	lastSleepRetire = time.Time{}
 	lastEmergency = time.Time{}
 	devSleeping.Store(false)
@@ -267,13 +277,11 @@ func DrugStartAtEpoch(data unsafe.Pointer, n C.int, isWire C.int, epoch C.uint64
 		return -2
 	}
 	instance = x
-	debug.FreeOSMemory()
 	cur, _, peak := readProcessMemory()
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	heapAlloc, heapInuse := readGoHeapMetrics()
 	appendDiag(fmt.Sprintf("xray started (%s %dKiB phys=%.1fM peak=%.1fM heap=%.1fM inuse=%.1fM g=%d)",
 		kind, rawLen/1024, float64(cur)/1e6, float64(peak)/1e6,
-		float64(ms.HeapAlloc)/1048576, float64(ms.HeapInuse)/1048576, runtime.NumGoroutine()))
+		float64(heapAlloc)/1048576, float64(heapInuse)/1048576, runtime.NumGoroutine()))
 	return 0
 }
 
@@ -339,15 +347,20 @@ func DrugNetworkChanged(available C.int) {
 	hasXray := instance != nil
 	mu.Unlock()
 	if hasXray {
-		// Physical path changed: half-open H2/REALITY sockets cannot drain cleanly,
-		// so CloseRuntimeDialers immediately reclaims old connections + framer buffers.
+		// Physical path changed: half-open H2/REALITY/DoH sockets cannot drain cleanly,
+		// so close immediately to reclaim old connections + framer buffers.
 		splithttp.CloseRuntimeDialers()
 		grpc.CloseRuntimeDialers()
+		appdns.CloseRuntimeTransports()
 	}
-	if isUp && !devSleeping.Load() {
+	if !isUp {
+		pauseWire()
+	} else if !devSleeping.Load() {
 		rebindWire()
 	}
-	debug.FreeOSMemory()
+	if !devSleeping.Load() {
+		debug.FreeOSMemory()
+	}
 }
 
 //export DrugSetSleep
@@ -365,6 +378,8 @@ func setMobileSleep(asleep bool, grace time.Duration) {
 		sleepSeq++
 		seq := sleepSeq
 		gen := startGen.Load()
+		sleepWallUnix = time.Now().Unix()
+		sleepGraceSec = int64(grace / time.Second)
 		if grace <= 0 {
 			sleepMu.Unlock()
 			enterDeepSleep(gen, seq)
@@ -382,22 +397,36 @@ func setMobileSleep(asleep bool, grace time.Duration) {
 	wasPending := sleepTimer != nil
 	cancelPendingSleepLocked()
 	wasDeep := devSleeping.Swap(false)
+	wallStart := sleepWallUnix
+	graceSec := sleepGraceSec
+	sleepWallUnix = 0
+	sleepGraceSec = 0
 	var slept time.Duration
 	if wasDeep && !sleepStartedAt.IsZero() {
 		slept = time.Since(sleepStartedAt).Round(time.Second)
 	}
 	sleepStartedAt = time.Time{}
+	// On Darwin/iOS, Go monotonic timers freeze during hardware SoC suspend.
+	// Check wall-clock delta so an overnight suspend is not misclassified as a <20s dark-wake.
+	wallElapsed := int64(0)
+	if wallStart > 0 {
+		wallElapsed = time.Now().Unix() - wallStart
+	}
+	longSuspend := !wasDeep && wasPending && graceSec > 0 && wallElapsed >= graceSec
 	if wasDeep {
 		updatePhysicalGate()
 	}
 	sleepMu.Unlock()
 
-	if !wasDeep {
+	if !wasDeep && !longSuspend {
 		if wasPending {
 			// Short iOS dark-wake (<20s): zero pool churn, zero Observatory wakeup, zero GC stall.
 			darkWakeCount.Add(1)
 		}
 		return
+	}
+	if longSuspend {
+		slept = time.Duration(wallElapsed) * time.Second
 	}
 
 	dw := darkWakeCount.Swap(0)
@@ -445,6 +474,10 @@ func enterDeepSleep(gen, seq uint64) {
 	}
 	cancelRebindLocked()
 	hasXray := instance != nil
+	// Pause AmneziaWG timers/keepalives under mu so a concurrent wake rebind cannot race ahead of Down.
+	if wire != nil {
+		_ = wire.Down()
+	}
 	mu.Unlock()
 	if !shouldRetire {
 		return
@@ -452,6 +485,7 @@ func enterDeepSleep(gen, seq uint64) {
 	if hasXray {
 		splithttp.TrimIdleRuntimeDialers()
 		grpc.TrimIdleRuntimeDialers()
+		appdns.TrimIdleTransports()
 	}
 	debug.FreeOSMemory()
 }
@@ -477,6 +511,37 @@ func DrugFeedAtEpoch(data unsafe.Pointer, n C.int, epoch C.uint64_t) C.int {
 	}
 	ipcSent.Add(uint64(n))
 	return n
+}
+
+func feedBatchAtEpoch(src []byte, lens []uint16, epoch uint64) int {
+	p := tun.Active.Load()
+	if epoch != startGen.Load() || p == nil || len(lens) == 0 {
+		return -1
+	}
+	_, sentBytes, closed := p.FeedBatch(src, lens)
+	if closed {
+		return -1
+	}
+	if sentBytes > 0 {
+		ipcSent.Add(sentBytes)
+	}
+	return int(sentBytes)
+}
+
+//export DrugFeedBatchAtEpoch
+func DrugFeedBatchAtEpoch(data unsafe.Pointer, sizes *C.uint16_t, count C.int, epoch C.uint64_t) C.int {
+	if data == nil || sizes == nil || count <= 0 {
+		return -1
+	}
+	lens := unsafe.Slice((*uint16)(unsafe.Pointer(sizes)), int(count))
+	var total int
+	for _, sz := range lens {
+		total += int(sz)
+	}
+	if total <= 0 {
+		return 0
+	}
+	return C.int(feedBatchAtEpoch(unsafe.Slice((*byte)(data), total), lens, uint64(epoch)))
 }
 
 //export DrugRead

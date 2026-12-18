@@ -1,17 +1,27 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"testing"
 	"time"
 	"unsafe"
 
+	wg "github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	applog "github.com/xtls/xray-core/app/log"
+	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/idrugpath"
 	clog "github.com/xtls/xray-core/common/log"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/proxy/tun"
+	"github.com/xtls/xray-core/transport"
 )
 
 func TestMobileEpochCancel(t *testing.T) {
@@ -186,4 +196,143 @@ func TestMobileDiagnosticsDuringClose(t *testing.T) {
 		}
 	}
 	<-done
+}
+
+func TestMobileFeedBatch(t *testing.T) {
+	old := DrugStartEpoch()
+	DrugCancelStart()
+	current := DrugStartEpoch()
+	defer DrugCancelStart()
+	d, err := tun.NewTun(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	p := d.(*tun.PacketPort)
+
+	payload := []byte{1, 2, 3, 4, 5, 6, 7}
+	sizes := []uint16{3, 4}
+	if n := feedBatchAtEpoch(payload, sizes, uint64(old)); n != -1 {
+		t.Fatalf("stale batch admitted: %d", n)
+	}
+	if n := feedBatchAtEpoch(payload, sizes, uint64(current)); n != 7 {
+		t.Fatalf("expected 7 bytes accepted, got %d", n)
+	}
+	var scratch [16]byte
+	v1, err := p.ReadPacket(scratch[:])
+	if err != nil || !bytes.Equal(v1, []byte{1, 2, 3}) {
+		t.Fatalf("first batch packet mismatch: %v %v", v1, err)
+	}
+	v2, err := p.ReadPacket(scratch[:])
+	if err != nil || !bytes.Equal(v2, []byte{4, 5, 6, 7}) {
+		t.Fatalf("second batch packet mismatch: %v %v", v2, err)
+	}
+}
+
+func TestMobileSleepWallClockSuspend(t *testing.T) {
+	resetSleepState()
+	defer resetSleepState()
+	_ = DrugStartEpoch()
+	defer DrugCancelStart()
+	beforeDW := darkWakeCount.Load()
+
+	// Simulate Darwin SoC suspend freezing monotonic timer across > sleepGracePeriod wall clock.
+	setMobileSleep(true, 20*time.Second)
+	sleepMu.Lock()
+	sleepWallUnix = time.Now().Unix() - 120
+	sleepMu.Unlock()
+	setMobileSleep(false, 0)
+
+	if darkWakeCount.Load() != beforeDW {
+		t.Fatalf("wall-clock suspend misclassified as dark-wake: before=%d after=%d", beforeDW, darkWakeCount.Load())
+	}
+	if devSleeping.Load() {
+		t.Fatal("device remained marked sleeping after wake")
+	}
+}
+
+func TestMobileAWGShortBufferDrop(t *testing.T) {
+	d, err := tun.NewTun(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	p := d.(*tun.PacketPort)
+	ap := &applePort{PacketPort: p, events: make(chan wg.Event, 4), mtu: 1280}
+	if err := p.FeedPacket(make([]byte, 200)); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.FeedPacket([]byte{0x45, 0x00, 0x00, 0x1c}); err != nil {
+		t.Fatal(err)
+	}
+	bufs := [][]byte{make([]byte, 80)}
+	sizes := []int{0}
+	n, err := ap.Read(bufs, sizes, 20)
+	if err != nil || n != 1 || sizes[0] != 4 {
+		t.Fatalf("expected oversized packet drop and next packet read, got n=%d size=%d err=%v", n, sizes[0], err)
+	}
+}
+
+func TestMobileCompactGeoReverseMatch(t *testing.T) {
+	prev := geodata.ActiveCompactGeo.Load()
+	defer geodata.ActiveCompactGeo.Store(prev)
+	ruStart := uint64(0x05000000) // 5.0.0.0/8
+	ruEnd := uint64(0x05ffffff)
+	privStart := uint64(0x0a000000) // 10.0.0.0/8
+	privEnd := uint64(0x0affffff)
+	geodata.ActiveCompactGeo.Store(&geodata.CompactGeo{
+		IPs: map[string]*geodata.CompactIPSet{
+			"ru":      {V4: []uint64{(ruStart << 32) | ruEnd}},
+			"private": {V4: []uint64{(privStart << 32) | privEnd}},
+		},
+	})
+
+	rules := []*geodata.IPRule{
+		{Value: &geodata.IPRule_Geoip{Geoip: &geodata.GeoIPRule{Code: "ru", ReverseMatch: true}}},
+		{Value: &geodata.IPRule_Geoip{Geoip: &geodata.GeoIPRule{Code: "private", ReverseMatch: true}}},
+	}
+	m, err := geodata.IPReg.BuildIPMatcher(rules)
+	if err != nil {
+		t.Fatalf("BuildIPMatcher(!geoip:ru, !geoip:private) failed: %v", err)
+	}
+	if m.Match(net.IPv4(5, 1, 2, 3)) {
+		t.Fatal("RU IP should NOT match !geoip:ru + !geoip:private")
+	}
+	if m.Match(net.IPv4(10, 0, 0, 1)) {
+		t.Fatal("private IP should NOT match !geoip:ru + !geoip:private")
+	}
+	if !m.Match(net.IPv4(1, 1, 1, 1)) {
+		t.Fatal("public non-RU IP SHOULD match !geoip:ru + !geoip:private")
+	}
+}
+
+func TestMobileBlackholeUDPImmediate(t *testing.T) {
+	h, err := blackhole.New(t.Context(), &blackhole.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := session.ContextWithOutbounds(t.Context(), []*session.Outbound{{
+		Target: xnet.UDPDestination(xnet.LocalHostIP, 443),
+	}})
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	link := &transport.Link{Reader: buf.NewReader(pr), Writer: buf.NewWriter(io.Discard)}
+	start := time.Now()
+	if err := h.Process(ctx, link, nil); err != nil {
+		t.Fatalf("blackhole Process error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("blackhole UDP stalled for %v (expected immediate exit)", elapsed)
+	}
+}
+
+func TestMobileSessionDefaultPolicy(t *testing.T) {
+	p := policy.SessionDefault()
+	if p.Timeouts.Handshake != 4*time.Second || p.Timeouts.ConnectionIdle != 45*time.Second {
+		t.Fatalf("unexpected SessionDefault timeouts: handshake=%v idle=%v", p.Timeouts.Handshake, p.Timeouts.ConnectionIdle)
+	}
+	heapAlloc, heapInuse := readGoHeapMetrics()
+	if heapAlloc == 0 || heapInuse < heapAlloc {
+		t.Fatalf("unexpected zero-STW runtime/metrics heap readings: alloc=%d inuse=%d", heapAlloc, heapInuse)
+	}
 }

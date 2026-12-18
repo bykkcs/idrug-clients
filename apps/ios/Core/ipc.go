@@ -41,6 +41,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,6 +114,22 @@ func resetIPCStats() {
 	readProcessMemory()
 }
 
+func readGoHeapMetrics() (heapAlloc, heapInuse uint64) {
+	samples := [2]metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+	}
+	metrics.Read(samples[:])
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		heapAlloc = samples[0].Value.Uint64()
+	}
+	heapInuse = heapAlloc
+	if samples[1].Value.Kind() == metrics.KindUint64 {
+		heapInuse += samples[1].Value.Uint64()
+	}
+	return heapAlloc, heapInuse
+}
+
 func recordMemoryHeartbeat(force bool) {
 	now := time.Now().Unix()
 	prev := ipcLastBeat.Load()
@@ -126,13 +143,12 @@ func recordMemoryHeartbeat(force bool) {
 		ipcLastBeat.Store(now)
 	}
 	cur, high, peak := readProcessMemory()
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	heapAlloc, heapInuse := readGoHeapMetrics()
 	tcpN, udpN := tun.FlowCounts()
 	dw := darkWakeCount.Load()
 	appendDiag(fmt.Sprintf("mem phys=%.1fM peak=%.1fM high=%.1fM heap=%.1fM inuse=%.1fM g=%d tcp=%d udp=%d dw=%d",
 		float64(cur)/1e6, float64(peak)/1e6, float64(high)/1e6,
-		float64(ms.HeapAlloc)/1048576, float64(ms.HeapInuse)/1048576, runtime.NumGoroutine(), tcpN, udpN, dw))
+		float64(heapAlloc)/1048576, float64(heapInuse)/1048576, runtime.NumGoroutine(), tcpN, udpN, dw))
 }
 
 func startIPCServers() {
@@ -284,6 +300,7 @@ func serveIPCConn(conn net.Conn) {
 				case "clear=1":
 					clearDiag()
 					clearTunnelEvents()
+					clearLastError()
 				case "verbose=1":
 					setCoreVerbose(true)
 				case "verbose=0":
@@ -357,8 +374,7 @@ func DrugRecordMemoryBeat(force C.int) {
 
 func coreStats() ipcStatsPayload {
 	cur, high, peak := readProcessMemory()
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	heapAlloc, heapInuse := readGoHeapMetrics()
 	tcpN, udpN := tun.FlowCounts()
 	return ipcStatsPayload{
 		Sent:       ipcSent.Load(),
@@ -366,8 +382,8 @@ func coreStats() ipcStatsPayload {
 		Mem:        cur,
 		High:       high,
 		Peak:       peak,
-		Heap:       ms.HeapAlloc,
-		Inuse:      ms.HeapInuse,
+		Heap:       heapAlloc,
+		Inuse:      heapInuse,
 		Goroutines: runtime.NumGoroutine(),
 		TCP:        tcpN,
 		UDP:        udpN,

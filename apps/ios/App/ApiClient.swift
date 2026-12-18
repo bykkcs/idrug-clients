@@ -25,34 +25,42 @@ public enum ApiError: LocalizedError {
 }
 
 private final class BoundedTransferDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private struct TransferState {
+    private final class TransferState {
         var buffer = Data()
         var response: URLResponse?
         var continuation: CheckedContinuation<(Data, URLResponse), Error>?
-        var finished = false
-        var limit: Int = 0
+        let limit: Int
+        init(limit: Int) { self.limit = limit }
     }
 
-    private let state = OSAllocatedUnfairLock(uncheckedState: TransferState())
+    private let state = OSAllocatedUnfairLock(uncheckedState: [Int: TransferState]())
 
-    func attach(limit: Int, continuation: CheckedContinuation<(Data, URLResponse), Error>) -> Bool {
+    func register(taskID: Int, limit: Int) {
         state.withLock { s in
-            // Cancellation can finish the suspended URLSessionTask before attachment.
-            guard !s.finished else { return false }
-            s.limit = limit
-            s.continuation = continuation
+            s[taskID] = TransferState(limit: limit)
+        }
+    }
+
+    func attach(taskID: Int, continuation: CheckedContinuation<(Data, URLResponse), Error>) -> Bool {
+        state.withLock { s in
+            // Cancellation can remove the suspended URLSessionTask before attachment.
+            guard let entry = s[taskID] else { return false }
+            entry.continuation = continuation
             return true
         }
     }
 
-    private func finish(_ result: Result<(Data, URLResponse), Error>) {
+    func cancel(taskID: Int) {
+        finish(taskID: taskID, result: .failure(CancellationError()))
+    }
+
+    private func finish(taskID: Int, result: Result<(Data, URLResponse), Error>) {
         let cont: CheckedContinuation<(Data, URLResponse), Error>? = state.withLock { s in
-            guard !s.finished else { return nil }
-            s.finished = true
-            s.buffer = Data()
-            s.response = nil
-            let c = s.continuation
-            s.continuation = nil
+            guard let entry = s.removeValue(forKey: taskID) else { return nil }
+            entry.buffer = Data()
+            entry.response = nil
+            let c = entry.continuation
+            entry.continuation = nil
             return c
         }
         cont?.resume(with: result)
@@ -84,13 +92,15 @@ private final class BoundedTransferDelegate: NSObject, URLSessionDataDelegate, @
         didReceive response: URLResponse,
         completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
     ) {
+        let taskID = dataTask.taskIdentifier
         let allowed = state.withLock { s -> Bool in
-            if response.expectedContentLength > Int64(s.limit) {
+            guard let entry = s[taskID] else { return false }
+            if response.expectedContentLength > Int64(entry.limit) {
                 return false
             }
-            s.response = response
+            entry.response = response
             if response.expectedContentLength > 0 {
-                s.buffer.reserveCapacity(Int(min(response.expectedContentLength, Int64(s.limit))))
+                entry.buffer.reserveCapacity(Int(min(response.expectedContentLength, Int64(entry.limit))))
             }
             return true
         }
@@ -98,35 +108,48 @@ private final class BoundedTransferDelegate: NSObject, URLSessionDataDelegate, @
             completionHandler(.allow)
         } else {
             completionHandler(.cancel)
-            finish(.failure(SubscriptionError.tooLarge))
+            finish(taskID: taskID, result: .failure(SubscriptionError.tooLarge))
         }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let taskID = dataTask.taskIdentifier
         let exceeded = state.withLock { s -> Bool in
-            guard !s.finished else { return false }
-            if s.buffer.count + data.count > s.limit {
+            guard let entry = s[taskID] else { return false }
+            if entry.buffer.count + data.count > entry.limit {
                 return true
             }
-            s.buffer.append(data)
+            entry.buffer.append(data)
             return false
         }
         if exceeded {
             dataTask.cancel()
-            finish(.failure(SubscriptionError.tooLarge))
+            finish(taskID: taskID, result: .failure(SubscriptionError.tooLarge))
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let taskID = task.taskIdentifier
         if let error {
-            finish(.failure(error))
+            finish(taskID: taskID, result: .failure(error))
             return
         }
-        let outcome: Result<(Data, URLResponse), Error> = state.withLock { s in
-            guard let resp = s.response else { return .failure(ApiError.invalidResponse) }
-            return .success((s.buffer, resp))
+        let outcome: (CheckedContinuation<(Data, URLResponse), Error>?, Result<(Data, URLResponse), Error>) = state.withLock { s in
+            guard let entry = s.removeValue(forKey: taskID) else {
+                return (nil, .failure(ApiError.invalidResponse))
+            }
+            let c = entry.continuation
+            entry.continuation = nil
+            guard let resp = entry.response else {
+                entry.buffer = Data()
+                return (c, .failure(ApiError.invalidResponse))
+            }
+            let data = entry.buffer
+            entry.buffer = Data()
+            entry.response = nil
+            return (c, .success((data, resp)))
         }
-        finish(outcome)
+        outcome.0?.resume(with: outcome.1)
     }
 }
 
@@ -285,29 +308,49 @@ public final class ApiClient {
         }
     }
 
-    nonisolated static func bounded(_ req: URLRequest, limit: Int, cookies: Bool) async throws -> (Data, URLResponse) {
+    private nonisolated static func makeSessionPool(cookies: Bool) -> (session: URLSession, delegate: BoundedTransferDelegate) {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = req.timeoutInterval > 0 ? req.timeoutInterval : 20
-        config.timeoutIntervalForResource = max(30, config.timeoutIntervalForRequest + 10)
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 45
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpShouldSetCookies = cookies
-
+        config.httpMaximumConnectionsPerHost = 4
         let delegate = BoundedTransferDelegate()
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        return (session, delegate)
+    }
 
-        let task = session.dataTask(with: req)
+    private nonisolated static let noCookiePool = makeSessionPool(cookies: false)
+    private nonisolated static let cookiePool = makeSessionPool(cookies: true)
+
+    nonisolated static func bounded(_ req: URLRequest, limit: Int, cookies: Bool) async throws -> (Data, URLResponse) {
+        var request = req
+        if request.timeoutInterval <= 0 {
+            request.timeoutInterval = 20
+        }
+        let pool = cookies ? cookiePool : noCookiePool
+        let task = pool.session.dataTask(with: request)
+        let taskID = task.taskIdentifier
+        pool.delegate.register(taskID: taskID, limit: limit)
+
         return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
+            do {
+                try Task.checkCancellation()
+            } catch {
+                pool.delegate.cancel(taskID: taskID)
+                task.cancel()
+                throw error
+            }
             return try await withCheckedThrowingContinuation { continuation in
-                if delegate.attach(limit: limit, continuation: continuation) {
+                if pool.delegate.attach(taskID: taskID, continuation: continuation) {
                     task.resume()
                 } else {
                     continuation.resume(throwing: CancellationError())
                 }
             }
         } onCancel: {
+            pool.delegate.cancel(taskID: taskID)
             task.cancel()
         }
     }

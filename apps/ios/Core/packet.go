@@ -80,7 +80,8 @@ func ReleasePacket(b []byte) {
 
 type PacketPort struct {
 	in, out chan []byte
-	sendMu  sync.Mutex
+	inMu    sync.Mutex
+	outMu   sync.Mutex
 	closed  bool
 
 	// Both bridge read APIs consume the same FIFO, including a partial batch.
@@ -106,9 +107,11 @@ func (p *PacketPort) Name() (string, error) { return "packetFlow", nil }
 func (p *PacketPort) Index() (int, error)   { return 0, nil }
 
 func (p *PacketPort) Close() error {
-	p.sendMu.Lock()
-	defer p.sendMu.Unlock()
+	p.inMu.Lock()
+	p.outMu.Lock()
 	if p.closed {
+		p.outMu.Unlock()
+		p.inMu.Unlock()
 		return nil
 	}
 	p.closed = true
@@ -116,6 +119,8 @@ func (p *PacketPort) Close() error {
 	// Wake a blocked reader before waiting for it to release readMu.
 	close(p.in)
 	close(p.out)
+	p.outMu.Unlock()
+	p.inMu.Unlock()
 	for v := range p.in {
 		ReleasePacket(v)
 	}
@@ -129,29 +134,58 @@ func (p *PacketPort) Close() error {
 	return nil
 }
 
-func (p *PacketPort) enqueue(q chan []byte, h, b []byte) error {
-	p.sendMu.Lock()
-	defer p.sendMu.Unlock()
+func (p *PacketPort) enqueue(mu *sync.Mutex, q chan []byte, h, b []byte) error {
+	mu.Lock()
 	if p.closed {
+		mu.Unlock()
 		return io.ErrClosedPipe
 	}
-	// All producers hold sendMu, so this slot stays available through the copy.
+	// All producers for this direction hold mu, so this slot stays available through the send.
 	if len(q) == cap(q) {
+		mu.Unlock()
 		return io.ErrShortWrite
 	}
 	v := AcquirePacket(len(h) + len(b))
 	copy(v, h)
 	copy(v[len(h):], b)
 	q <- v
+	mu.Unlock()
 	return nil
 }
 
 func (p *PacketPort) FeedPacket(b []byte) error {
-	return p.enqueue(p.in, nil, b)
+	return p.enqueue(&p.inMu, p.in, nil, b)
+}
+
+// FeedBatch enqueues multiple uplink packets under a single lock acquisition.
+func (p *PacketPort) FeedBatch(src []byte, sizes []uint16) (accepted int, totalBytes uint64, closed bool) {
+	p.inMu.Lock()
+	defer p.inMu.Unlock()
+	if p.closed {
+		return 0, 0, true
+	}
+	off := 0
+	for _, sz := range sizes {
+		n := int(sz)
+		if n < 1 || off+n > len(src) {
+			break
+		}
+		if len(p.in) == cap(p.in) {
+			off += n
+			continue
+		}
+		v := AcquirePacket(n)
+		copy(v, src[off:off+n])
+		p.in <- v
+		off += n
+		accepted++
+		totalBytes += uint64(n)
+	}
+	return accepted, totalBytes, false
 }
 
 func (p *PacketPort) WritePacket(h, b []byte) error {
-	return p.enqueue(p.out, h, b)
+	return p.enqueue(&p.outMu, p.out, h, b)
 }
 
 func copyPacket(dst, v []byte) ([]byte, error) {

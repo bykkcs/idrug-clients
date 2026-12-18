@@ -145,7 +145,12 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     private var lastGeoAttempt = Date.distantPast
     private var lastAutoRefreshAttempt = [UUID: Date]()
     @Published private(set) var refreshingID: UUID?
+    private static let jsonDecoder = JSONDecoder()
+    private static let jsonEncoder = JSONEncoder()
     private var lastLoggedMemory = Date.distantPast
+    private var lastJournalMemoryAt = Date.distantPast
+    private var lastJournalMemoryBytes: UInt64 = 0
+    private var lastJournalPeakBytes: UInt64 = 0
     private var lastJournalSnapshot = Date.distantPast
     private var connectStartedAt: Date?
     private var activeIPCPort: UInt16 = 0
@@ -156,6 +161,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     private var diagnosticSession: TunnelDiagnosticSession?
     @Published private var restoreTask: Task<Void, Never>?
     private var stoppingVPN = false
+    private var pendingKillSwitchToken: String?
     private var configuredServerID: String?
     private var configuredSubscriptionID: UUID?
     private var statusWait: (untilInactive: Bool, timeout: Task<Void, Never>)?
@@ -298,18 +304,23 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         guard status == .connected,
               let session = manager?.connection as? NETunnelProviderSession else { return (nil, "нет активной сессии") }
         return await withCheckedContinuation { continuation in
-            let resumed = OSAllocatedUnfairLock(initialState: false)
+            let state = OSAllocatedUnfairLock(uncheckedState: (done: false, timer: nil as DispatchWorkItem?))
             let finish: @Sendable (Data?, String) -> Void = { value, reason in
-                let shouldResume = resumed.withLock { done -> Bool in
-                    guard !done else { return false }
-                    done = true
-                    return true
+                let (shouldResume, timer) = state.withLock { s -> (Bool, DispatchWorkItem?) in
+                    guard !s.done else { return (false, nil) }
+                    s.done = true
+                    let work = s.timer
+                    s.timer = nil
+                    return (true, work)
                 }
+                timer?.cancel()
                 if shouldResume { continuation.resume(returning: (value, reason)) }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(timeoutMs)) {
-                finish(nil, "тайм-аут")
+            let work = DispatchWorkItem { finish(nil, "тайм-аут") }
+            state.withLock { s in
+                if !s.done { s.timer = work }
             }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: work)
             do {
                 try session.sendProviderMessage(payload) { data in
                     finish(data, data == nil ? "ответ nil" : "пустой ответ")
@@ -429,6 +440,9 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         journalClearRevision += 1
         pollQueue.clearPending()
         log.journal = []
+        lastJournalMemoryAt = .distantPast
+        lastJournalMemoryBytes = 0
+        lastJournalPeakBytes = 0
         memoryPoints.removeAll()
         requestIdleReading()
         combinedFootprint = CombinedFootprint()
@@ -722,8 +736,17 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
                 xpcFailedForSession = false
                 log.ipcChannelName = nil
                 lastLoggedMemory = .distantPast
+                lastJournalMemoryAt = .distantPast
+                lastJournalMemoryBytes = 0
+                lastJournalPeakBytes = 0
                 lastJournalSnapshot = Date()
                 record(label + timing)
+                if let ksToken = pendingKillSwitchToken, ksToken == activeIPCToken {
+                    pendingKillSwitchToken = nil
+                    Task { @MainActor [weak self] in
+                        await self?.armDeferredKillSwitch(token: ksToken)
+                    }
+                }
                 let sessionID = diagnosticSession?.id
                 Task { @MainActor [weak self] in
                     do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
@@ -731,6 +754,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
                     self?.refreshTunnelJournal()
                 }
             } else if next == .disconnected || next == .invalid {
+                pendingKillSwitchToken = nil
                 xpcFailedForSession = false
                 log.ipcChannelName = nil
                 record(label)
@@ -814,9 +838,8 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         let sessionID = diagnosticSession?.id
         Task { @MainActor [weak self] in
             guard let self else { return }
-            // ReadMemStats stops the Go runtime briefly. Keep the traffic poll cheap.
             let includeDiagnostics = self.pollQueue.takeSampleRequest()
-            let detailed = includeDiagnostics || Date().timeIntervalSince(self.lastLoggedMemory) >= 30
+            let detailed = includeDiagnostics || Date().timeIntervalSince(self.lastLoggedMemory) >= 60
             let result = await self.queryTunnel(
                 xpcPayload: Data([detailed ? 6 : 1]), httpPath: detailed ? "/stats" : "/stats?traffic=1"
             )
@@ -839,8 +862,9 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
             var systemPeak: UInt64 = 0
             var extraGo = ""
 
-            let decoded = try? JSONDecoder().decode(TunnelIPC.Stats.self, from: data)
-            if let stats = decoded {
+            var decoded: TunnelIPC.Stats?
+            if data.first == 0x7B, let stats = try? Self.jsonDecoder.decode(TunnelIPC.Stats.self, from: data) {
+                decoded = stats
                 sent = stats.sent
                 received = stats.received
                 currentMem = stats.mem
@@ -854,7 +878,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
                     if let dw = stats.dw { flows += " dw=\(dw)" }
                     extraGo = " · Go \(self.memoryText(stats.heap)) (goroutines=\(stats.goroutines)\(flows))"
                 }
-            } else if let values = try? JSONDecoder().decode([UInt64].self, from: data), values.count >= 2 {
+            } else if let values = try? Self.jsonDecoder.decode([UInt64].self, from: data), values.count >= 2 {
                 sent = values[0]
                 received = values[1]
                 if values.count >= 4 {
@@ -869,7 +893,8 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
             self.traffic.update([sent, received])
 
             if currentMem > 0, detailed {
-                self.lastLoggedMemory = Date()
+                let now = Date()
+                self.lastLoggedMemory = now
                 let peak = max(highMem, currentMem)
                 let peakLabel = systemPeak > 0 ? String(localized: "пик процесса") : String(localized: "пик замеров")
                 let measured = "\(self.memoryText(currentMem)) · \(peakLabel) \(self.memoryText(peak))\(extraGo)"
@@ -880,10 +905,20 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
                 )
                 sample.dw = decoded?.dw
                 self.diagnosticSession?.memory = sample
-                if let saved = try? JSONEncoder().encode(sample) {
+                if let saved = try? Self.jsonEncoder.encode(sample) {
                     UserDefaults.standard.set(saved, forKey: "vpn.lastMemory")
                 }
-                self.record("VPN \(measured)\(budget) · peakBytes=\(peak)")
+                let delta = currentMem >= self.lastJournalMemoryBytes
+                    ? currentMem - self.lastJournalMemoryBytes
+                    : self.lastJournalMemoryBytes - currentMem
+                if includeDiagnostics || self.lastJournalMemoryAt == .distantPast
+                    || peak > self.lastJournalPeakBytes || delta >= 3_000_000
+                    || now.timeIntervalSince(self.lastJournalMemoryAt) >= 300 {
+                    self.lastJournalMemoryAt = now
+                    self.lastJournalMemoryBytes = currentMem
+                    self.lastJournalPeakBytes = max(self.lastJournalPeakBytes, peak)
+                    self.record("VPN \(measured)\(budget) · peakBytes=\(peak)")
+                }
                 let display = includeDiagnostics || self.log.memorySample != nil
                 let paired = self.sampleAppMemory(tunnel: currentMem, display: display)
                 if display {
@@ -896,7 +931,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
             }
 
             // Periodically snapshot tunnel logs into UserDefaults so pre-crash core logs survive unexpected drops.
-            if Date().timeIntervalSince(self.lastJournalSnapshot) >= 30 {
+            if Date().timeIntervalSince(self.lastJournalSnapshot) >= 60 {
                 self.lastJournalSnapshot = Date()
                 await self.snapshotTunnelJournal()
             }
@@ -1002,7 +1037,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         // Leave the stop button available even when preferences are slow.
         if manager != nil {
             sync()
-            if canStopSession { return }
+            if canStopSession && vpnIssue == nil { return }
         }
         let task = Task<Void, Never> { [weak self] in
             guard let self else { return }
@@ -1123,12 +1158,17 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         m.protocolConfiguration = p
         m.localizedDescription = "iDrug Connections"
         m.isEnabled = true
-        m.isOnDemandEnabled = killSwitch
-        m.onDemandRules = killSwitch ? [NEOnDemandRuleConnect()] : nil
+        let deferOnDemand = killSwitch && snapshot != nil
+        m.isOnDemandEnabled = killSwitch && !deferOnDemand
+        m.onDemandRules = (killSwitch && !deferOnDemand) ? [NEOnDemandRuleConnect()] : nil
         record("VPN #\(attempt) · сохранение настроек")
-        try await m.saveToPreferences()
+        try await VPNPreferenceDeadline.run {
+            try await m.saveToPreferences()
+        }
         record("VPN · проверка настроек")
-        try await m.loadFromPreferences()
+        try await VPNPreferenceDeadline.run {
+            try await m.loadFromPreferences()
+        }
         guard let saved = (m.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
               (saved["smartLzfseSHA256"] as? Data) == snapshot,
               snapshot != nil || (saved["profileLzfse"] as? Data) == prepared else {
@@ -1149,6 +1189,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         guard inactive else { return }
 
         // Only the identifier persists in system preferences. PacketTunnel owns its cached profile.
+        pendingKillSwitchToken = deferOnDemand ? ipcToken : nil
         record("Запуск PacketTunnel #\(attempt)")
         connectStartedAt = Date()
         beginDiagnostics(requestedAt: connectStartedAt)
@@ -1160,10 +1201,36 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
                 try m.connection.startVPNTunnel()
             }
         } catch {
+            pendingKillSwitchToken = nil
             diagnosticSession?.phase = .startRejected
             finishDiagnostics(startError: error)
             connectStartedAt = nil
             throw error
+        }
+    }
+
+    private func armDeferredKillSwitch(token: String) async {
+        guard !stoppingVPN, status == .connected, activeIPCToken == token,
+              let m = manager, !m.isOnDemandEnabled else { return }
+        m.isOnDemandEnabled = true
+        m.onDemandRules = [NEOnDemandRuleConnect()]
+        do {
+            try await VPNPreferenceDeadline.run(timeout: .seconds(4)) {
+                try await m.saveToPreferences()
+            }
+            if stoppingVPN || status != .connected || activeIPCToken != token {
+                m.isOnDemandEnabled = false
+                m.onDemandRules = nil
+                try? await VPNPreferenceDeadline.run(timeout: .seconds(4)) {
+                    try await m.saveToPreferences()
+                }
+                return
+            }
+            record("VPN · On Demand on")
+        } catch {
+            m.isOnDemandEnabled = false
+            m.onDemandRules = nil
+            record("VPN · On Demand arm failed")
         }
     }
 
@@ -1192,6 +1259,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         }
 
         try checkSession()
+        pendingKillSwitchToken = nil
         var onDemandFailed = false
         if m.isOnDemandEnabled {
             let rules = m.onDemandRules
@@ -1236,7 +1304,9 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         if let m = manager {
             if !inactive { try await disconnect() }
             do {
-                try await m.removeFromPreferences()
+                try await VPNPreferenceDeadline.run {
+                    try await m.removeFromPreferences()
+                }
                 manager = nil
             } catch {
                 await reloadVPN()
@@ -1599,13 +1669,20 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         }
     }
 
-    func refreshAccount() async {
-        guard signedIn, !busy, !loginActive, let jwt = Vault.token else { return }
+    @discardableResult
+    func refreshAccount() async -> Bool {
+        guard signedIn, !busy, !loginActive, let jwt = Vault.token else { return false }
         busy = true
         defer { busy = false }
-        do { try await refresh(jwt) }
-        catch is CancellationError { return }
-        catch { warning = userMessage(error) }
+        do {
+            try await refresh(jwt)
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            warning = userMessage(error)
+            return false
+        }
     }
 
     func reload(id: UUID) async throws {

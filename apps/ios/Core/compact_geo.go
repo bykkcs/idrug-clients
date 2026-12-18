@@ -87,29 +87,32 @@ func containsU64(sorted []uint64, target uint64) bool {
 	return ok
 }
 
-func (d *CompactDomainSet) Match(domain string) bool {
-	if d == nil || len(domain) == 0 {
+// Precompute all FNV-64a label suffix hashes of a domain once on the stack.
+// Eliminates O(geosites * labels) redundant hashing on Smart routing & DNS hot paths.
+func computeDomainHashes(domain string, buf *[16]uint64) []uint64 {
+	n := 0
+	buf[n] = fnv64aLower(domain)
+	n++
+	for i := 0; i < len(domain) && n < len(buf); i++ {
+		if domain[i] == '.' && i+1 < len(domain) {
+			buf[n] = fnv64aLower(domain[i+1:])
+			n++
+		}
+	}
+	return buf[:n]
+}
+
+func (d *CompactDomainSet) matchWithHashes(domain string, hashes []uint64, fullHash uint64) bool {
+	if d == nil {
 		return false
 	}
-	// Strip trailing dot if present
-	if domain[len(domain)-1] == '.' {
-		domain = domain[:len(domain)-1]
-	}
-	if len(domain) == 0 {
-		return false
-	}
-	if len(d.Exact) > 0 && containsU64(d.Exact, fnv64aLower(domain)) {
+	if len(d.Exact) > 0 && containsU64(d.Exact, fullHash) {
 		return true
 	}
 	if len(d.Suffix) > 0 {
-		if containsU64(d.Suffix, fnv64aLower(domain)) {
-			return true
-		}
-		for i := 0; i < len(domain); i++ {
-			if domain[i] == '.' && i+1 < len(domain) {
-				if containsU64(d.Suffix, fnv64aLower(domain[i+1:])) {
-					return true
-				}
+		for _, h := range hashes {
+			if containsU64(d.Suffix, h) {
+				return true
 			}
 		}
 	}
@@ -127,6 +130,22 @@ func (d *CompactDomainSet) Match(domain string) bool {
 		}
 	}
 	return false
+}
+
+func (d *CompactDomainSet) Match(domain string) bool {
+	if d == nil || len(domain) == 0 {
+		return false
+	}
+	// Strip trailing dot if present
+	if domain[len(domain)-1] == '.' {
+		domain = domain[:len(domain)-1]
+	}
+	if len(domain) == 0 {
+		return false
+	}
+	var hbuf [16]uint64
+	hashes := computeDomainHashes(domain, &hbuf)
+	return d.matchWithHashes(domain, hashes, hashes[0])
 }
 
 func (s *CompactIPSet) MatchIP(ip net.IP) bool {
@@ -751,21 +770,21 @@ func (m *compactDomainMatcher) Match(input string) []uint32 {
 	if len(domain) == 0 {
 		return nil
 	}
+	var hbuf [16]uint64
+	hashes := computeDomainHashes(domain, &hbuf)
+	fullHash := hashes[0]
 	var res []uint32
 	for _, e := range m.geosites {
-		if e.set.Match(domain) {
+		if e.set.matchWithHashes(domain, hashes, fullHash) {
 			res = append(res, e.idx)
 		}
 	}
 	if len(m.inlineExact) > 0 {
-		res = appendMatchesU64(m.inlineExact, fnv64aLower(domain), res)
+		res = appendMatchesU64(m.inlineExact, fullHash, res)
 	}
 	if len(m.inlineSuffix) > 0 {
-		res = appendMatchesU64(m.inlineSuffix, fnv64aLower(domain), res)
-		for i := 0; i < len(domain); i++ {
-			if domain[i] == '.' && i+1 < len(domain) {
-				res = appendMatchesU64(m.inlineSuffix, fnv64aLower(domain[i+1:]), res)
-			}
+		for _, h := range hashes {
+			res = appendMatchesU64(m.inlineSuffix, h, res)
 		}
 	}
 	if len(m.inlineSubstr) > 0 || len(m.inlineRegex) > 0 {
@@ -795,23 +814,21 @@ func (m *compactDomainMatcher) MatchAny(input string) bool {
 	if len(domain) == 0 {
 		return false
 	}
+	var hbuf [16]uint64
+	hashes := computeDomainHashes(domain, &hbuf)
+	fullHash := hashes[0]
 	for _, e := range m.geosites {
-		if e.set.Match(domain) {
+		if e.set.matchWithHashes(domain, hashes, fullHash) {
 			return true
 		}
 	}
-	if len(m.inlineExact) > 0 && hasMatchU64(m.inlineExact, fnv64aLower(domain)) {
+	if len(m.inlineExact) > 0 && hasMatchU64(m.inlineExact, fullHash) {
 		return true
 	}
 	if len(m.inlineSuffix) > 0 {
-		if hasMatchU64(m.inlineSuffix, fnv64aLower(domain)) {
-			return true
-		}
-		for i := 0; i < len(domain); i++ {
-			if domain[i] == '.' && i+1 < len(domain) {
-				if hasMatchU64(m.inlineSuffix, fnv64aLower(domain[i+1:])) {
-					return true
-				}
+		for _, h := range hashes {
+			if hasMatchU64(m.inlineSuffix, h) {
+				return true
 			}
 		}
 	}
@@ -896,26 +913,36 @@ func tryBuildCompactDomainMatcher(rules []*DomainRule) (DomainMatcher, bool) {
 	return m, true
 }
 
-type compactIPMatcher struct {
+type compactIPGroup struct {
 	sets    []*CompactIPSet
 	reverse bool
 }
 
-func (m *compactIPMatcher) matchRaw(ip net.IP) bool {
-	for _, s := range m.sets {
+func (g *compactIPGroup) match(ip net.IP) bool {
+	hit := false
+	for _, s := range g.sets {
 		if s.MatchIP(ip) {
+			hit = true
+			break
+		}
+	}
+	if g.reverse {
+		return !hit
+	}
+	return hit
+}
+
+type compactIPMatcher struct {
+	groups []compactIPGroup
+}
+
+func (m *compactIPMatcher) Match(ip net.IP) bool {
+	for i := range m.groups {
+		if m.groups[i].match(ip) {
 			return true
 		}
 	}
 	return false
-}
-
-func (m *compactIPMatcher) Match(ip net.IP) bool {
-	hit := m.matchRaw(ip)
-	if m.reverse {
-		return !hit
-	}
-	return hit
 }
 
 func (m *compactIPMatcher) AnyMatch(ips []net.IP) bool {
@@ -950,8 +977,17 @@ func (m *compactIPMatcher) FilterIPs(ips []net.IP) (matched []net.IP, unmatched 
 	return matched, unmatched
 }
 
-func (m *compactIPMatcher) ToggleReverse()    { m.reverse = !m.reverse }
-func (m *compactIPMatcher) SetReverse(r bool) { m.reverse = r }
+func (m *compactIPMatcher) ToggleReverse() {
+	for i := range m.groups {
+		m.groups[i].reverse = !m.groups[i].reverse
+	}
+}
+
+func (m *compactIPMatcher) SetReverse(r bool) {
+	for i := range m.groups {
+		m.groups[i].reverse = r
+	}
+}
 
 func tryBuildCompactIPMatcher(rules []*IPRule) (IPMatcher, bool) {
 	geo := ActiveCompactGeo.Load()
@@ -962,16 +998,9 @@ func tryBuildCompactIPMatcher(rules []*IPRule) (IPMatcher, bool) {
 	for _, r := range rules {
 		switch v := r.Value.(type) {
 		case *IPRule_Geoip:
-			if v.Geoip.ReverseMatch {
-				return nil, false
-			}
 			if lookupCompactIP(geo, v.Geoip.Code) != nil {
 				usesGeo = true
 			} else {
-				return nil, false
-			}
-		case *IPRule_Custom:
-			if v.Custom != nil && v.Custom.ReverseMatch {
 				return nil, false
 			}
 		}
@@ -979,14 +1008,21 @@ func tryBuildCompactIPMatcher(rules []*IPRule) (IPMatcher, bool) {
 	if !usesGeo {
 		return nil, false
 	}
-	var sets []*CompactIPSet
+	var posGeo []*CompactIPSet
+	var negGeo []*CompactIPSet
 	var inlineV4 []uint64
 	var inlineV6 [][4]uint64
+	var revInlineV4 []uint64
+	var revInlineV6 [][4]uint64
 	for _, r := range rules {
 		switch v := r.Value.(type) {
 		case *IPRule_Geoip:
 			if set := lookupCompactIP(geo, v.Geoip.Code); set != nil {
-				sets = append(sets, set)
+				if v.Geoip.ReverseMatch {
+					negGeo = append(negGeo, set)
+				} else {
+					posGeo = append(posGeo, set)
+				}
 			}
 		case *IPRule_Custom:
 			if v.Custom == nil || v.Custom.Cidr == nil {
@@ -1001,14 +1037,39 @@ func tryBuildCompactIPMatcher(rules []*IPRule) (IPMatcher, bool) {
 				} else if c.Prefix < 32 {
 					mask = (1 << (32 - c.Prefix)) - 1
 				}
-				inlineV4 = append(inlineV4, uint64(start&^mask)<<32|uint64(start|mask))
+				entry := uint64(start&^mask)<<32 | uint64(start|mask)
+				if v.Custom.ReverseMatch {
+					revInlineV4 = append(revInlineV4, entry)
+				} else {
+					inlineV4 = append(inlineV4, entry)
+				}
 			} else if len(c.Ip) == 16 {
-				inlineV6 = append(inlineV6, ipv6PrefixRange(c.Ip, int(c.Prefix)))
+				entry := ipv6PrefixRange(c.Ip, int(c.Prefix))
+				if v.Custom.ReverseMatch {
+					revInlineV6 = append(revInlineV6, entry)
+				} else {
+					inlineV6 = append(inlineV6, entry)
+				}
 			}
 		}
 	}
+	var groups []compactIPGroup
 	if len(inlineV4) > 0 || len(inlineV6) > 0 {
-		sets = append(sets, &CompactIPSet{V4: mergeV4Ranges(inlineV4), V6: mergeV6Ranges(inlineV6)})
+		groups = append(groups, compactIPGroup{
+			sets: []*CompactIPSet{{V4: mergeV4Ranges(inlineV4), V6: mergeV6Ranges(inlineV6)}},
+		})
 	}
-	return &compactIPMatcher{sets: sets}, true
+	if len(revInlineV4) > 0 || len(revInlineV6) > 0 {
+		groups = append(groups, compactIPGroup{
+			sets:    []*CompactIPSet{{V4: mergeV4Ranges(revInlineV4), V6: mergeV6Ranges(revInlineV6)}},
+			reverse: true,
+		})
+	}
+	if len(posGeo) > 0 {
+		groups = append(groups, compactIPGroup{sets: posGeo})
+	}
+	if len(negGeo) > 0 {
+		groups = append(groups, compactIPGroup{sets: negGeo, reverse: true})
+	}
+	return &compactIPMatcher{groups: groups}, true
 }

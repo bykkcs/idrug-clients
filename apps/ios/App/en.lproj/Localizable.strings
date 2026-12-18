@@ -58,7 +58,6 @@
 "Восстановление связи…" = "Reconnecting…";
 "Время входа истекло или возврат отменён. Повторите вход." = "Sign-in timed out or was canceled. Please try again.";
 "Время подключения" = "Connection time";
-"Все" = "All";
 "Все импортированные локации и ссылка будут удалены. Аккаунт сохранится." = "All imported locations and the link will be removed. You’ll keep your account.";
 "Всегда через VPN" = "Always use VPN";
 "Всегда через VPN (по одному в строке)" = "Always use VPN (one per line)";
@@ -432,7 +431,6 @@
 "Участник" = "Member";
 "Участники семейного доступа пока не добавлены." = "No family members have been added yet.";
 "Файл или вручную" = "File or Manual Entry";
-"Фильтр" = "Filter";
 "Формат редактора" = "Editor mode";
 "Цель для VPN — пик ниже 40 МБ с запасом 10 МБ. Пики приложения и VPN считаются отдельно с запуска каждого процесса." = "The VPN target is a peak below 40 MB with 10 MB of headroom. App and VPN peaks are tracked separately from the start of each process.";
 "Чем мы можем помочь?" = "How can we help?";
@@ -462,3 +460,18 @@
 "Редактировать" = "Edit";
 "Для профилей Smart автоматическая проверка доступна раз в сутки при отключённом VPN. Изменения вступят в силу при следующем подключении." = "For Smart profiles, automatic checks run at most once a day while the VPN is off. Changes take effect on the next connection.";
 "Максимум замеров за сеанс ≈ %@" = "Session sample maximum ≈ %@";
+"Только избранные" = "Favorites Only";
+"Раздел" = "Section";
+"VPN недоступен в симуляторе" = "VPN unavailable in Simulator";
+"В покое без VPN %@ · цель до 60 МБ" = "Idle with VPN off %@ · target up to 60 MB";
+"Обычные" = "Standard";
+"В симуляторе базы Smart обновляются вручную." = "In Simulator, update the Smart databases manually.";
+"Добавить профиль?" = "Add Profile?";
+"Добавить без HWID" = "Add Without HWID";
+"Добавить с отдельным HWID" = "Add with a Separate HWID";
+"Скопируйте ссылку или конфигурацию и разрешите вставку." = "Copy a link or configuration and allow pasting.";
+"Сервер %@" = "Server %@";
+"Текущий список локаций будет заменён." = "This will replace the current list of locations.";
+"После импорта прежняя подписка перестанет обновляться." = "After import, the previous subscription will no longer receive updates.";
+"Импортировать конфигурацию из QR-кода?" = "Import the configuration from this QR code?";
+"Импорт сейчас недоступен. Повторите попытку." = "Import is unavailable right now. Please try again.";

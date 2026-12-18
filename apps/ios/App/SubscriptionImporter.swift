@@ -18,258 +18,162 @@ private func readProfileFile(_ url: URL) async throws -> String {
     return text
 }
 
-// Keep multiline configuration editing on UIKit's main actor. The crash log
-// shows TextKit 2 configuring viewport fragments on a SwiftUI display thread.
-@MainActor
-private struct ProfileTextInput: UIViewRepresentable {
-    @Binding var text: String
-    @Binding var editing: Bool
-    @Environment(\.isEnabled) private var isEnabled
+enum SubscriptionImportSource: Equatable {
+    case clipboard, qr, closingQR, file, reading(URL), confirming, installing
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text, editing: $editing)
-    }
-
-    func makeUIView(context: Context) -> UITextView {
-        let view = UITextView(usingTextLayoutManager: false)
-        view.delegate = context.coordinator
-        view.backgroundColor = .clear
-        view.font = .preferredFont(forTextStyle: .body)
-        view.adjustsFontForContentSizeCategory = true
-        view.autocorrectionType = .no
-        view.autocapitalizationType = .none
-        view.spellCheckingType = .no
-        view.smartQuotesType = .no
-        view.smartDashesType = .no
-        view.smartInsertDeleteType = .no
-        view.accessibilityLabel = String(localized: "Ссылка подписки, URI или JSON")
-        view.accessibilityIdentifier = "subscription.input"
-        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        return view
-    }
-
-    func updateUIView(_ view: UITextView, context: Context) {
-        if view.isEditable != isEnabled { view.isEditable = isEnabled }
-        if !isEnabled || !editing {
-            if view.isFirstResponder { view.resignFirstResponder() }
+    var isWorking: Bool {
+        switch self {
+        case .reading, .installing: true
+        default: false
         }
-        // Do not reset the selection or interrupt marked text on every keystroke.
-        if view.markedTextRange == nil && view.text != text {
-            view.text = text
-        }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, UITextViewDelegate {
-        private let text: Binding<String>
-        private let editing: Binding<Bool>
-
-        init(text: Binding<String>, editing: Binding<Bool>) {
-            self.text = text
-            self.editing = editing
-        }
-
-        func textViewDidBeginEditing(_ textView: UITextView) { editing.wrappedValue = true }
-        func textViewDidEndEditing(_ textView: UITextView) {
-            if editing.wrappedValue { editing.wrappedValue = false }
-        }
-        func textViewDidChange(_ textView: UITextView) { text.wrappedValue = textView.text }
     }
 }
 
-struct SubscriptionImporter: View {
-    @Environment(\.dismiss) private var dismiss
+// Present from the stable tab root. Menu rows disappear as soon as the user picks a source.
+@MainActor
+struct SubscriptionImporter: ViewModifier {
     @ObservedObject var client: Client
+    @Binding var source: SubscriptionImportSource?
     @AppStorage("hwid") private var hwid = 1
-    @State private var raw = ""
-    @State private var allowedHWIDOrigin: String?
-    @Environment(\.scenePhase) private var phase
-    @State private var choosingFile = false
-    @State private var selectedFile: URL?
-    @State private var submitting = false
-    @State private var fileFailed = false
-    @State private var editing = false
-    @State private var expandedInput = false
-    @ScaledMetric(relativeTo: .body) private var inputHeight: CGFloat = 120
+    @State private var scanned: String?
+    @State private var review: SubscriptionInput?
 
-    private func partnerOrigin(_ url: URL) -> String? {
-        guard url.scheme?.lowercased() == "https",
-              url.user == nil, url.password == nil,
-              let host = url.host?.lowercased(), !host.isEmpty else { return nil }
-        return "\(host):\(url.port ?? 443)"
+    private func showing(_ item: SubscriptionImportSource) -> Binding<Bool> {
+        Binding(get: { source == item }, set: { presented in
+            guard !presented, source == item else { return }
+            source = nil
+            if item == .confirming { review = nil }
+        })
     }
 
-    // MARK: - Importer Sheet
-
-    var body: some View {
-        let input = raw.drop(while: { $0.isWhitespace })
-        let parsedLink = input.prefix(8).lowercased() == "https://"
-            ? URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) : nil
-        let validLink = parsedLink.flatMap { partnerOrigin($0) != nil ? $0 : nil }
-        let origin = validLink.flatMap { partnerOrigin($0) }
-        let partnerConsent = Binding<Bool>(
-            get: { origin != nil && allowedHWIDOrigin == origin },
-            set: { allowedHWIDOrigin = $0 ? origin : nil }
-        )
-
-        return NavigationStack {
-            Form {
-                Section {
-                    // TextKit can allocate a second attributed copy of a multi-MB file.
-                    // Keep the entire value for import, and build the editor only on request.
-                    if raw.utf8.count > 64 * 1024 && !editing && !expandedInput {
-                        LabeledContent("Размер профиля", value: Usage.displayBytes(raw.utf8.count))
-                        Button("Редактировать") { expandedInput = true }
-                        Button("Очистить", role: .destructive) { raw = "" }
-                    } else {
-                        ZStack(alignment: .topLeading) {
-                            if raw.isEmpty {
-                                Text("Ссылка подписки, URI или JSON")
-                                    .font(.body)
-                                    .foregroundStyle(.tertiary)
-                                    .padding(.top, 8)
-                                    .padding(.leading, 4)
-                                    .allowsHitTesting(false)
-                                    .accessibilityHidden(true)
-                            }
-                            ProfileTextInput(text: $raw, editing: $editing)
-                                .frame(height: min(inputHeight, 240))
-                                .privacySensitive()
-                                .opacity(phase == .active ? 1 : 0)
-                                .accessibilityHidden(phase != .active)
-                        }
-                    }
-
-                    PasteButton(payloadType: String.self) { values in
-                        guard let value = values.first, !value.isEmpty else { return }
-                        Task { @MainActor in
-                            guard !submitting, selectedFile == nil else { return }
-                            editing = false
-                            expandedInput = false
-                            raw = value
-                        }
-                    }
-                    if selectedFile != nil { ProgressView("Чтение файла…") }
-                    if submitting { ProgressView("Добавление профиля…") }
-                    if fileFailed {
-                        Label("Не удалось прочитать файл. Выберите текстовый файл конфигурации.", systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.secondary)
-                    }
-                } footer: {
-                    Text("Поддерживаются Smart-маршруты iDrug, Xray JSON, VLESS/VMess/Trojan/Shadowsocks, Clash, sing-box, WireGuard и AmneziaWG.")
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: showing(.qr), onDismiss: finishScan) {
+                LiveQRScannerSheet { code in
+                    guard source == .qr, scanned == nil else { return }
+                    scanned = code
+                    source = .closingQR
                 }
-
-                Section {
-                    QRImport(raw: $raw)
-                    Button("Выбрать файл", systemImage: "doc.badge.plus") { choosingFile = true }
-                }
-
-                if let link = validLink,
-                   SubscriptionIdentity.trusted(link) || hwid != 0 {
-                    Section("Идентификация устройства") {
-                        if SubscriptionIdentity.trusted(link) {
-                            Label(
-                                hwid == 0
-                                    ? "Передача HWID отключена в настройках"
-                                    : hwid == 2
-                                        ? "Используется отдельный HWID для домена iDrug"
-                                        : "Используется защищённый HWID iDrug",
-                                systemImage: "checkmark.shield"
-                            )
-                            .foregroundStyle(.secondary)
-                        } else {
-                            if let origin, let host = link.host, !host.contains(":"),
-                               host.contains(where: { $0.isLetter }) {
-                                LabeledContent("Получатель HWID", value: origin)
-                                    .privacySensitive()
-                                    .redacted(reason: phase == .active ? [] : .privacy)
-                            }
-                            Toggle("Передавать HWID этому серверу", isOn: partnerConsent)
-                            Text("Для этого сервера создаётся отдельный идентификатор. Токен аккаунта iDrug не передаётся.")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
+            }
+            .fileImporter(isPresented: showing(.file), allowedContentTypes: [.data]) { selection in
+                Task { @MainActor in
+                    switch selection {
+                    case .success(let url):
+                        source = .reading(url)
+                    case .failure(let error):
+                        source = nil
+                        if (error as NSError).code != NSUserCancelledError { fileError() }
                     }
                 }
             }
-            .disabled(submitting || selectedFile != nil)
-            .onChange(of: raw) { value in
-                if fileFailed { fileFailed = false }
-                if value.isEmpty { expandedInput = false }
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .navigationTitle("Импорт")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("Готово") { editing = false }
-                }
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Отмена") { dismiss() }.disabled(submitting)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Добавить") {
-                        let text = raw
-                        let allowed = hwid != 0 && origin != nil && allowedHWIDOrigin == origin
-                        editing = false
-                        client.run {
-                            submitting = true
-                            do {
-                                try await client.install(text, partnerHWID: allowed)
-                                dismiss()
-                            } catch {
-                                submitting = false
-                                throw error
-                            }
-                        }
+            .task(id: source) { [source] in
+                switch source {
+                case .clipboard:
+                    guard !Task.isCancelled else { return }
+                    paste()
+                case .reading(let url):
+                    do {
+                        let value = try await readProfileFile(url)
+                        try Task.checkCancellation()
+                        receive(value)
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        fileError()
                     }
-                    .fontWeight(.semibold)
-                    .disabled(input.isEmpty || selectedFile != nil || submitting || client.locationChangesBlocked)
-                    .accessibilityIdentifier("import.submit")
+                default: break
                 }
+            }
+            .alert("Добавить профиль?", isPresented: showing(.confirming), presenting: review) { input in
+                if input.external && hwid != 0 {
+                    Button("Добавить без HWID") { install(input) }
+                    Button("Добавить с отдельным HWID") { install(input, shareHWID: true) }
+                } else {
+                    Button("Добавить") { install(input) }
+                }
+                Button("Отмена", role: .cancel) {}
+            } message: { input in
+                Text(details(input))
+            }
+    }
+
+    private func paste() {
+        // Access the pasteboard exclusively in response to the explicit menu command.
+        #if DEBUG
+        if let fixture = ProcessInfo.processInfo.environment["IOS_IMPORT_FIXTURE"] {
+            receive(fixture)
+            return
+        }
+        #endif
+        let board = UIPasteboard.general
+        let value = board.hasStrings ? board.string : board.url?.absoluteString
+        guard let value, !value.isEmpty else {
+            source = nil
+            client.warning = String(localized: "Скопируйте ссылку или конфигурацию и разрешите вставку.")
+            return
+        }
+        receive(value)
+    }
+
+    private func finishScan() {
+        guard let code = scanned else { return }
+        scanned = nil
+        receive(code, fromQR: true)
+    }
+
+    private func fileError() {
+        source = nil
+        client.warning = String(localized: "Не удалось прочитать файл. Выберите текстовый файл конфигурации.")
+    }
+
+    private func receive(_ value: String, fromQR: Bool = false) {
+        do {
+            let input = try SubscriptionInput(value)
+            if fromQR || input.external || client.library.official || client.library.source != nil {
+                review = input
+                source = .confirming
+            } else {
+                install(input)
+            }
+        } catch {
+            source = nil
+            client.warning = NSLocalizedString(error.localizedDescription, comment: "Subscription input")
+        }
+    }
+
+    private func details(_ input: SubscriptionInput) -> String {
+        var lines: [String] = []
+        if let origin = input.origin {
+            lines.append(String(localized: "Сервер \(origin)"))
+            if input.external && hwid != 0 {
+                lines.append(String(localized: "Для этого сервера создаётся отдельный идентификатор. Токен аккаунта iDrug не передаётся."))
+            } else if hwid == 0 {
+                lines.append(String(localized: "Передача HWID отключена в настройках"))
+            } else {
+                lines.append(hwid == 2 ? String(localized: "Используется отдельный HWID для домена iDrug")
+                                       : String(localized: "Используется защищённый HWID iDrug"))
             }
         }
-        .interactiveDismissDisabled(submitting)
-        .alert("Импорт", isPresented: Binding(
-            get: { !submitting && client.warning != nil },
-            set: { if !$0 { client.warning = nil } }
-        )) {
-            Button("ОК", role: .cancel) {}
-        } message: {
-            Text(client.warning ?? "")
+        if client.library.official || (input.url != nil && input.url == client.library.source) {
+            lines.append(String(localized: "Текущий список локаций будет заменён."))
+        } else if client.library.source != nil {
+            lines.append(String(localized: "После импорта прежняя подписка перестанет обновляться."))
         }
-        .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data]) { selection in
-            Task { @MainActor in
-                guard !submitting else { return }
-                do {
-                    selectedFile = try selection.get()
-                    fileFailed = false
-                } catch {
-                    if (error as NSError).code != NSUserCancelledError { fileFailed = true }
-                }
-            }
+        if lines.isEmpty { return String(localized: "Импортировать конфигурацию из QR-кода?") }
+        return lines.joined(separator: "\n\n")
+    }
+
+    private func install(_ input: SubscriptionInput, shareHWID: Bool = false) {
+        review = nil
+        guard !client.busy, !client.loginActive else {
+            source = nil
+            client.warning = String(localized: "Импорт сейчас недоступен. Повторите попытку.")
+            return
         }
-        .task(id: selectedFile) { [selectedFile] in
-            guard let selectedFile else { return }
-            do {
-                let text = try await readProfileFile(selectedFile)
-                try Task.checkCancellation()
-                expandedInput = false
-                editing = false
-                raw = text
-            } catch {
-                guard !Task.isCancelled else { return }
-                fileFailed = true
-            }
-            self.selectedFile = nil
-        }
-        .onAppear {
-            #if DEBUG
-            if let fixture = ProcessInfo.processInfo.environment["IOS_IMPORT_FIXTURE"] {
-                raw = fixture
-            }
-            #endif
+        let allowed = shareHWID && input.external && hwid != 0
+        source = .installing
+        client.run {
+            defer { source = nil }
+            try await client.install(input, partnerHWID: allowed)
         }
     }
 }

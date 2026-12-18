@@ -559,7 +559,7 @@ extension Server {
     /// and clamping background observatory intervals for iOS battery & 50 MiB memory safety.
     func preparedConfig(dns: String, resources: ResourceTable = [:], archive: ResourceArchive? = nil,
                         policy: SitePolicy = SitePolicy()) throws -> Data {
-        if wire { return config }
+        if wire { return try config }
         var doc = try buildRuntimeDocument(dns: dns, policy: policy)
         try Self.expand(&doc, resources: resources, archive: archive)
         guard Self.safe(doc) else { throw SubscriptionError.unsupported }

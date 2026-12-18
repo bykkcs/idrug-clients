@@ -23,6 +23,9 @@ struct TunnelLogView: View {
     var body: some View {
         List {
             Section {
+                if let idle = client.idleMemorySummary {
+                    Text(idle).monospacedDigit().accessibilityIdentifier("memory.idle")
+                }
                 if let sample = log.appMemorySample {
                     Text(sample).monospacedDigit().accessibilityIdentifier("memory.app")
                 }

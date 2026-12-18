@@ -1,6 +1,36 @@
 import XCTest
 
 final class ContractsTests: XCTestCase {
+    func testImportConsentIsBoundToOneOrigin() throws {
+        let trusted = try SubscriptionInput("  https://idrug.pw/sub/test\n")
+        XCTAssertFalse(trusted.external)
+        XCTAssertEqual(trusted.origin, "idrug.pw:443")
+        let partner = try SubscriptionInput("https://PARTNER.example.org:8443/sub/example?code=test")
+        XCTAssertTrue(partner.external)
+        XCTAssertEqual(partner.origin, "partner.example.org:8443")
+        XCTAssertTrue(try SubscriptionInput("https://idrug.pw:8443/example").external)
+        XCTAssertThrowsError(try SubscriptionInput("https://user@example.org/path"))
+        XCTAssertThrowsError(try SubscriptionInput("https://example.org/a\nhttps://other.example.org/b"))
+        XCTAssertThrowsError(try SubscriptionInput("https://"))
+        XCTAssertThrowsError(try SubscriptionInput("  \n"))
+    }
+
+    func testLocalImportPreservesMultilineInput() throws {
+        for value in ["vless://first\nvless://second", "{\n  \"profiles\": []\n}", "[Interface]\nAddress = 192.0.2.1"] {
+            let input = try SubscriptionInput(value)
+            XCTAssertEqual(input.text, value)
+            XCTAssertNil(input.origin)
+            XCTAssertFalse(input.external)
+        }
+    }
+
+    func testIdleMemoryDoesNotRequestUnlimitedRelief() {
+        XCTAssertEqual(IdleMemoryBudget.excess(0), 0)
+        XCTAssertEqual(IdleMemoryBudget.excess(60_000_000), 0)
+        XCTAssertEqual(IdleMemoryBudget.excess(110_000_000), 50_000_000)
+        XCTAssertEqual(IdleMemoryBudget.excess(.max), Int.max)
+    }
+
     func testProcessCPUTimeIsCumulative() throws {
         let start = try XCTUnwrap(AppCPU.milliseconds())
         XCTAssertGreaterThanOrEqual(start, 0)
@@ -17,6 +47,20 @@ final class ContractsTests: XCTestCase {
         XCTAssertEqual(samples.maximum, CombinedFootprint.target)
         XCTAssertEqual(samples.current, 55_000_000)
         XCTAssertNil(CombinedFootprint().maximum)
+    }
+
+    func testSubscriptionSleepsUntilDueAndRespectsRetryWindow() {
+        let now = Date(timeIntervalSinceReferenceDate: 1_000_000)
+        func delay(_ age: TimeInterval?, attempt: TimeInterval = 600, hours: Int = 6) -> TimeInterval {
+            SubscriptionRefreshPolicy.checkDelay(now: now, lastRefresh: age.map { now.addingTimeInterval(-$0) },
+                lastAttempt: now.addingTimeInterval(-attempt), hours: hours)
+        }
+        XCTAssertEqual(delay(0), 21600)
+        XCTAssertEqual(delay(60, hours: 1), 3540)
+        XCTAssertEqual(delay(21599), 60)
+        XCTAssertEqual(delay(nil), 60)
+        XCTAssertEqual(delay(86400, attempt: 20), 280)
+        XCTAssertEqual(delay(0, hours: Int.max), 86400)
     }
 
     func testSubscriptionRefreshInterval() {

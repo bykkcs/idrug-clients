@@ -3,8 +3,6 @@ import SwiftUI
 import UIKit
 
 extension Server {
-    var family: String { kind.components(separatedBy: " · ").first ?? kind }
-
     private static let flags: [(String, String)] = [
         ("Европа", "🇪🇺"), ("Германия", "🇩🇪"), ("Берлин", "🇩🇪"), ("Франкфурт", "🇩🇪"),
         ("Germany", "🇩🇪"), ("Нидерланды", "🇳🇱"), ("Амстердам", "🇳🇱"), ("Netherlands", "🇳🇱"),
@@ -29,26 +27,16 @@ extension Server {
 
     var displayName: ServerDisplayName {
         ServerDisplayName(name) {
-            Self.flags.first { name.localizedCaseInsensitiveContains($0.0) }?.1 ?? (isSmart ? "🧠" : "🌐")
+            Self.flags.first { name.localizedCaseInsensitiveContains($0.0) }?.1 ?? (locationKind == .auto ? "🔀" : locationKind == .smart ? "🧠" : "🌐")
         }
     }
 
     var title: String { displayName.title }
 
-    var metadataDetail: String? {
-        let parts = kind.components(separatedBy: " · ")
-        guard parts.count > 1, !parts[1].isEmpty, parts[0] != parts[1] else { return nil }
-        if isSmart && parts[1].caseInsensitiveCompare("Smart") == .orderedSame { return nil }
-        return parts[1]
-    }
-
     var protocolSummary: String {
-        [isSmart ? "Smart" : nil, family, metadataDetail].compactMap { $0 }.joined(separator: " · ")
+        if let transport { return "\(family) · \(transport)" }
+        return family
     }
-}
-
-private enum LocationFilter: Hashable {
-    case all, smart, favorites
 }
 
 struct ConnectionScreen: View {
@@ -57,13 +45,14 @@ struct ConnectionScreen: View {
     @Environment(\.scenePhase) private var phase
     @ObservedObject var client: Client
     @Binding var tab: SectionTab
-    @Binding var importing: Bool
+    @Binding var importSource: SubscriptionImportSource?
     @Binding var metricsVisible: Bool
     @AppStorage("locationsGrid") private var locationsGrid = true
     @AppStorage("dns") private var dns = "1.1.1.1"
     @AppStorage("killSwitch") private var killSwitch = false
     @State private var inspectingServer: Server?
-    @State private var filter = LocationFilter.all
+    @ScaledMetric(relativeTo: .title) private var powerSize: CGFloat = 96
+    @State private var favoritesOnly = false
     @State private var query = ""
     @State private var managingLocations = false
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
@@ -72,6 +61,17 @@ struct ConnectionScreen: View {
     @State private var latency = [String: Int]()
     @State private var latencyTask: Task<Void, Never>?
 
+    private struct IdleContext: Equatable {
+        let generation: UUID?
+    }
+
+    private var idleContext: IdleContext? {
+        guard phase == .active, tab == .connection, importSource == nil, !testing, query.isEmpty,
+              inspectingServer == nil, !managingLocations, deletionID == nil,
+              client.warning == nil, client.canMeasureIdle else { return nil }
+        return IdleContext(generation: client.library.generation)
+    }
+
     private var testing: Bool { latencyTask != nil }
     private var connected: Bool { client.status == .connected && client.vpnIssue == nil }
     private var cannotEditLocations: Bool { client.locationChangesBlocked }
@@ -79,7 +79,18 @@ struct ConnectionScreen: View {
     private var expired: Bool { client.library.servers.isExpiryNotice }
     private var missingSelection: Bool { client.current == nil && !client.library.servers.isEmpty && !cannotEditLocations }
     private var waiting: Bool { !client.vpnLoaded || client.vpnBusy || client.status == .disconnecting }
+    private var simulatorUnavailable: Bool {
+        #if targetEnvironment(simulator)
+        client.vpnIssue != nil
+        #else
+        false
+        #endif
+    }
+    private var visibleError: String? {
+        simulatorUnavailable ? client.vpnError : client.vpnIssue ?? client.vpnError
+    }
     private var actionTitle: String {
+        if simulatorUnavailable, !waiting { return String(localized: "Подключить") }
         if !waiting && client.vpnIssue != nil { return String(localized: "Проверить VPN") }
         if waiting && client.vpnLoaded { return String(localized: "Подождите…") }
         if missingSelection && client.vpnLoaded { return String(localized: "Выбрать сервер") }
@@ -96,14 +107,35 @@ struct ConnectionScreen: View {
                 connectionList(reader)
             }
         }
+        // While a file is being read, keep the old selection stable until the importer
+        // has checked whether replacing the current subscription needs confirmation.
+        .disabled(importSource?.isWorking == true && client.inactive)
         .navigationTitle("VPN")
-        .navigationBarTitleDisplayMode(.large)
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button { importing = true } label: {
-                    Label("Добавить подписку", systemImage: "plus")
+                Menu {
+                    Button { importSource = .clipboard } label: {
+                        Label("Вставить из буфера", systemImage: "doc.on.clipboard")
+                    }
+                    .accessibilityIdentifier("import.clipboard")
+                    Button { importSource = .qr } label: {
+                        Label("Сканировать QR-код", systemImage: "qrcode.viewfinder")
+                    }
+                    .accessibilityIdentifier("import.qr")
+                    Button { importSource = .file } label: {
+                        Label("Выбрать файл", systemImage: "doc")
+                    }
+                    .accessibilityIdentifier("import.file")
+                } label: {
+                    if importSource?.isWorking == true {
+                        ProgressView().accessibilityLabel("Добавление профиля…")
+                    } else {
+                        Label("Добавить подписку", systemImage: "plus")
+                    }
                 }
-                .disabled(cannotEditLocations)
+                .menuOrder(.fixed)
+                .disabled(cannotEditLocations || importSource != nil)
                 .accessibilityIdentifier("import.add")
             }
         }
@@ -122,25 +154,31 @@ struct ConnectionScreen: View {
                 query = ""
                 managingLocations = false
             }
-            sanitizeActiveFilter()
         }
-        .onChange(of: client.library.servers.contains(where: \.favorite)) { _ in sanitizeActiveFilter() }
+        .onChange(of: client.library.servers.contains(where: \.favorite)) { hasFavorites in
+            if !hasFavorites { favoritesOnly = false }
+        }
+        .task(id: idleContext, priority: .utility) {
+            if idleContext != nil { await client.measureIdleIfNeeded() }
+        }
         .onChange(of: phase) { if $0 != .active { latencyTask?.cancel() } }
         .onDisappear { latencyTask?.cancel() }
     }
 
     private func connectionList(_ reader: ScrollViewProxy) -> some View {
         List {
-            if !query.isEmpty, !expired, let issue = client.vpnIssue ?? client.vpnError {
+            if !query.isEmpty, !expired, let issue = visibleError {
                 Label(issue, systemImage: "exclamationmark.triangle")
                     .font(.callout)
             }
             if query.isEmpty || expired || client.library.servers.isEmpty {
-                if !expired || !client.inactive || !client.vpnLoaded || client.vpnIssue != nil {
+                if !client.inactive || !client.vpnLoaded || visibleError != nil || (!expired && !client.library.servers.isEmpty) {
                     Section {
                         connectionHero(reader)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                     } footer: {
-                        if let issue = client.vpnIssue ?? client.vpnError {
+                        if let issue = visibleError {
                             Label(issue, systemImage: "exclamationmark.triangle")
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -169,47 +207,69 @@ struct ConnectionScreen: View {
     }
 
     @ViewBuilder private var catalogue: some View {
-        let list = filteredServers
+        let sections = LocationSection.catalogue(client.library.servers, favoritesOnly: favoritesOnly, query: query)
         Section {
-            if list.isEmpty {
+            if let first = sections.first {
+                serverGroup(first.servers)
+            } else {
                 EmptyStateView(String(localized: "Нет совпадений"), systemImage: "magnifyingglass",
                                description: String(localized: "Попробуйте другое название или снимите фильтр.")) {
                     Button("Сбросить поиск") {
                         query = ""
-                        filter = .all
+                        favoritesOnly = false
                     }
                 }
                 .listRowBackground(Color.clear)
-            } else {
-                serverGroup(list)
             }
         } header: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Локации")
+                    Text(favoritesOnly ? String(localized: "Избранные") : String(localized: "Локации"))
                         .font(.title2.bold())
                         .foregroundStyle(.primary)
                         .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 4)
-                    locationsMenu(list)
+                    locationsMenu(sections)
                 }
-                filterSection
+                if let first = sections.first { groupHeading(first) }
             }
             .textCase(nil)
-            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 8, trailing: 0))
+            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 6, trailing: 0))
         }
         .id("locations")
+
+        ForEach(sections.dropFirst()) { section in
+            Section {
+                serverGroup(section.servers)
+            } header: {
+                groupHeading(section)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 6, trailing: 0))
+            }
+        }
     }
 
-    private func sanitizeActiveFilter() {
-        if filter == .favorites && !client.library.servers.contains(where: \.favorite) {
-            filter = .all
-        } else if filter == .smart && !client.library.servers.contains(where: \.isSmart) {
-            filter = .all
+    private func groupHeading(_ section: LocationSection) -> some View {
+        HStack(spacing: 6) {
+            if section.smart {
+                Image(systemName: "sparkles")
+                    .foregroundStyle(Color.drugLeaf)
+                    .accessibilityHidden(true)
+            }
+            Text(verbatim: section.title)
+                .font(.headline)
+                .foregroundStyle(.primary)
+            Text(section.servers.count.formatted())
+                .font(.subheadline.monospacedDigit())
+                .foregroundStyle(.secondary)
         }
+        .textCase(nil)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityIdentifier("locations.section.\(section.id)")
     }
 
     private func showServers(_ reader: ScrollViewProxy) {
+        if favoritesOnly && client.current?.favorite != true { favoritesOnly = false }
         withAnimation(reduceMotion ? nil : .default) {
             reader.scrollTo("locations", anchor: .top)
         }
@@ -218,14 +278,16 @@ struct ConnectionScreen: View {
     private func performAction(_ reader: ScrollViewProxy) {
         guard client.canToggleVPN else { return }
         latencyTask?.cancel()
-        if missingSelection && client.vpnIssue == nil {
+        if simulatorUnavailable {
+            client.warning = client.vpnIssue
+        } else if missingSelection && client.vpnIssue == nil {
             showServers(reader)
         } else {
             client.runVPN { try await client.toggle(dns: dns, killSwitch: killSwitch) }
         }
     }
 
-    private func locationsMenu(_ visible: [Server]) -> some View {
+    private func locationsMenu(_ sections: [LocationSection]) -> some View {
         Menu {
             if dynamicTypeSize < .xxLarge {
                 Picker("Вид", selection: $locationsGrid) {
@@ -234,13 +296,16 @@ struct ConnectionScreen: View {
                 }
                 .pickerStyle(.inline)
             }
+            if client.library.servers.contains(where: \.favorite) {
+                Toggle("Только избранные", isOn: $favoritesOnly)
+            }
             Button {
-                if testing { latencyTask?.cancel() } else { measure(visible) }
+                if testing { latencyTask?.cancel() } else { measure(sections.flatMap(\.servers)) }
             } label: {
                 Label(testing ? "Остановить замер задержки" : "Измерить задержку",
                       systemImage: testing ? "stop.circle" : "speedometer")
             }
-            .disabled(!testing && !visible.contains(where: { !$0.wire }))
+            .disabled(!testing && !sections.contains { $0.servers.contains { !$0.wire } })
             if !client.library.official {
                 Button { managingLocations = true } label: {
                     Label("Импортированные локации", systemImage: "checklist")
@@ -315,74 +380,86 @@ struct ConnectionScreen: View {
     // Status and statistics are content. Only the interactive circular button
     // receives the system's Liquid Glass button style on iOS 26.
 
-    @ViewBuilder private func connectionHero(_ reader: ScrollViewProxy) -> some View {
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading))
-            : AnyLayout(HStackLayout(spacing: 12))
-        let showAction = waiting || !client.inactive || client.vpnIssue != nil || !client.library.servers.isEmpty
-        layout {
-            VStack(alignment: .leading, spacing: 5) {
-                Label(client.label, systemImage: connected ? "checkmark.shield.fill" : "shield")
-                    .font(.headline)
-                    .foregroundStyle(connected ? Color.drugMint : Color.primary)
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityIdentifier("vpn.state")
-                if showAction {
-                    Text(actionTitle).font(.subheadline).foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if showAction {
-                Button { performAction(reader) } label: {
-                    ZStack {
-                        if waiting {
-                            ProgressView()
-                        } else {
-                            Image(systemName: client.vpnIssue != nil ? "arrow.clockwise" : missingSelection ? "list.bullet" : "power")
-                                .font(.title.weight(.semibold))
-                        }
-                    }
-                    .frame(width: 48, height: 48)
-                }
-                .connectionButtonStyle(connected: connected)
-                .disabled(!client.canToggleVPN)
-                .adaptiveImpactHaptic(trigger: connected)
-                .accessibilityLabel(actionTitle)
-                .accessibilityValue(client.label)
-                .accessibilityIdentifier("vpn.power")
-            }
-        }
-        .padding(.vertical, 4)
-        if connected, let start = client.started {
-            SessionMetrics(start: start, traffic: client.traffic)
-                .onAppear { metricsVisible = true }
-                .onDisappear { metricsVisible = false }
-        }
-        if connected, let id = client.activeServerID, id != client.current?.id,
-           let active = client.library.servers.first(where: { $0.id == id }) {
-            Text("Подключено через \(active.title)").font(.subheadline)
-        }
-        if !expired, let server = client.current {
-            Button { showServers(reader) } label: {
-                HStack {
-                    if connected && client.activeServerID == server.id {
-                        Text("Подключено через \(server.title)")
+    private var powerSymbol: String {
+        if simulatorUnavailable { return "power" }
+        if client.vpnIssue != nil { return "arrow.clockwise" }
+        if missingSelection { return "list.bullet" }
+        return client.status == .connecting ? "stop.fill" : "power"
+    }
+
+    private func connectionHero(_ reader: ScrollViewProxy) -> some View {
+        let compact = verticalSizeClass == .compact
+        let diameter = compact ? 76 : min(max(powerSize, 88), 112)
+        let state = simulatorUnavailable ? String(localized: "VPN недоступен в симуляторе") : client.label
+        return VStack(spacing: compact ? 8 : 12) {
+            Label(state, systemImage: connected ? "checkmark.shield.fill" : "shield")
+                .font(.headline)
+                .foregroundStyle(connected ? Color.drugMint : Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("vpn.state")
+
+            Button { performAction(reader) } label: {
+                ZStack {
+                    if waiting {
+                        ProgressView().controlSize(.large)
                     } else {
-                        Text(verbatim: server.title)
+                        Image(systemName: powerSymbol)
+                            .font(.largeTitle.weight(.semibold))
+                            .imageScale(.large)
                     }
-                    Spacer()
-                    Image(systemName: "chevron.down").font(.caption.bold())
                 }
-                .multilineTextAlignment(.leading)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+                .frame(minWidth: diameter, minHeight: diameter)
+                .contentShape(Circle())
             }
-            .buttonStyle(.borderless)
-            .accessibilityValue(connected && client.activeServerID == server.id ? Text("Подключено") : Text("Выбрано"))
-            .accessibilityHint("Сменить сервер")
-            .accessibilityIdentifier("vpn.servers")
+            .connectionButtonStyle(connected: connected)
+            .disabled(!client.canToggleVPN)
+            .adaptiveImpactHaptic(trigger: connected)
+            .accessibilityLabel(actionTitle)
+            .accessibilityValue(state)
+            .accessibilityIdentifier("vpn.power")
+
+            VStack(spacing: 0) {
+                Text(actionTitle)
+                    .font(.title3.weight(.semibold))
+                    .accessibilityHidden(true)
+                if connected, let id = client.activeServerID, id != client.current?.id,
+                   let active = client.library.servers.first(where: { $0.id == id }) {
+                    Text("Подключено через \(active.title)").font(.subheadline)
+                }
+                if !expired, let server = client.current {
+                    Button { showServers(reader) } label: {
+                        HStack(spacing: 6) {
+                            if connected && client.activeServerID == server.id {
+                                Text("Подключено через \(server.title)")
+                            } else {
+                                Text(verbatim: server.title)
+                            }
+                            Image(systemName: "chevron.down")
+                                .font(.caption.weight(.semibold))
+                                .accessibilityHidden(true)
+                        }
+                        .font(.body.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityValue(connected && client.activeServerID == server.id ? Text("Подключено") : Text("Выбрано"))
+                    .accessibilityHint("Сменить сервер")
+                    .accessibilityIdentifier("vpn.servers")
+                }
+            }
+
+            if connected, let start = client.started {
+                SessionMetrics(start: start, traffic: client.traffic)
+                    .onAppear { metricsVisible = true }
+                    .onDisappear { metricsVisible = false }
+            }
         }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
+        .padding(.top, compact ? 0 : 6)
     }
 
     // MARK: - Empty State & Subscription Usage
@@ -440,38 +517,7 @@ struct ConnectionScreen: View {
         }
     }
 
-    // MARK: - Filter & Location Sections (Grid & List)
-
-    @ViewBuilder private var filterSection: some View {
-        let hasSmart = client.library.servers.contains(where: \.isSmart)
-        let hasFavorites = client.library.servers.contains(where: \.favorite)
-        if hasSmart || hasFavorites {
-            Picker("Фильтр", selection: $filter) {
-                Text("Все").tag(LocationFilter.all)
-                if hasSmart || filter == .smart {
-                    Text("Smart").tag(LocationFilter.smart)
-                }
-                if hasFavorites || filter == .favorites {
-                    Text("Избранные").tag(LocationFilter.favorites)
-                }
-            }
-            .adaptivePickerStyle(compact: dynamicTypeSize < .xxLarge)
-        }
-    }
-
-    private var filteredServers: [Server] {
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        var smart = [Server]()
-        var direct = [Server]()
-        for item in client.library.servers {
-            if filter == .smart && !item.isSmart { continue }
-            if filter == .favorites && !item.favorite { continue }
-            guard term.isEmpty || item.name.localizedStandardContains(term)
-                || item.kind.localizedStandardContains(term) else { continue }
-            if item.isSmart { smart.append(item) } else { direct.append(item) }
-        }
-        return smart + direct
-    }
+    // MARK: - Location sections
 
     @ViewBuilder private func serverGroup(_ servers: [Server]) -> some View {
         if useGrid {
@@ -844,11 +890,12 @@ private struct ServerDetails: View {
             Section("Основное") {
                 LabeledContent("Название", value: server.title)
                 LabeledContent("Протокол", value: server.family)
-                if let transport = server.metadataDetail {
+                if let transport = server.transport {
                     LabeledContent("Транспорт", value: transport)
                 }
+                LabeledContent("Раздел", value: server.locationKind.inSmartSection ? "Smart" : String(localized: "Обычные"))
                 LabeledContent("Режим", value: server.isSmart ? String(localized: "Smart-маршрутизация") : String(localized: "Прямой туннель"))
-                LabeledContent("Размер профиля", value: String(localized: "\(max(1, server.config.count / 1024).formatted()) КиБ"))
+                LabeledContent("Размер профиля", value: String(localized: "\(max(1, server.configSize / 1024).formatted()) КиБ"))
             }
             Section {
                 Text("Секретные ключи, UUID и пароли скрыты из предпросмотра для безопасности.")

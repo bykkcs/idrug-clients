@@ -1,5 +1,11 @@
 # Аудит интерфейса iDrug Connections
 
+## Проверка после сборки симулятора №4
+
+В №4 строка управления отодвинула основное действие к краю экрана. Сортировка и фильтр смешивали обычные профили с автоматическими и требовали дополнительных нажатий. В локальной версии команда снова по центру. На одном экране видны заголовки Smart и протоколов. Они доступны VoiceOver как заголовки, у них нет действия переключения.
+
+Сверены [категории Android](../../apps/android/ui/src/main/java/pw/idrug/connections/engine/data/model/LocationKind.kt), [порядок разделов](../../apps/android/ui/src/main/java/pw/idrug/connections/home/LocationGrouping.kt) и [начало ряда](../../apps/android/ui/src/main/java/pw/idrug/connections/home/ConnectionScreen.kt). На iOS разметка использует List, Section, Button и Menu. Приёмка внешнего вида остаётся в [QA](QA_CHECKLIST.md).
+
 ## Повторный аудит по снимкам версии 1.1.2 (22)
 
 | Наблюдение | Изменение в исходниках | Как проверить на устройстве |

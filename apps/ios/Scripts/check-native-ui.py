@@ -27,7 +27,9 @@ for name, patterns in {
     "iDrugApp.swift": ["TabView(selection: $tab)", "NavigationStack", "arrow.trianglehead.swap", "arrow.triangle.swap"],
     "Account.swift": ['"tab.support"', '"profile.settings"', "SettingsScreen(client: client)", "LinkedAccounts(client: client)"],
     "LinkedAccounts.swift": ["Привязать Telegram", "Привязать Google"],
-    "Locations.swift": ["connectionButtonStyle(connected:", "dynamicTypeSize.isAccessibilitySize", '"import.add"', '"locations.menu"', '"subscription.refresh"', "ToolbarItem(placement: .topBarTrailing)", ".lineLimit(2, reservesSpace: true)"],
+    "SubscriptionImporter.swift": ["LiveQRScannerSheet", ".fileImporter(", "UIPasteboard.general", "client.install(input,"],
+    "Locations.swift": ['"import.clipboard"', '"import.qr"', '"import.file"', "connectionHero(reader)", "LocationSection.catalogue(", '"locations.section.',
+                        "connectionButtonStyle(connected:", "dynamicTypeSize.isAccessibilitySize", '"import.add"', '"locations.menu"', '"subscription.refresh"', "ToolbarItem(placement: .topBarTrailing)", ".lineLimit(2, reservesSpace: true)"],
 }.items():
     for pattern in patterns:
         if pattern not in sources.get(name, ""):
@@ -35,7 +37,9 @@ for name, patterns in {
 
 for name, patterns in {
     "iDrugApp.swift": ["SectionTab.settings", "withSupport(", "GlobalSupportButton"],
-    "Locations.swift": [".safeAreaInset(edge: .bottom", ".refreshable", "import.manual", 'Text("Выбрано ·', 'Label(connectedHere ?'],
+    "SubscriptionImporter.swift": ["ProfileTextInput", "NavigationStack", "import.submit"],
+    "Locations.swift": ["LocationFilter", 'Picker("Фильтр"', 'Text("Все")', 'Text("Smart")',
+                        ".safeAreaInset(edge: .bottom", ".refreshable", "import.manual", 'Text("Выбрано ·', 'Label(connectedHere ?'],
     "SettingsScreen.swift": ["locationsGrid", "RemoveLibraryButton("],
 }.items():
     for pattern in patterns:
@@ -43,7 +47,7 @@ for name, patterns in {
             errors.append(f"{name}: duplicate or obsolete control: {pattern}")
 
 for marker in ('"tab.support"', '"profile.settings"', '"import.add"', '"locations.menu"',
-               '"subscription.refresh"', 'client.reload()', '@AppStorage("locationsGrid")'):
+               '"import.clipboard"', '"import.qr"', '"import.file"', '"subscription.refresh"', 'client.reload()', '@AppStorage("locationsGrid")'):
     if sum(source.count(marker) for source in sources.values()) != 1:
         errors.append(f"Expected a single owner of {marker}")
 

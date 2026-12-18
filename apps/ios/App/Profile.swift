@@ -182,27 +182,166 @@ struct ParsedSubscription: Sendable {
     var resources: ResourceTable
 }
 
+// Matches the provider's presentation contract. Server.isSmart still controls
+// preparation of the tunnel, independently of where the location is displayed.
+enum LocationKind: String, Codable, Sendable {
+    case smart, auto, standard
+
+    var inSmartSection: Bool { self != .standard }
+
+    static func classify(name: String, source: ObjectMap = [:]) -> Self {
+        if let meta = source["meta"] as? ObjectMap, let supplied = meta["idrug"] {
+            guard let fields = supplied as? ObjectMap,
+                  let version = fields["schemaVersion"] as? NSNumber,
+                  !["c", "B", "d", "f"].contains(String(cString: version.objCType)),
+                  version == 1, let raw = fields["locationKind"] as? String else { return .standard }
+            return Self(rawValue: raw) ?? .standard
+        }
+
+        let label = name.prefix { $0 != "|" }
+        let words = label.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
+        if words == "лучший для вас" || words == "best for you" { return .auto }
+        return label.contains("🧠") ? .smart : .standard
+    }
+}
+
+struct LocationSection: Identifiable {
+    let id: String
+    var servers: [Server]
+    var smart: Bool { id == "Smart" }
+
+    private var order: Int {
+        switch id {
+        case "Smart": 0
+        case "VLESS", "AmneziaWG", "WireGuard": 1
+        case "TROJAN": 2
+        case "SHADOWSOCKS": 3
+        case "SOCKS", "SOCKS5": 4
+        case "HTTP": 5
+        default: 6
+        }
+    }
+
+    var title: String {
+        switch id {
+        case "TROJAN": "Trojan"
+        case "SHADOWSOCKS": "Shadowsocks"
+        case "SOCKS": "SOCKS5"
+        case "VMESS": "VMess"
+        default: id
+        }
+    }
+
+    static func catalogue(_ servers: [Server], favoritesOnly: Bool = false, query: String = "") -> [Self] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var groups = [Self]()
+        var positions = [String: Int]()
+        for server in servers where !favoritesOnly || server.favorite {
+            let key = server.locationKind.inSmartSection ? "Smart" : server.family
+            if positions[key] == nil {
+                positions[key] = groups.count
+                groups.append(Self(id: key, servers: []))
+            }
+            guard let index = positions[key] else { continue }
+            guard term.isEmpty || server.name.localizedStandardContains(term)
+                    || groups[index].title.localizedStandardContains(term)
+                    || server.family.localizedStandardContains(term)
+                    || server.transport?.localizedStandardContains(term) == true else { continue }
+            groups[index].servers.append(server)
+        }
+        groups.removeAll { $0.servers.isEmpty }
+        // Stable sort preserves subscription order within a protocol or an equal priority.
+        groups.sort { $0.order < $1.order }
+        return groups
+    }
+}
+
+// Keep large profiles compact while the user is browsing. The encrypted
+// library still encodes the original Data at "config", including for older releases.
+private struct StoredConfiguration: Codable, Equatable, Sendable {
+    let count: Int
+    let bytes: Data
+
+    init(_ raw: Data) {
+        count = raw.count
+        #if os(iOS)
+        if raw.count >= 8 * 1024,
+           let packed = autoreleasepool(invoking: { try? (raw as NSData).compressed(using: .lz4) as Data }),
+           packed.count < raw.count - raw.count / 8 {
+            bytes = packed
+            return
+        }
+        #endif
+        bytes = raw
+    }
+
+    func unpack() throws -> Data {
+        guard bytes.count != count else { return bytes }
+        #if os(iOS)
+        let raw = try (bytes as NSData).decompressed(using: .lz4) as Data
+        guard raw.count == count else { throw SubscriptionError.invalid }
+        return raw
+        #else
+        throw SubscriptionError.invalid
+        #endif
+    }
+
+    init(from decoder: Decoder) throws {
+        self.init(try decoder.singleValueContainer().decode(Data.self))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        #if os(iOS)
+        if bytes.count != count {
+            try autoreleasepool { try container.encode(unpack()) }
+            return
+        }
+        #endif
+        try container.encode(bytes)
+    }
+}
+
 struct Server: Identifiable, Codable, Sendable, Equatable {
     let id: String
     let name: String
     let kind: String
-    let config: Data
+    private let storedConfig: StoredConfiguration
+    var configSize: Int { storedConfig.count }
+    var storedConfigSize: Int { storedConfig.bytes.count }
+    var config: Data { get throws { try storedConfig.unpack() } }
     var favorite = false
     var isSmart = false
+    let locationKind: LocationKind
+
+    var family: String {
+        guard let separator = kind.range(of: " · ") else { return kind }
+        return String(kind[..<separator.lowerBound])
+    }
+
+    var transport: String? {
+        guard let separator = kind.range(of: " · ") else { return nil }
+        let value = kind[separator.upperBound...]
+        guard !value.isEmpty, value != "Smart", value != kind[..<separator.lowerBound] else { return nil }
+        return String(value)
+    }
 
     var wire: Bool { kind == "AmneziaWG" || kind == "WireGuard" }
 
-    init(id: String, name: String, kind: String, config: Data, favorite: Bool = false, isSmart: Bool = false) {
+    init(id: String, name: String, kind: String, config: Data, favorite: Bool = false, isSmart: Bool = false,
+         locationKind: LocationKind? = nil) {
         self.id = id
         self.name = name
         self.kind = kind
-        self.config = config
+        storedConfig = StoredConfiguration(config)
         self.favorite = favorite
         self.isSmart = isSmart
+        self.locationKind = locationKind ?? .classify(name: name)
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, config, favorite, isSmart
+        case id, name, kind, favorite, isSmart, locationKind
+        case storedConfig = "config"
     }
 
     init(from decoder: Decoder) throws {
@@ -210,8 +349,14 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
         id = try c.decode(String.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
         kind = try c.decode(String.self, forKey: .kind)
-        config = try c.decode(Data.self, forKey: .config)
+        storedConfig = try c.decode(StoredConfiguration.self, forKey: .storedConfig)
         favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
+        if c.contains(.locationKind) {
+            let raw = try? c.decode(String.self, forKey: .locationKind)
+            locationKind = raw.flatMap(LocationKind.init(rawValue:)) ?? .standard
+        } else {
+            locationKind = .classify(name: name)
+        }
         if let explicit = try c.decodeIfPresent(Bool.self, forKey: .isSmart) {
             isSmart = explicit
         } else {
@@ -249,7 +394,7 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
         func add(_ item: Server?) throws {
             guard let item else { rejected += 1; return }
             if seen.insert(item.id).inserted {
-                total += item.config.count
+                total += item.configSize
                 guard result.count < 200, total <= 48 * 1024 * 1024 else { throw SubscriptionError.tooLarge }
                 result.append(item)
             }
@@ -468,7 +613,8 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
             name: profile.summary.name,
             kind: kind.uppercased() + " · " + net,
             config: encoded,
-            isSmart: smartDetected
+            isSmart: smartDetected,
+            locationKind: .classify(name: profile.summary.name, source: src)
         )
     }
 

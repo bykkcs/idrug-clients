@@ -7,6 +7,91 @@ import Crypto
 #endif
 
 final class ParserTests: XCTestCase {
+    func testLocationKindMatchesAndroidLabelsAndExplicitMetadata() throws {
+        for title in ["🇪🇺 Лучший для вас | iDrug", "🔀 Best FOR you!", "🧠 Лучший для вас"] {
+            XCTAssertEqual(LocationKind.classify(name: title), .auto)
+        }
+        XCTAssertEqual(LocationKind.classify(name: "🇩🇪 🧠 Германия"), .smart)
+        for title in ["🇩🇪 🍏 Германия", "Smart", "Automatic", "CDN | 🧠", "Лучший для вас резерв"] {
+            XCTAssertEqual(LocationKind.classify(name: title), .standard)
+        }
+        func classify(_ raw: String) throws -> LocationKind {
+            let metadata = try JSONSerialization.jsonObject(with: Data(raw.utf8), options: [.fragmentsAllowed])
+            return .classify(name: "🧠 Berlin", source: ["meta": ["idrug": metadata]])
+        }
+        XCTAssertEqual(try classify(#"{"schemaVersion":1,"locationKind":"auto"}"#), .auto)
+        XCTAssertEqual(try classify(#"{"schemaVersion":1,"locationKind":"standard"}"#), .standard)
+        XCTAssertEqual(try classify(#"{"schemaVersion":1,"locationKind":"future"}"#), .standard)
+        for version in ["true", "1.0", "2", "\"1\"", "null"] {
+            XCTAssertEqual(try classify("{\"schemaVersion\":\(version),\"locationKind\":\"smart\"}"), .standard)
+        }
+        XCTAssertEqual(try classify("null"), .standard)
+    }
+
+    func testCatalogueKindDoesNotChangeTunnelOrOldPreferences() throws {
+        let link = "vless://11111111-1111-4111-8111-111111111111@example.org:443?security=tls&type=tcp#Paris"
+        let batch = try SubscriptionParser.parseSubscription(data: Data(link.utf8))
+        guard case .json(let original) = batch.profiles.first else { return XCTFail("Missing profile") }
+        var document = original.document
+        document["meta"] = ["idrug": ["schemaVersion": 1, "locationKind": "smart"] as ObjectMap]
+        let normal = try Server.xray(original)
+        let presented = try XCTUnwrap(Server.parseBundle(JSONSerialization.data(withJSONObject: document)).servers.first)
+        XCTAssertEqual(presented.locationKind, .smart)
+        XCTAssertEqual(presented.isSmart, normal.isSmart)
+        XCTAssertEqual(try presented.config, try normal.config)
+        let encoded = try JSONEncoder().encode(presented)
+        XCTAssertEqual(try JSONDecoder().decode(Server.self, from: encoded), presented)
+        let legacy = Data(#"{"id":"old","name":"🇩🇪 🍏 Germany","kind":"VLESS · Smart","config":"AQ==","isSmart":true,"favorite":true}"#.utf8)
+        let restored = try JSONDecoder().decode(Server.self, from: legacy)
+        XCTAssertEqual(restored.locationKind, .standard)
+        XCTAssertTrue(restored.isSmart && restored.favorite)
+        let unknown = Data(#"{"id":"new","name":"🧠 Berlin","kind":"VLESS","config":"AQ==","locationKind":"unseen"}"#.utf8)
+        XCTAssertEqual(try JSONDecoder().decode(Server.self, from: unknown).locationKind, .standard)
+        XCTAssertNil(restored.transport)
+        XCTAssertTrue(LocationSection.catalogue([restored], query: "Smart").isEmpty)
+    }
+
+    func testCatalogueSeparatesGroupsAndKeepsSourceOrder() {
+        func row(_ id: String, _ name: String, _ kind: String, star: Bool = false) -> Server {
+            Server(id: id, name: name, kind: kind, config: Data(), favorite: star)
+        }
+        let servers = [
+            row("1", "🇩🇪 🍏 Berlin", "VLESS · TCP", star: true),
+            row("2", "🧠 Berlin", "TROJAN · TCP"),
+            row("3", "Paris", "SHADOWSOCKS · TCP"),
+            row("4", "🧠 🛟 Berlin", "VLESS · XHTTP", star: true),
+            row("5", "Oslo", "TROJAN · TCP"),
+            row("6", "Best for you", "VLESS · Smart"),
+            row("7", "Riga", "VLESS · XHTTP")
+        ]
+        let all = LocationSection.catalogue(servers)
+        XCTAssertEqual(all.map(\.title), ["Smart", "VLESS", "Trojan", "Shadowsocks"])
+        XCTAssertEqual(all.map { $0.servers.map(\.id) }, [["2","4","6"], ["1","7"], ["5"], ["3"]])
+        XCTAssertEqual(LocationSection.catalogue(servers, favoritesOnly: true).map { $0.servers.map(\.id) }, [["4"],["1"]])
+        XCTAssertEqual(LocationSection.catalogue(servers, query: "Berlin").map { $0.servers.map(\.id) }, [["2","4"],["1"]])
+        XCTAssertEqual(LocationSection.catalogue(servers, query: "XHTTP").map { $0.servers.map(\.id) }, [["4"],["7"]])
+        XCTAssertTrue(LocationSection.catalogue(servers, query: "nonsense").isEmpty)
+    }
+
+    func testStoredConfigurationKeepsOriginalLibraryFormatAndByteBudget() throws {
+        for size in [0, 64, 8191, 8192, 128 * 1024] {
+            let raw = Data(repeating: 65, count: size)
+            let server = Server(id: "test", name: "Berlin", kind: "VLESS", config: raw)
+            XCTAssertEqual(server.configSize, raw.count)
+            XCTAssertEqual(try server.config, raw)
+            #if os(iOS)
+            if size >= 8192 { XCTAssertLessThan(server.storedConfigSize, size) }
+            #endif
+            let data = try JSONEncoder().encode(server)
+            let document = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? ObjectMap)
+            XCTAssertNil(document["storedConfig"])
+            XCTAssertEqual(document["config"] as? String, raw.base64EncodedString())
+            let decoded = try JSONDecoder().decode(Server.self, from: data)
+            XCTAssertEqual(try decoded.config, raw)
+            XCTAssertEqual(decoded.configSize, raw.count)
+        }
+    }
+
     func testChoicesAreSmallAndBoundToOneSavedLibrary() throws {
         let payload = Data(repeating: 42, count: 128 * 1024)
         let a = Server(id: "a", name: "One", kind: "Test", config: payload, favorite: true)
@@ -266,7 +351,7 @@ final class ExtendedTests: XCTestCase {
             let raw = awg ? ini.replacingOccurrences(of: "[Peer]", with: "Jc = 4\nJmin = 10\nJmax = 50\n[Peer]") : ini
             let server = try XCTUnwrap(Server.parse(Data(raw.utf8)).0.first)
             XCTAssertEqual(server.kind, awg ? "AmneziaWG" : "WireGuard")
-            XCTAssertTrue(String(decoding: server.config, as: UTF8.self).contains("private_key=0101"))
+            XCTAssertTrue(String(decoding: try server.config, as: UTF8.self).contains("private_key=0101"))
         }
     }
 
@@ -343,6 +428,9 @@ final class AndroidFixtures: XCTestCase {
         let bundle = try Server.parseBundle(JSONSerialization.data(withJSONObject: envelope))
         XCTAssertEqual(bundle.rejected, 0)
         XCTAssertEqual(bundle.servers.count, 12)
+        let catalogue = LocationSection.catalogue(bundle.servers)
+        XCTAssertEqual(catalogue.map(\.title), ["Smart", "VLESS", "WireGuard"])
+        XCTAssertEqual(catalogue.map { $0.servers.count }, [6, 5, 1])
         XCTAssertTrue(bundle.servers.contains(where: \.wire))
         XCTAssertEqual(bundle.servers.filter { $0.name.contains("🧠") }.count, 6)
         XCTAssertEqual(bundle.servers.filter { $0.name.contains("🍏") }.count, 4)

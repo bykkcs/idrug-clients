@@ -96,7 +96,11 @@ struct RoutingView: View {
         } header: {
             Text("Smart · GeoIP и GeoSite")
         } footer: {
+            #if targetEnvironment(simulator)
+            Text("В симуляторе базы Smart обновляются вручную.")
+            #else
             Text("Для профилей Smart автоматическая проверка доступна раз в сутки при отключённом VPN. Изменения вступят в силу при следующем подключении.")
+            #endif
         }
     }
 }

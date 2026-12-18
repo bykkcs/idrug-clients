@@ -78,6 +78,37 @@ struct Usage: Codable, Sendable, Equatable {
     }
 }
 
+/// Keep the URL used for consent identical to the one sent to the subscription client.
+struct SubscriptionInput: Sendable {
+    let text: String
+    let url: URL?
+
+    init(_ raw: String) throws {
+        guard raw.utf8.count <= SubscriptionParser.maxImportBytes else { throw SubscriptionError.tooLarge }
+        let value = raw.first?.isWhitespace == true || raw.last?.isWhitespace == true
+            ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : raw
+        guard !value.isEmpty else { throw SubscriptionError.invalid }
+        text = value
+        if value.prefix(8).lowercased() == "https://" {
+            // Never encode another pasted line as part of a remote subscription URL.
+            guard !value.contains(where: \.isWhitespace), let link = URL(string: value),
+                  link.user == nil, link.password == nil, let host = link.host, !host.isEmpty else {
+                throw SubscriptionError.invalid
+            }
+            url = link
+        } else {
+            url = nil
+        }
+    }
+
+    var origin: String? {
+        guard let url, let host = url.host else { return nil }
+        return "\(host.lowercased()):\(url.port ?? 443)"
+    }
+
+    var external: Bool { url.map { !SubscriptionIdentity.trusted($0) } ?? false }
+}
+
 enum SubscriptionIdentity {
     static func trusted(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
@@ -382,10 +413,20 @@ struct ServerDisplayName {
 }
 
 enum SubscriptionRefreshPolicy {
+    private static func remaining(now: Date, lastRefresh: Date?, lastAttempt: Date, hours: Int) -> TimeInterval {
+        max(300 - now.timeIntervalSince(lastAttempt),
+            Double(hours) * 3600 - now.timeIntervalSince(lastRefresh ?? .distantPast))
+    }
+
     static func isDue(now: Date, lastRefresh: Date?, lastAttempt: Date, hours: Int,
                       enabled: Bool, deferForPower: Bool) -> Bool {
-        enabled && !deferForPower && now.timeIntervalSince(lastAttempt) >= 300
-            && now.timeIntervalSince(lastRefresh ?? .distantPast) >= Double(hours) * 3600
+        enabled && !deferForPower && remaining(now: now, lastRefresh: lastRefresh, lastAttempt: lastAttempt, hours: hours) <= 0
+    }
+
+    // Only recheck at one-minute intervals when an update is imminent or was deferred.
+    static func checkDelay(now: Date, lastRefresh: Date?, lastAttempt: Date, hours: Int) -> TimeInterval {
+        let delay = remaining(now: now, lastRefresh: lastRefresh, lastAttempt: lastAttempt, hours: hours)
+        return min(86400, max(60, delay))
     }
 }
 
@@ -395,6 +436,14 @@ enum AppCPU {
         var time = timespec()
         guard clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &time) == 0 else { return nil }
         return Int(time.tv_sec) * 1_000 + Int(time.tv_nsec) / 1_000_000
+    }
+}
+
+enum IdleMemoryBudget {
+    static let target: UInt64 = 60_000_000
+
+    static func excess(_ current: UInt64) -> Int {
+        current > target ? Int(clamping: current - target) : 0
     }
 }
 

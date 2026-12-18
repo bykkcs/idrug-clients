@@ -53,8 +53,11 @@ struct Root: View {
     @ObservedObject var client: Client
     @Environment(\.scenePhase) var phase
     @AppStorage("liveVPN") private var liveVPN = true
+    @AppStorage("autoUpdate") private var autoUpdate = true
+    @AppStorage("hours") private var refreshHours = 6
     @State var tab = SectionTab.connection
-    @State var importing = false
+    @State private var importSource: SubscriptionImportSource?
+    private var importing: Bool { importSource != nil }
     @State var showDevices = false
     @State var showSupport = false
     @State var confirmingLogout = false
@@ -68,8 +71,14 @@ struct Root: View {
         return tab == .connection && metricsVisible && !showSupport && !importing ? .visible : .diagnostics
     }
 
+    private var subscriptionInterval: Int? {
+        guard phase == .active, autoUpdate, !importing, client.vpnLoaded, client.inactive,
+              client.library.source != nil else { return nil }
+        return refreshHours
+    }
+
     private var home: some View {
-        ConnectionScreen(client: client, tab: $tab, importing: $importing, metricsVisible: $metricsVisible)
+        ConnectionScreen(client: client, tab: $tab, importSource: $importSource, metricsVisible: $metricsVisible)
     }
 
     @ViewBuilder private var systemTabs: some View {
@@ -128,10 +137,15 @@ struct Root: View {
                     client.run { try await client.refresh(token) }
                 }
             }
+            if !importing { client.autoRefresh() }
+        }
+        .task(id: subscriptionInterval, priority: .utility) {
+            guard let hours = subscriptionInterval else { return }
             while !Task.isCancelled {
+                let delay = client.nextSubscriptionCheck(hours: hours)
+                do { try await Task.sleep(for: delay) } catch { return }
+                guard !Task.isCancelled else { return }
                 client.autoRefresh()
-                do { try await Task.sleep(for: .seconds(60)) } catch { return }
-                client.updateLiveStatus()
             }
         }
         .task(id: pollMode) { [pollMode] in
@@ -146,7 +160,7 @@ struct Root: View {
             }
         }
         .sheet(isPresented: $showSupport) { SupportChat() }
-        .sheet(isPresented: $importing) { SubscriptionImporter(client: client) }
+        .modifier(SubscriptionImporter(client: client, source: $importSource))
         .sheet(isPresented: $showDevices) { deviceSheet }
         .sheet(
             isPresented: Binding(

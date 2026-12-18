@@ -1,9 +1,34 @@
 import AuthenticationServices
 import CryptoKit
+import Darwin
 import Network
 @preconcurrency import NetworkExtension
 import os
 import SwiftUI
+
+// A single pass after the screen has settled. Reclaim only free allocator pages
+// above the idle budget. Passing zero to libmalloc would request an unlimited trim.
+private struct IdleReading: Sendable {
+    let before: UInt64
+    let current: UInt64
+    let mallocInUse: Int
+    let released: Int
+}
+
+@concurrent
+private func sampleIdleFootprint() async throws -> IdleReading? {
+    try Task.checkCancellation()
+    let before = UInt64(DrugReadMemory().current)
+    guard before > 0 else { return nil }
+    let excess = IdleMemoryBudget.excess(before)
+    let released = excess > 0 ? malloc_zone_pressure_relief(nil, excess) : 0
+    var stats = malloc_statistics_t()
+    malloc_zone_statistics(nil, &stats)
+    try Task.checkCancellation()
+    let current = UInt64(DrugReadMemory().current)
+    guard current > 0 else { return nil }
+    return IdleReading(before: before, current: current, mallocInUse: Int(clamping: stats.size_in_use), released: Int(clamping: released))
+}
 
 // Only the log screen observes diagnostics. Checkpoints must not invalidate all three tabs.
 @MainActor final class ClientLog: ObservableObject {
@@ -28,7 +53,7 @@ import SwiftUI
 }
 
 @MainActor final class Client: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
-    let log = ClientLog()
+    private(set) lazy var log = ClientLog()
     @Published var library = LibraryState()
     @Published private(set) var status = NEVPNStatus.invalid
     @Published private(set) var vpnLoaded = false
@@ -37,6 +62,38 @@ import SwiftUI
     @Published var warning: String?
     @Published var busy = false
     @Published private(set) var vpnBusy = false
+    private var idleReading: IdleReading?
+    private var needsIdleReading = true
+
+    var canMeasureIdle: Bool {
+        vpnLoaded && inactive && restoreTask == nil && !vpnBusy && !busy && !loginActive && !geoBusy
+    }
+
+    var idleMemorySummary: String? {
+        guard inactive, let idleReading else { return nil }
+        return String(localized: "В покое без VPN \(memoryText(idleReading.current)) · цель до 60 МБ")
+    }
+
+    func measureIdleIfNeeded() async {
+        guard needsIdleReading, canMeasureIdle else { return }
+        // Wait for dismissal, temporary buffers and the autorelease pool to drain.
+        // A pending automatic Geo refresh starts after two seconds on devices.
+        let delay: Duration = shouldRefreshGeo ? .seconds(3) : .milliseconds(1500)
+        do { try await Task.sleep(for: delay) } catch { return }
+        guard !Task.isCancelled, canMeasureIdle, needsIdleReading else { return }
+        let revision = journalClearRevision
+        let generation = library.generation
+        guard let reading = try? await sampleIdleFootprint(), !Task.isCancelled,
+              canMeasureIdle, revision == journalClearRevision, library.generation == generation else { return }
+        idleReading = reading
+        needsIdleReading = false
+    }
+
+    private func requestIdleReading() {
+        idleReading = nil
+        needsIdleReading = true
+    }
+
     private var combinedFootprint = CombinedFootprint()
     // One point per phase, replaced on the next import. No polling, disk writes or view updates.
     private enum AppPhase: String, CaseIterable {
@@ -100,8 +157,9 @@ import SwiftUI
             "KillSwitch=\(killSwitch) · verbose=\(log.coreLogVerbose)",
             "SmartGeo=\(geoSummary)"
         ]
-        let configBytes = library.servers.reduce(0) { $0 + $1.config.count }
-        lines.append("Library servers=\(library.servers.count) configBytes=\(configBytes) archiveBytes=\(library.resourceArchive?.bytes.count ?? 0)")
+        let configBytes = library.servers.reduce(0) { $0 + $1.configSize }
+        let storedBytes = library.servers.reduce(0) { $0 + $1.storedConfigSize }
+        lines.append("Library servers=\(library.servers.count) configBytes=\(configBytes) storedConfigBytes=\(storedBytes) archiveBytes=\(library.resourceArchive?.bytes.count ?? 0)")
         if let current { lines.append("Selected: smart=\(current.isSmart) wire=\(current.wire)") }
         if let appMemorySample = log.appMemorySample { lines.append(appMemorySample) }
         #if targetEnvironment(simulator)
@@ -114,6 +172,10 @@ import SwiftUI
                 let cpu = point.cpuMS.map { " processCpuMs=\($0)" } ?? ""
                 lines.append("App \(phase.rawValue) currentBytes=\(point.current) lifetimePeakBytes=\(point.peak)\(cpu)")
             }
+        }
+        if let idleReading {
+            lines.append("App idleWithoutVPN currentBytes=\(idleReading.current) targetBytes=\(IdleMemoryBudget.target)")
+            lines.append("App idleBeforeBytes=\(idleReading.before) allocatorReleasedBytes=\(idleReading.released) mallocInUseBytes=\(idleReading.mallocInUse)")
         }
         if let maximum = combinedFootprint.maximum {
             lines.append("App+PacketTunnel maxSampleBytes=\(maximum) targetBytes=\(CombinedFootprint.target)")
@@ -321,6 +383,8 @@ import SwiftUI
         journalClearRevision += 1
         log.journal = []
         memoryPoints.removeAll()
+        idleReading = nil
+        needsIdleReading = false
         combinedFootprint = CombinedFootprint()
         log.appMemorySample = nil
         diagnosticSession?.clear()
@@ -340,9 +404,14 @@ import SwiftUI
     }
 
     var shouldRefreshGeo: Bool {
-        vpnLoaded && inactive && !busy && !loginActive && !vpnBusy && restoreTask == nil &&
+        #if targetEnvironment(simulator)
+        // No packet tunnel can consume an automatic download here. Manual updates remain available.
+        false
+        #else
+        vpnLoaded && vpnIssue == nil && inactive && !busy && !loginActive && !vpnBusy && restoreTask == nil &&
             Date().timeIntervalSince(geoDate ?? .distantPast) >= 86400 &&
             (library.official || library.resourceArchive == nil) && library.servers.contains(where: \.isSmart)
+        #endif
     }
 
     func refreshGeo(manual: Bool = false) async {
@@ -352,7 +421,10 @@ import SwiftUI
         }
         geoBusy = true
         lastGeoAttempt = Date()
-        defer { geoBusy = false }
+        defer {
+            requestIdleReading()
+            geoBusy = false
+        }
         do {
             let result = try await ApiClient.fetchGeo()
             UserDefaults.standard.set(result.count, forKey: "geo.v2.lastCount")
@@ -534,9 +606,12 @@ import SwiftUI
         Task { @MainActor in self.sync() }
     }
 
-    private let liveStatus = LiveStatus()
+    private lazy var liveStatus = LiveStatus()
 
     func updateLiveStatus(force: Bool = false) {
+        #if targetEnvironment(simulator)
+        guard vpnIssue == nil else { return }
+        #endif
         liveStatus.sync(start: status == .connected && vpnIssue == nil ? started : nil,
                         enabled: UserDefaults.standard.object(forKey: "liveVPN") as? Bool ?? true,
                         force: force)
@@ -551,8 +626,10 @@ import SwiftUI
             || diagnosticSession?.connectedAt != connectedAt)
         if prev != next || changedSession {
             if next == .connected {
+                idleReading = nil
                 captureFootprint(.connected)
             } else if next == .invalid || next == .disconnected {
+                requestIdleReading()
                 combinedFootprint = CombinedFootprint()
             }
             log.appMemorySample = nil
@@ -609,7 +686,6 @@ import SwiftUI
             started = date
             traffic.update([])
         }
-        if inactive && log.memorySample != nil { log.memorySample = nil }
         if inactive { traffic.update([]) }
         if let statusWait, statusWait.untilInactive == inactive {
             statusWait.timeout.cancel()
@@ -893,7 +969,7 @@ import SwiftUI
                 }
             }
         }
-        if !vpnBusy { updateLiveStatus(force: true) }
+        if !vpnBusy && status == .connected { updateLiveStatus(force: true) }
     }
 
     private func startSelected(dns: String, killSwitch: Bool) async throws {
@@ -1176,6 +1252,7 @@ import SwiftUI
         // A crash between these writes is safe because the previous choices
         // cannot be applied to another generation, even with identical IDs.
         if library.generation != nil { try? Vault.saveDocument("library-choices", nil) }
+        requestIdleReading()
         library = next
         if next.servers.isEmpty { try? Vault.saveDocument("compiled-geo", nil) }
     }
@@ -1230,22 +1307,24 @@ import SwiftUI
     }
 
     func install(_ raw: String, official: Bool = false, partnerHWID: Bool = false) async throws {
+        try await install(SubscriptionInput(raw), official: official, partnerHWID: partnerHWID)
+    }
+
+    func install(_ input: SubscriptionInput, official: Bool = false, partnerHWID: Bool = false) async throws {
         await restoreTask?.value
         try Task.checkCancellation()
         guard canImportProfiles else { throw ApiError.networkError(String(localized: "Для обновления подписки отключите VPN.")) }
+        defer { requestIdleReading() }
         memoryPoints[.importParsed] = nil
         memoryPoints[.importSaved] = nil
         captureFootprint(.importStart)
-        let text = raw.first?.isWhitespace == true || raw.last?.isWhitespace == true
-            ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : raw
-        guard !text.isEmpty else { throw SubscriptionError.invalid }
-        let url = text.prefix(8).lowercased() == "https://" ? URL(string: text) : nil
+        let url = input.url
         let data: Data
         var usage: Usage?
         if let url {
             (data, usage) = try await ApiClient.shared.fetchSubscriptionBytes(url: url, partnerHWID: partnerHWID)
         } else {
-            data = Data(text.utf8)
+            data = Data(input.text.utf8)
         }
         try Task.checkCancellation()
         let (servers, rejected, archive) = try await ProfileWork.shared.perform {
@@ -1290,7 +1369,7 @@ import SwiftUI
         next.source = url
         next.official = official
         if !next.servers.contains(where: { $0.id == next.selected }) {
-            next.selected = servers.first(where: \.isSmart)?.id ?? servers[0].id
+            next.selected = servers.first(where: \.locationKind.inSmartSection)?.id ?? servers[0].id
         }
         if next != library { try commit(next) }
         captureFootprint(.importSaved)
@@ -1370,6 +1449,13 @@ import SwiftUI
             enabled: prefs.object(forKey: "autoUpdate") as? Bool ?? true,
             deferForPower: ProcessInfo.processInfo.isLowPowerModeEnabled && (prefs.object(forKey: "deferLow") as? Bool ?? true)
         )
+    }
+
+    func nextSubscriptionCheck(hours: Int) -> Duration {
+        .seconds(SubscriptionRefreshPolicy.checkDelay(
+            now: Date(), lastRefresh: UserDefaults.standard.object(forKey: "lastRefresh") as? Date,
+            lastAttempt: lastAutoRefreshAttempt, hours: hours
+        ))
     }
 
     func autoRefresh() {

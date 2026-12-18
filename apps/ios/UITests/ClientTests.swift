@@ -29,19 +29,36 @@ final class ClientTests: XCTestCase {
         photo("Empty")
 
         add.tap()
-        let submit = app.buttons["import.submit"]
-        XCTAssertTrue(submit.waitForExistence(timeout: 20))
-        photo("Import")
-        submit.tap()
+        let paste = app.buttons["import.clipboard"]
+        XCTAssertTrue(paste.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["import.qr"].exists)
+        XCTAssertTrue(app.buttons["import.file"].exists)
+        XCTAssertFalse(app.textViews["subscription.input"].exists)
+        photo("ImportMenu")
+        paste.tap()
 
         let servers = app.buttons["vpn.servers"]
         XCTAssertTrue(servers.waitForExistence(timeout: 15))
-        XCTAssertTrue(app.buttons["vpn.power"].exists)
+        let power = app.buttons["vpn.power"]
+        XCTAssertTrue(power.exists)
+        if app.frame.height > app.frame.width {
+            XCTAssertGreaterThanOrEqual(power.frame.width, 88)
+            XCTAssertEqual(power.frame.midX, app.frame.midX, accuracy: 3)
+        }
+        photo("Connection")
         XCTAssertTrue(servers.label.contains("🧠"))
         servers.tap()
         let server = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "VLESS")).firstMatch
         XCTAssertTrue(server.waitForExistence(timeout: 10))
         XCTAssertFalse(app.staticTexts["Выбрано"].exists)
+        XCTAssertFalse(app.segmentedControls.buttons["Все"].exists)
+        XCTAssertFalse(app.segmentedControls.buttons["Smart"].exists)
+        let elements = app.descendants(matching: .any)
+        let smart = elements.matching(identifier: "locations.section.Smart").firstMatch
+        let vless = elements.matching(identifier: "locations.section.VLESS").firstMatch
+        XCTAssertTrue(smart.waitForExistence(timeout: 5))
+        XCTAssertTrue(vless.waitForExistence(timeout: 5))
+        XCTAssertLessThan(smart.frame.minY, vless.frame.minY)
         let menu = app.buttons["locations.menu"]
         XCTAssertTrue(menu.waitForExistence(timeout: 10))
         photo("Locations")
@@ -49,6 +66,9 @@ final class ClientTests: XCTestCase {
         let list = app.buttons["Список"]
         XCTAssertTrue(list.waitForExistence(timeout: 5))
         list.tap()
+        XCTAssertTrue(smart.waitForExistence(timeout: 5))
+        XCTAssertTrue(vless.waitForExistence(timeout: 5))
+        XCTAssertLessThan(smart.frame.minY, vless.frame.minY)
         photo("List")
         menu.tap()
         app.buttons["Сетка"].tap()

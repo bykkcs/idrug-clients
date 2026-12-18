@@ -123,49 +123,6 @@ private struct QRPhotoReader: ViewModifier {
     }
 }
 
-/// Keep each action in its own Form row. Attach one presenter to each control.
-struct QRImport: View {
-    @Binding var raw: String
-    @State private var photo: PhotosPickerItem?
-    @State private var scanningCamera = false
-    @State private var errorMessage: String?
-
-    var body: some View {
-        #if canImport(VisionKit) && !targetEnvironment(simulator)
-        if DataScannerViewController.isSupported {
-            Button { scanningCamera = true } label: {
-                Label("Сканировать QR-код", systemImage: "qrcode.viewfinder")
-            }
-            .disabled(photo != nil)
-            .sheet(isPresented: $scanningCamera) {
-                LiveQRScannerSheet { scanned in
-                    raw = scanned
-                    scanningCamera = false
-                }
-            }
-        }
-        #endif
-
-        let original = raw
-        let readingPhoto = photo != nil
-        PhotosPicker(selection: $photo, matching: .images) {
-            if readingPhoto {
-                ProgressView("Чтение QR-кода…")
-            } else {
-                Label("Выбрать QR-код из фото", systemImage: "photo")
-            }
-        }
-        .disabled(photo != nil)
-        .modifier(QRPhotoReader(photo: $photo, errorMessage: $errorMessage) { scanned in
-            guard raw == original else {
-                errorMessage = String(localized: "Поле изменилось. Выберите фото ещё раз, чтобы заменить текст.")
-                return
-            }
-            raw = scanned
-        })
-    }
-}
-
 struct LiveQRScannerSheet: View {
     let onScan: @MainActor (String) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -174,6 +131,7 @@ struct LiveQRScannerSheet: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var cameraState: CameraPermissionState = .checking
     @State private var showingLibrary = false
+    @State private var openedPhotosAutomatically = false
     @State private var photo: PhotosPickerItem?
     @State private var errorMessage: String?
     @State private var finished = false
@@ -213,7 +171,14 @@ struct LiveQRScannerSheet: View {
             }
             .photosPicker(isPresented: $showingLibrary, selection: $photo, matching: .images)
             .modifier(QRPhotoReader(photo: $photo, errorMessage: $errorMessage, onRead: deliver))
-            .task { await resolveCameraPermission() }
+            .task {
+                await resolveCameraPermission()
+                // In Simulator and on devices without DataScanner go straight to Photos.
+                if !Task.isCancelled, cameraState == .unsupported, !openedPhotosAutomatically, !finished {
+                    openedPhotosAutomatically = true
+                    showingLibrary = true
+                }
+            }
             .onChange(of: scenePhase) { phase in
                 if phase == .active { refreshCameraState() }
             }

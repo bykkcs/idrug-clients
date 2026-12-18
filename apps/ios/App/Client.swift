@@ -304,9 +304,9 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         guard status == .connected,
               let session = manager?.connection as? NETunnelProviderSession else { return (nil, "нет активной сессии") }
         return await withCheckedContinuation { continuation in
-            let state = OSAllocatedUnfairLock(uncheckedState: (done: false, timer: nil as DispatchWorkItem?))
+            let state = OSAllocatedUnfairLock(initialState: (done: false, timer: nil as Task<Void, Never>?))
             let finish: @Sendable (Data?, String) -> Void = { value, reason in
-                let (shouldResume, timer) = state.withLock { s -> (Bool, DispatchWorkItem?) in
+                let (shouldResume, timer) = state.withLock { s -> (Bool, Task<Void, Never>?) in
                     guard !s.done else { return (false, nil) }
                     s.done = true
                     let work = s.timer
@@ -316,11 +316,16 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
                 timer?.cancel()
                 if shouldResume { continuation.resume(returning: (value, reason)) }
             }
-            let work = DispatchWorkItem { finish(nil, "тайм-аут") }
-            state.withLock { s in
-                if !s.done { s.timer = work }
+            let work = Task {
+                do { try await Task.sleep(for: .milliseconds(timeoutMs)) } catch { return }
+                finish(nil, "тайм-аут")
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: work)
+            let alreadyDone = state.withLock { s -> Bool in
+                if s.done { return true }
+                s.timer = work
+                return false
+            }
+            if alreadyDone { work.cancel() }
             do {
                 try session.sendProviderMessage(payload) { data in
                     finish(data, data == nil ? "ответ nil" : "пустой ответ")

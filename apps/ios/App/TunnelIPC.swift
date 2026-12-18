@@ -27,7 +27,7 @@ enum TunnelIPC {
     private struct RequestState {
         var done = false
         var buffer = Data()
-        var timeout: DispatchWorkItem?
+        var timeout: Task<Void, Never>?
         var continuation: CheckedContinuation<Data?, Never>?
     }
 
@@ -42,7 +42,7 @@ enum TunnelIPC {
         let state = OSAllocatedUnfairLock(uncheckedState: RequestState())
 
         let finish: @Sendable (Data?) -> Void = { result in
-            let (shouldClose, timer, cont) = state.withLock { s -> (Bool, DispatchWorkItem?, CheckedContinuation<Data?, Never>?) in
+            let (shouldClose, timer, cont) = state.withLock { s -> (Bool, Task<Void, Never>?, CheckedContinuation<Data?, Never>?) in
                 guard !s.done else { return (false, nil, nil) }
                 s.done = true
                 s.buffer = Data()
@@ -62,7 +62,10 @@ enum TunnelIPC {
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let timer = DispatchWorkItem { finish(nil) }
+                let timer = Task {
+                    do { try await Task.sleep(for: .milliseconds(timeoutMs)) } catch { return }
+                    finish(nil)
+                }
                 let attached = state.withLock { s -> Bool in
                     guard !s.done else { return false }
                     s.continuation = continuation
@@ -70,10 +73,10 @@ enum TunnelIPC {
                     return true
                 }
                 guard attached else {
+                    timer.cancel()
                     continuation.resume(returning: nil)
                     return
                 }
-                queue.asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: timer)
 
                 @Sendable func receiveMore() {
                     conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { chunk, _, isComplete, error in

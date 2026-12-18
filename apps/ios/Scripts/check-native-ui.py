@@ -28,9 +28,11 @@ for name, patterns in {
     "Account.swift": ['"tab.support"', '"profile.settings"', "SettingsScreen(client: client)", "LinkedAccounts(client: client)"],
     "TunnelLogView.swift": [".task(id: refreshKey)", '"memory.app"', '"memory.app.timestamp"', '"memory.tunnel"'],
     "LinkedAccounts.swift": ["Привязать Telegram", "Привязать Google"],
+    "SubscriptionCard.swift": ["DisclosureGroup(isExpanded:", '"subscription.refresh"', '"subscription.notice"', "RemoveLibraryButton(client: client)"],
+    "SiteSettings.swift": ['"website.managed"', '"website.mode"', 'Text("Smart iDrug")', 'Text("Direct")'],
     "SubscriptionImporter.swift": ["LiveQRScannerSheet", ".fileImporter(", "UIPasteboard.general", "client.install(input,"],
     "Locations.swift": ['"import.clipboard"', '"import.qr"', '"import.file"', "connectionHero(reader)", "LocationSection.catalogue(", '"locations.section.',
-                        "connectionButtonStyle(connected: connected)", '"vpn.search.stop"', 'if client.canStopSession { return "stop.fill" }', "dynamicTypeSize.isAccessibilitySize", '"import.add"', '"locations.menu"', '"subscription.refresh"', "ToolbarItem(placement: .topBarTrailing)", ".lineLimit(2, reservesSpace: true)"],
+                        "connectionButtonStyle(connected: connected)", '"vpn.search.stop"', 'if client.canStopSession { return "stop.fill" }', "dynamicTypeSize.isAccessibilitySize", '"import.add"', '"locations.menu"', "SubscriptionCard(client: client)", "ToolbarItem(placement: .topBarTrailing)", ".lineLimit(2, reservesSpace: true)"],
 }.items():
     for pattern in patterns:
         if pattern not in sources.get(name, ""):
@@ -39,7 +41,7 @@ for name, patterns in {
 for name, patterns in {
     "iDrugApp.swift": ["SectionTab.settings", "withSupport(", "GlobalSupportButton"],
     "SubscriptionImporter.swift": ["ProfileTextInput", "NavigationStack", "import.submit"],
-    "Locations.swift": ["LocationFilter", 'Picker("Фильтр"', 'Text("Все")', 'Text("Smart")',
+    "Locations.swift": ["SubscriptionDetails(", "LocationFilter", 'Picker("Фильтр"', 'Text("Все")', 'Text("Smart")',
                         ".safeAreaInset(edge: .bottom", ".refreshable", "import.manual", 'Text("Выбрано ·', 'Label(connectedHere ?'],
     "SettingsScreen.swift": ["locationsGrid", "RemoveLibraryButton("],
 }.items():

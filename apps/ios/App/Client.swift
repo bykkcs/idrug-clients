@@ -145,13 +145,6 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     private var configuredServerID: String?
     private var statusWait: (untilInactive: Bool, timeout: Task<Void, Never>)?
 
-    private nonisolated static func coreLastError() -> String {
-        var buf = [UInt8](repeating: 0, count: 1024)
-        let n = buf.withUnsafeMutableBytes { DrugLastError($0.baseAddress, Int32($0.count)) }
-        guard n > 0 else { return "" }
-        return String(decoding: buf.prefix(Int(n)), as: UTF8.self)
-    }
-
     func record(_ event: String) {
         log.journal = Array((log.journal + [Date().formatted(date: .numeric, time: .standard) + "  " + event]).suffix(120))
         UserDefaults.standard.set(log.journal, forKey: "vpn.events")
@@ -431,7 +424,9 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         #else
         vpnLoaded && vpnIssue == nil && inactive && !busy && !loginActive && !vpnBusy && restoreTask == nil &&
             Date().timeIntervalSince(geoDate ?? .distantPast) >= 86400 &&
-            (library.official || library.resourceArchive == nil) && library.servers.contains(where: \.isSmart)
+            ((library.official || library.resourceArchive == nil) && library.servers.contains(where: \.isSmart)
+                || (!library.usesIDrugRules && !UserDefaults.standard.bool(forKey: "globalSites")
+                    && current?.supportsLocalSmart == true))
         #endif
     }
 
@@ -1045,104 +1040,27 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
             throw VPNCommandError(message: String(localized: "Проверьте адрес DNS во вкладке «Маршруты»."))
         }
         let archive = library.resourceArchive
-        let routing = SitePolicy.preferences
-        let useGeo = current.isSmart && (library.official || archive == nil)
-        record("\(current.isSmart ? "Подготовка Smart" : "Подготовка Direct") · \(current.name) (\(current.kind))")
+        let managed = library.usesIDrugRules
+        let preferences = SitePolicy.preferences
+        record("Подготовка профиля · \(current.kind)")
         lastLoggedMemory = .distantPast
-        let (prepared, updated, stats, fallbackNote) = try await ProfileWork.shared.perform { () throws -> (Data, Bool, String, String?) in
-            if current.wire {
-                let payload = try current.preparedConfig(dns: dns, archive: archive, policy: routing)
-                let compressed = try (payload as NSData).compressed(using: .lzfse) as Data
-                return (compressed, false, "cfg=\(payload.count / 1024)КиБ · lzfse=\(compressed.count / 1024)КиБ", nil)
-            }
-            if !current.isSmart {
-                let jsonPayload = try current.preparedConfig(dns: dns, archive: archive, policy: routing)
-                guard let jsonLen = Int32(exactly: jsonPayload.count) else { throw SubscriptionError.tooLarge }
-                var pbLen: Int32 = 0
-                let ptr: UnsafeMutableRawPointer? = jsonPayload.withUnsafeBytes { rawPtr in
-                    DrugCompile(rawPtr.baseAddress, jsonLen, &pbLen)
-                }
-                guard let ptr, pbLen > 0 else {
-                    let detail = Self.coreLastError()
-                    let message = detail.isEmpty
-                        ? "Не удалось собрать профиль VPN."
-                        : "Ошибка сборки профиля: \(detail)"
-                    throw ApiError.networkError(message)
-                }
-                let binary = Data(bytesNoCopy: ptr, count: Int(pbLen), deallocator: .free)
-                let compressed = try (binary as NSData).compressed(using: .lzfse) as Data
-                return (compressed, false, "pb=\(binary.count / 1024)КиБ · lzfse=\(compressed.count / 1024)КиБ", nil)
-            }
-
-            let cfgData = try current.compactConfig(dns: dns, policy: routing)
-            func compile(_ resData: Data) throws -> Data {
-                guard let cfgLen = Int32(exactly: cfgData.count),
-                      let resLen = Int32(exactly: resData.count) else { throw SubscriptionError.tooLarge }
-                var count: Int32 = 0
-                let ptr: UnsafeMutableRawPointer? = cfgData.withUnsafeBytes { cfgPtr in
-                    resData.withUnsafeBytes { resPtr in
-                        DrugCompilePackage(cfgPtr.baseAddress, cfgLen, resPtr.baseAddress, resLen, &count)
-                    }
-                }
-                guard let ptr, count > 0 else {
-                    let detail = Self.coreLastError()
-                    let message = detail.isEmpty
-                        ? "Не удалось собрать Smart. Обновите подписку."
-                        : "Ошибка сборки Smart: \(detail)"
-                    throw ApiError.networkError(message)
-                }
-                return Data(bytesNoCopy: ptr, count: Int(count), deallocator: .free)
-            }
-
-            func prepare(api: SmartGeo.Asset?) throws -> (Data, String) {
-                let inputs = SmartGeo.Inputs(archive: archive, api: api)
-                // A failed cache read, ABI check or native validation always gets a fresh compile.
-                let binary: Data
-                let source: String
-                if let geo = inputs.cachedGeo(Vault.readDocument("compiled-geo")),
-                   let reused = try? compile(geo) {
-                    binary = reused
-                    source = "геобаза из кэша"
-                } else {
-                    binary = try compile(inputs.resources())
-                    if let entry = inputs.makeEntry(package: binary, config: cfgData) {
-                        try? Vault.saveDocument("compiled-geo", entry)
-                    }
-                    source = "геобаза собрана"
-                }
-                let compressed = try (binary as NSData).compressed(using: .lzfse) as Data
-                let info = "\(source) · cfg=\(cfgData.count / 1024)КиБ · pkg=\(binary.count / 1024)КиБ · lzfse=\(compressed.count / 1024)КиБ"
-                return (compressed, info)
-            }
-            var note: String?
-            if useGeo, let api = SmartGeo.cached() {
-                do {
-                    let (result, info) = try prepare(api: api)
-                    return (result, true, info, nil)
-                } catch {
-                    note = error.localizedDescription
-                }
-            }
-            let (result, info) = try prepare(api: nil)
-            return (result, false, info, note)
+        let result = try await ProfileWork.shared.perform {
+            try ProfileCompiler.prepare(current, dns: dns, archive: archive, preferences: preferences, managed: managed)
         }
+        let prepared = result.payload
         captureFootprint(.prepared)
-        if let fallbackNote {
+        if let fallbackNote = result.fallbackNote {
             record("Smart API кэш пропущен: \(fallbackNote)")
         }
-        if current.isSmart {
-            record("Smart · \(updated ? "API" : "база") · \(stats)")
-        } else {
-            record("Direct · \(stats)")
-        }
+        record(result.summary)
         sync()
         guard inactive, current.id == library.selected else { return }
 
-        let snapshot = current.isSmart ? SmartSnapshot.identifier(prepared) : nil
+        let snapshot = result.smart ? SmartSnapshot.identifier(prepared) : nil
         let m = manager ?? NETunnelProviderManager()
         let p = (m.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         p.providerBundleIdentifier = provider
-        p.serverAddress = current.isSmart ? "iDrug Smart" : current.title
+        p.serverAddress = result.smart ? "iDrug Smart" : current.title
         p.disconnectOnSleep = false
         p.includeAllNetworks = killSwitch
         p.excludeLocalNetworks = true
@@ -1387,6 +1305,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     }
 
     func edit(_ change: (inout LibraryState) -> Void) {
+        guard !library.isSubscription, !locationRemovalBlocked else { return }
         var next = library
         change(&next)
         do { try commit(next) }
@@ -1429,8 +1348,9 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         let url = input.url
         let data: Data
         var usage: Usage?
+        var notice: String?
         if let url {
-            (data, usage) = try await ApiClient.shared.fetchSubscriptionBytes(url: url, partnerHWID: partnerHWID)
+            (data, usage, notice) = try await ApiClient.shared.fetchSubscriptionBytes(url: url, partnerHWID: partnerHWID)
         } else {
             data = Data(input.text.utf8)
         }
@@ -1451,7 +1371,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         var next = library
         next.removedLocally = nil
         let refreshSameSource = (official && next.official) || (url != nil && next.source == url)
-        let replacing = official || next.official || refreshSameSource
+        let replacing = next.replacesList(with: url, account: official)
         if replacing {
             next.servers = []
         }
@@ -1473,6 +1393,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
             next.servers.append(item)
         }
         next.usage = usage
+        next.subscriptionNotice = notice
         next.partnerHWID = partnerHWID
         next.source = url
         next.official = official

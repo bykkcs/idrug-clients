@@ -61,15 +61,11 @@ struct ConnectionScreen: View {
     @State private var latency = [String: Int]()
     @State private var latencyTask: Task<Void, Never>?
 
-    private struct IdleContext: Equatable {
-        let generation: UUID?
-    }
-
-    private var idleContext: IdleContext? {
+    private var idleContext: LibraryState.Revision? {
         guard phase == .active, tab == .connection, importSource == nil, !testing, query.isEmpty,
               inspectingServer == nil, !managingLocations, deletionID == nil,
               client.warning == nil, client.canMeasureIdle else { return nil }
-        return IdleContext(generation: client.library.generation)
+        return client.library.revision
     }
 
     private var testing: Bool { latencyTask != nil }
@@ -143,12 +139,19 @@ struct ConnectionScreen: View {
         .sheet(item: $inspectingServer) { server in
             ServerInspectorSheet(server: server)
         }
-        .onChange(of: client.library.servers.map(\.id)) { ids in
+        .onChange(of: client.library.source) { _ in
+            managingLocations = false
+            inspectingServer = nil
+            deletionID = nil
+        }
+        .onChange(of: client.library.revision) { revision in
             latencyTask?.cancel()
             deletionID = nil
-            let existing = Set(ids)
-            latency = latency.filter { existing.contains($0.key) }
-            if ids.isEmpty {
+            if !latency.isEmpty {
+                let existing = Set(client.library.servers.lazy.map(\.id))
+                latency = latency.filter { existing.contains($0.key) }
+            }
+            if revision.count == 0 {
                 query = ""
                 managingLocations = false
             }
@@ -197,14 +200,12 @@ struct ConnectionScreen: View {
                         Label("Подписка закончилась", systemImage: "clock.badge.exclamationmark")
                             .font(.headline)
                         Button("Продлить в профиле") { tab = .account }
-                        if client.library.source != nil { SubscriptionRefreshButton(client: client) }
-                        RemoveLibraryButton(client: client)
+                        if !client.library.isSubscription { RemoveLibraryButton(client: client) }
                     }
                 } else if client.library.servers.isEmpty {
                     emptyLocationsSection
-                } else if client.library.source != nil {
-                    subscriptionSection
                 }
+                if client.library.isSubscription { SubscriptionCard(client: client) }
             }
             if !expired && !client.library.servers.isEmpty {
                 catalogue
@@ -303,7 +304,9 @@ struct ConnectionScreen: View {
                 .pickerStyle(.inline)
             }
             if client.library.servers.contains(where: \.favorite) {
-                Toggle("Только избранные", isOn: $favoritesOnly)
+                Toggle(isOn: $favoritesOnly) {
+                    Label("Только избранные", systemImage: favoritesOnly ? "star.fill" : "star")
+                }
             }
             Button {
                 if testing { latencyTask?.cancel() } else { measure(sections.flatMap(\.servers)) }
@@ -312,7 +315,7 @@ struct ConnectionScreen: View {
                       systemImage: testing ? "stop.circle" : "speedometer")
             }
             .disabled(!testing && !sections.contains { $0.servers.contains { !$0.wire } })
-            if !client.library.official {
+            if !client.library.isSubscription {
                 Button { managingLocations = true } label: {
                     Label("Импортированные локации", systemImage: "checklist")
                 }
@@ -470,7 +473,7 @@ struct ConnectionScreen: View {
         .padding(.top, compact ? 0 : 6)
     }
 
-    // MARK: - Empty State & Subscription Usage
+    // MARK: - Empty State
 
     private var emptyLocationsSection: some View {
         Section {
@@ -491,42 +494,6 @@ struct ConnectionScreen: View {
                 Label(issue, systemImage: "info.circle")
                     .fixedSize(horizontal: false, vertical: true)
             }
-        }
-    }
-
-    private func usageText(_ used: Int64, total: Int64?) -> String {
-        let transferred = Usage.displayBytes(used)
-        if let total {
-            return String(localized: "\(transferred) из \(Usage.displayBytes(total))")
-        }
-        return String(localized: "\(transferred) · без лимита")
-    }
-
-    private var subscriptionSection: some View {
-        let usage = client.library.usage
-        return Section {
-            NavigationLink {
-                SubscriptionDetails(client: client)
-            } label: {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(client.library.official ? String(localized: "Подписка iDrug") : String(localized: "Внешняя подписка"))
-                            .font(.body.weight(.medium))
-                        if client.busy { ProgressView() }
-                    }
-                    if let used = usage?.used {
-                        Text(usageText(used, total: usage?.total))
-                            .font(.footnote.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        if let total = usage?.total, total > 0 {
-                            ProgressView(value: Double(min(used, total)), total: Double(total))
-                                .tint(Color.drugLeaf)
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-            .accessibilityIdentifier("subscription.details")
         }
     }
 
@@ -706,28 +673,32 @@ struct ConnectionScreen: View {
         .accessibilityValue(connectedHere ? Text("Подключено") : Text(""))
         .disabled(!client.canSelectServer)
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button {
-                client.toggleFavorite(item.id)
-            } label: {
-                Label(item.favorite ? "Убрать" : "Избранное", systemImage: item.favorite ? "star.slash" : "star.fill")
+            if !client.library.isSubscription {
+                Button {
+                    client.toggleFavorite(item.id)
+                } label: {
+                    Label(item.favorite ? "Убрать" : "Избранное", systemImage: item.favorite ? "star.slash" : "star.fill")
+                }
+                .tint(.yellow)
             }
-            .tint(.yellow)
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) {
-                deletionID = item.id
-            } label: {
-                Label("Удалить", systemImage: "trash")
-            }
-            .disabled(client.locationRemovalBlocked)
+            if !client.library.isSubscription {
+                Button(role: .destructive) {
+                    deletionID = item.id
+                } label: {
+                    Label("Удалить", systemImage: "trash")
+                }
+                .disabled(client.locationRemovalBlocked)
 
-            Button {
-                measure([item])
-            } label: {
-                Label("Пинг", systemImage: "speedometer")
+                Button {
+                    measure([item])
+                } label: {
+                    Label("Пинг", systemImage: "speedometer")
+                }
+                .tint(.drugLeaf)
+                .disabled(testing || item.wire)
             }
-            .tint(.drugLeaf)
-            .disabled(testing || item.wire)
         }
         .contextMenu {
             serverMenuButtons(item)
@@ -748,20 +719,21 @@ struct ConnectionScreen: View {
         }
         .disabled(testing || item.wire)
 
-        Button {
-            inspectingServer = item
-        } label: {
-            Label("Параметры профиля", systemImage: "doc.text.magnifyingglass")
+        if !client.library.isSubscription {
+            Button {
+                guard !client.library.isSubscription else { return }
+                inspectingServer = item
+            } label: {
+                Label("Параметры профиля", systemImage: "doc.text.magnifyingglass")
+            }
+            Divider()
+            Button(role: .destructive) {
+                deletionID = item.id
+            } label: {
+                Label("Удалить локацию", systemImage: "trash")
+            }
+            .disabled(client.locationRemovalBlocked)
         }
-
-        Divider()
-
-        Button(role: .destructive) {
-            deletionID = item.id
-        } label: {
-            Label("Удалить локацию", systemImage: "trash")
-        }
-        .disabled(client.locationRemovalBlocked)
     }
 
     @ViewBuilder private func latencyBadge(_ ms: Int) -> some View {
@@ -773,151 +745,4 @@ struct ConnectionScreen: View {
             .accessibilityLabel(ms < 0 ? Text("Нет ответа TCP") : Text("Задержка \(ms.formatted()) мс"))
     }
 
-}
-
-private struct SubscriptionRefreshButton: View {
-    @ObservedObject var client: Client
-
-    var body: some View {
-        Button {
-            client.run { try await client.reload() }
-        } label: {
-            if client.busy {
-                ProgressView("Обновление…")
-            } else {
-                Label("Обновить подписку", systemImage: "arrow.clockwise")
-            }
-        }
-        .disabled(client.locationChangesBlocked || client.library.source == nil)
-        .accessibilityIdentifier("subscription.refresh")
-    }
-}
-
-private struct SubscriptionDetails: View {
-    @Environment(\.dismiss) private var dismiss
-    @ObservedObject var client: Client
-
-    var body: some View {
-        Form {
-            Section {
-                LabeledContent("Локации", value: client.library.servers.count.formatted())
-                if let date = client.library.usage?.until {
-                    LabeledContent("Действует до", value: date.formatted(date: .abbreviated, time: .omitted))
-                } else if client.library.official, !client.expiry.isEmpty {
-                    LabeledContent("Действует до", value: subscriptionDate(client.expiry))
-                }
-                if let last = UserDefaults.standard.object(forKey: "lastRefresh") as? Date {
-                    LabeledContent("Обновлено", value: last.formatted(date: .abbreviated, time: .shortened))
-                }
-            }
-            Section {
-                SubscriptionRefreshButton(client: client)
-            } footer: {
-                if !client.inactive {
-                    Text("Для обновления подписки отключите VPN.")
-                }
-            }
-            Section {
-                RemoveLibraryButton(client: client)
-            }
-        }
-        .onChange(of: client.library.source) { if $0 == nil { dismiss() } }
-        .navigationTitle(client.library.official ? String(localized: "Подписка iDrug") : String(localized: "Внешняя подписка"))
-        .navigationBarTitleDisplayMode(.inline)
-    }
-}
-
-private struct ServerRemoval: ViewModifier {
-    let client: Client
-    let id: String
-    let title: String
-    @Binding var deletionID: String?
-
-    func body(content: Content) -> some View {
-        content.confirmationDialog(
-            "Удалить «\(title)»?",
-            isPresented: Binding(
-                get: { deletionID == id },
-                set: { if !$0 && deletionID == id { deletionID = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button("Удалить", role: .destructive) {
-                guard !client.locationRemovalBlocked, client.library.servers.contains(where: { $0.id == id }) else { return }
-                if client.library.servers.count == 1 {
-                    client.run { try await client.removeAllLocations() }
-                } else {
-                    client.edit { lib in
-                        lib.servers.removeAll { $0.id == id }
-                        if lib.selected == id { lib.selected = lib.servers.first?.id ?? "" }
-                    }
-                }
-            }
-            Button("Отмена", role: .cancel) {}
-        } message: {
-            if client.library.servers.count == 1 {
-                Text("Это последняя локация. Ссылка подписки и профиль VPN также будут удалены с iPhone.")
-            } else {
-                Text("Локация будет удалена с iPhone. При обновлении подписки она может вернуться.")
-            }
-        }
-    }
-}
-
-private func subscriptionDate(_ raw: String) -> String {
-    let prefix = String(raw.prefix(10))
-    let format = Date.ISO8601FormatStyle().year().month().day()
-    guard let date = try? format.parse(prefix) else { return prefix }
-    var display = Date.FormatStyle.dateTime.day().month(.abbreviated).year()
-    display.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
-    return date.formatted(display)
-}
-
-extension Root {
-    func formatISODate(_ raw: String) -> String { subscriptionDate(raw) }
-}
-
-struct ServerInspectorSheet: View {
-    let server: Server
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            ServerDetails(server: server)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Готово") { dismiss() }
-                    }
-                }
-        }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-    }
-}
-
-private struct ServerDetails: View {
-    let server: Server
-
-    var body: some View {
-        List {
-            Section("Основное") {
-                LabeledContent("Название", value: server.title)
-                LabeledContent("Протокол", value: server.family)
-                if let transport = server.transport {
-                    LabeledContent("Транспорт", value: transport)
-                }
-                LabeledContent("Раздел", value: server.locationKind.inSmartSection ? "Smart" : String(localized: "Обычные"))
-                LabeledContent("Режим", value: server.isSmart ? String(localized: "Smart-маршрутизация") : String(localized: "Прямой туннель"))
-                LabeledContent("Размер профиля", value: String(localized: "\(max(1, server.configSize / 1024).formatted()) КиБ"))
-            }
-            Section {
-                Text("Секретные ключи, UUID и пароли скрыты из предпросмотра для безопасности.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .privacySensitive()
-        .navigationTitle("Параметры профиля")
-        .navigationBarTitleDisplayMode(.inline)
-    }
 }

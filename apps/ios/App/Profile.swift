@@ -85,6 +85,14 @@ struct LibraryChoices: Codable, Equatable {
 }
 
 struct LibraryState: Codable, Equatable {
+    struct Revision: Equatable {
+        let generation: UUID?
+        let count: Int
+    }
+
+    // Full library commits replace generation. A count also covers legacy
+    // libraries that did not have a generation before their first change.
+    var revision: Revision { Revision(generation: generation, count: servers.count) }
     var generation: UUID?
     var servers = [Server]()
     var selected = ""
@@ -92,6 +100,17 @@ struct LibraryState: Codable, Equatable {
     var official = false
     var partnerHWID: Bool?
     var usage: Usage?
+    var subscriptionNotice: String?
+
+    // Links and account subscriptions are refreshed as one provider-owned list.
+    var isSubscription: Bool { source != nil || official }
+    var usesIDrugRules: Bool { official || source.map(SubscriptionIdentity.trusted) == true }
+
+    // One encrypted library has one subscription URL and one routing archive.
+    // Never mix remote locations with individually editable manual entries.
+    func replacesList(with url: URL?, account: Bool = false) -> Bool {
+        !servers.isEmpty && (isSubscription || url != nil || account)
+    }
     var removedLocally: Bool?
     var resourceArchive: ResourceArchive?
 
@@ -151,7 +170,7 @@ struct LibraryState: Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case generation, servers, selected, source, official, partnerHWID, usage, removedLocally, resourceArchive
+        case generation, servers, selected, source, official, partnerHWID, usage, subscriptionNotice, removedLocally, resourceArchive
     }
 
     init(from decoder: Decoder) throws {
@@ -163,6 +182,7 @@ struct LibraryState: Codable, Equatable {
         official = try c.decodeIfPresent(Bool.self, forKey: .official) ?? false
         partnerHWID = try c.decodeIfPresent(Bool.self, forKey: .partnerHWID)
         usage = try c.decodeIfPresent(Usage.self, forKey: .usage)
+        subscriptionNotice = try c.decodeIfPresent(String.self, forKey: .subscriptionNotice)
         removedLocally = try c.decodeIfPresent(Bool.self, forKey: .removedLocally)
         resourceArchive = try c.decodeIfPresent(ResourceArchive.self, forKey: .resourceArchive)
         if resourceArchive == nil {
@@ -312,6 +332,9 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
     var config: Data { get throws { try storedConfig.unpack() } }
     var favorite = false
     var isSmart = false
+    // Older encrypted libraries do not have this marker. Inspect just the selected
+    // configuration on ProfileWork if the user opts in to local Smart.
+    let supportsLocalSmart: Bool?
     let locationKind: LocationKind
 
     var family: String {
@@ -329,18 +352,19 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
     var wire: Bool { kind == "AmneziaWG" || kind == "WireGuard" }
 
     init(id: String, name: String, kind: String, config: Data, favorite: Bool = false, isSmart: Bool = false,
-         locationKind: LocationKind? = nil) {
+         locationKind: LocationKind? = nil, supportsLocalSmart: Bool? = nil) {
         self.id = id
         self.name = name
         self.kind = kind
         storedConfig = StoredConfiguration(config)
         self.favorite = favorite
         self.isSmart = isSmart
+        self.supportsLocalSmart = supportsLocalSmart
         self.locationKind = locationKind ?? .classify(name: name)
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, favorite, isSmart, locationKind
+        case id, name, kind, favorite, isSmart, locationKind, supportsLocalSmart
         case storedConfig = "config"
     }
 
@@ -351,6 +375,7 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
         kind = try c.decode(String.self, forKey: .kind)
         storedConfig = try c.decode(StoredConfiguration.self, forKey: .storedConfig)
         favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
+        supportsLocalSmart = try c.decodeIfPresent(Bool.self, forKey: .supportsLocalSmart)
         if c.contains(.locationKind) {
             let raw = try? c.decode(String.self, forKey: .locationKind)
             locationKind = raw.flatMap(LocationKind.init(rawValue:)) ?? .standard
@@ -363,6 +388,15 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
             let lower = name.lowercased()
             isSmart = ["🧠", "smart", "смарт", "лучший для вас", "автовыбор"].contains { lower.contains($0) }
         }
+    }
+
+    func canUseLocalSmart() -> Bool {
+        guard !wire else { return false }
+        if let supportsLocalSmart { return supportsLocalSmart }
+        guard let data = try? config, let doc = (try? JSONSerialization.jsonObject(with: data)) as? ObjectMap else {
+            return false
+        }
+        return Self.supportsLocalSmart(doc)
     }
 
     static func parse(_ data: Data) throws -> ([Server], Int) {
@@ -614,7 +648,8 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
             kind: kind.uppercased() + " · " + net,
             config: encoded,
             isSmart: smartDetected,
-            locationKind: .classify(name: profile.summary.name, source: src)
+            locationKind: .classify(name: profile.summary.name, source: src),
+            supportsLocalSmart: Self.supportsLocalSmart(doc)
         )
     }
 

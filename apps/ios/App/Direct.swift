@@ -108,12 +108,25 @@ enum SmartGeo {
         try encoded.write(to: file, options: .atomic)
     }
 
+    private static func mappedAsset() -> Data? {
+        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              (1...cacheLimit).contains(size),
+              let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+              data.count == size else { return nil }
+        return data
+    }
+
+    /// The compiler can reuse an authenticated geo entry before allocating
+    /// the JSON payload in the plist. Always hash the full, actual file.
+    static func cachedInputs(archive: ResourceArchive?) -> Inputs? {
+        if let data = mappedAsset() { return Inputs(archive: archive, mappedAPI: data) }
+        guard !FileManager.default.fileExists(atPath: file.path), let asset = cached() else { return nil }
+        return Inputs(archive: archive, api: asset)
+    }
+
     static func cached() -> Asset? {
         if FileManager.default.fileExists(atPath: file.path) {
-            guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                  (1...cacheLimit).contains(size),
-                  let data = try? Data(contentsOf: file, options: .mappedIfSafe),
-                  data.count <= cacheLimit else { return nil }
+            guard let data = mappedAsset() else { return nil }
             return try? Asset.read(data)
         }
         let legacy = directory.appendingPathComponent("SmartGeo-v2.json")
@@ -131,24 +144,39 @@ enum SmartGeo {
     /// The config (including credentials, DNS and per-site overrides) is always rebuilt.
     struct Inputs {
         let archive: ResourceArchive?
-        let api: Asset?
+        private let api: Asset?
+        private let mappedAPI: Data?
         let key: Data
         private static let geoMagic = Data("iDrugGeo2".utf8)
 
         init(archive: ResourceArchive?, api: Asset?, bundleDigest: Data = Server.bundledDigest) {
             self.archive = archive
             self.api = api
+            mappedAPI = nil
+            key = Self.cacheKey(archive: archive, bundle: bundleDigest, source: api?.digest ?? Data())
+        }
+
+        init(archive: ResourceArchive?, mappedAPI: Data, bundleDigest: Data = Server.bundledDigest) {
+            self.archive = archive
+            api = nil
+            self.mappedAPI = mappedAPI
+            let source = Data("plist-v3".utf8) + Data(SHA256.hash(data: mappedAPI))
+            key = Self.cacheKey(archive: archive, bundle: bundleDigest, source: source)
+        }
+
+        private static func cacheKey(archive: ResourceArchive?, bundle: Data, source: Data) -> Data {
             var hash = SHA256()
             hash.update(data: Self.geoMagic)
-            hash.update(data: bundleDigest)
+            hash.update(data: bundle)
             hash.update(data: Data(SHA256.hash(data: archive?.bytes ?? Data())))
-            hash.update(data: api?.digest ?? Data())
-            key = Data(hash.finalize())
+            hash.update(data: source)
+            return Data(hash.finalize())
         }
 
         func resources() throws -> Data {
             // A newer layer replaces whole groups, never individual rows.
-            guard let api else {
+            let checked = try mappedAPI.map { try Asset.read($0) }
+            guard let api = checked ?? api else {
                 if let archive, archive.groups.covers(Server.bundledGroups) { return try archive.json() }
                 if archive == nil, let bytes = Server.bundledBytes() { return bytes }
                 return try Server.compactResources(archive?.table() ?? [:])
@@ -219,6 +247,28 @@ extension Server {
             r["domain"] != nil || r["ip"] != nil
         }
         return hasSplitConditions
+    }
+
+    // Server.xray reduces a plain subscription link to one outbound. Never
+    // infer that the provider's routing can be replaced from a display name.
+    static func supportsLocalSmart(_ doc: ObjectMap) -> Bool {
+        guard doc["dns"] == nil, doc["fakedns"] == nil,
+              doc["observatory"] == nil, doc["burstObservatory"] == nil,
+              let outs = doc["outbounds"] as? [ObjectMap], outs.count == 1,
+              let proxy = outs.first, proxy["proxySettings"] == nil,
+              let kind = proxy["protocol"] as? String,
+              ["vless", "vmess", "trojan", "shadowsocks", "socks", "http",
+               "hysteria", "hysteria2", "tuic"].contains(kind) else { return false }
+        let stream = proxy["streamSettings"] as? ObjectMap
+        let socket = stream?["sockopt"] as? ObjectMap
+        guard socket?["dialerProxy"] == nil else { return false }
+        if let value = doc["routing"] {
+            guard let routing = value as? ObjectMap,
+                  routing["rules"] == nil || (routing["rules"] as? [Any])?.isEmpty == true,
+                  routing["balancers"] == nil || (routing["balancers"] as? [Any])?.isEmpty == true
+            else { return false }
+        }
+        return true
     }
 
     static func clampMobileObservatory(_ doc: inout ObjectMap) {
@@ -416,7 +466,10 @@ extension Server {
         var routing = doc["routing"] as? ObjectMap ?? [:]
         var rules = routing["rules"] as? [ObjectMap] ?? []
 
-        try policy.apply(to: &rules, outbounds: &outs)
+        // Check the actual configuration again even if a saved capability is stale.
+        let localSmart = policy.smart && !policy.global && Self.supportsLocalSmart(doc)
+        if localSmart { routing["domainStrategy"] = "IPIfNonMatch" }
+        try policy.apply(to: &rules, outbounds: &outs, localSmart: localSmart)
 
         let prefs = UserDefaults.standard
         let enableSniffer = prefs.object(forKey: "ruleSniffer") as? Bool ?? true
@@ -590,15 +643,37 @@ extension Server {
 }
 
 struct SitePolicy: Sendable {
+    // The shared importer already has a two-mode WebsiteMode in Models.swift.
+    enum WebsiteMode: String, CaseIterable, Sendable {
+        case profile, smart, direct
+
+        static func resolve(managed: Bool, eligible: Bool, global: Bool) -> Self {
+            guard !managed, eligible else { return .profile }
+            return global ? .direct : .smart
+        }
+    }
+
     var global = false
     var direct = ""
     var proxy = ""
+    var smart = false
 
     static var preferences: Self {
         let d = UserDefaults.standard
-        return Self(global: d.bool(forKey: "globalSites"),
+        let global = d.bool(forKey: "globalSites")
+        return Self(global: global,
                     direct: d.string(forKey: "directSites") ?? "",
                     proxy: d.string(forKey: "proxySites") ?? "")
+    }
+
+    // Resolve again when preparing the selected server. A saved choice for a
+    // custom link must never replace routing from iDrug or a full profile.
+    func resolved(for server: Server, managed: Bool) -> Self {
+        switch WebsiteMode.resolve(managed: managed, eligible: !managed && server.canUseLocalSmart(), global: global) {
+        case .profile: return Self()
+        case .direct: return Self(global: true)
+        case .smart: return Self(direct: direct, proxy: proxy, smart: true)
+        }
     }
 
     static func domains(_ text: String) throws -> [String] {
@@ -617,10 +692,10 @@ struct SitePolicy: Sendable {
         return names.sorted().map { "domain:" + $0 }
     }
 
-    func apply(to rules: inout [ObjectMap], outbounds: inout [ObjectMap]) throws {
+    func apply(to rules: inout [ObjectMap], outbounds: inout [ObjectMap], localSmart: Bool = false) throws {
         let bypass = global ? [] : try Self.domains(direct)
         let forced = global ? [] : try Self.domains(proxy)
-        guard global || !bypass.isEmpty || !forced.isEmpty else { return }
+        guard global || localSmart || !bypass.isEmpty || !forced.isEmpty else { return }
         let reserved = ["freedom", "blackhole", "dns", "loopback"]
         guard let index = outbounds.firstIndex(where: { !reserved.contains($0["protocol"] as? String ?? "") })
         else { throw SubscriptionError.unsupported }
@@ -630,11 +705,12 @@ struct SitePolicy: Sendable {
             while used.contains(tag) { tag += "-" }
             return tag
         }
-        var target: ObjectMap
+        let target: ObjectMap
         if let balancer = rules.last(where: { $0["network"] as? String == "tcp,udp" && $0["domain"] == nil && $0["ip"] == nil })?["balancerTag"] as? String {
             target = ["balancerTag": balancer]
         } else {
-            let tag = outbounds[index]["tag"] as? String ?? fresh("idrug-vpn")
+            let existing = outbounds[index]["tag"] as? String
+            let tag = (localSmart && existing?.isEmpty == true ? nil : existing) ?? fresh("idrug-vpn")
             outbounds[index]["tag"] = tag
             target = ["outboundTag": tag]
         }
@@ -653,16 +729,41 @@ struct SitePolicy: Sendable {
             fallback["network"] = "tcp,udp"
             rules.append(fallback)
         }
-        if !bypass.isEmpty {
+        if !bypass.isEmpty || localSmart {
             let tag = fresh("idrug-local")
             outbounds.append(["protocol": "freedom", "tag": tag])
-            rules.insert(["type": "field", "domain": bypass, "outboundTag": tag, "inboundTag": ["packet"]], at: 0)
+            if !bypass.isEmpty {
+                rules.insert(["type": "field", "domain": bypass, "outboundTag": tag, "inboundTag": ["packet"]], at: 0)
+            }
+            if localSmart {
+                guard let vpn = target["outboundTag"] as? String else { throw SubscriptionError.unsupported }
+                // Domain and IP matchers must be separate Xray rules (fields
+                // in one rule are ANDed). Unknown destinations stay on VPN.
+                rules.append(contentsOf: [
+                    ["type": "field", "domain": ["geosite:ru-proxy"], "outboundTag": vpn],
+                    ["type": "field", "ip": ["geoip:ru-proxy"], "outboundTag": vpn],
+                    ["type": "field", "domain": ["geosite:ru-direct", "geosite:private", "domain:ru", "domain:xn--p1ai"], "outboundTag": tag],
+                    ["type": "field", "ip": ["geoip:ru-direct", "geoip:private"], "outboundTag": tag],
+                    ["type": "field", "network": "tcp,udp", "outboundTag": vpn]
+                ] as [ObjectMap])
+            }
         }
         if !forced.isEmpty {
-            target["type"] = "field"
-            target["domain"] = forced
-            target["inboundTag"] = ["packet"]
-            rules.insert(target, at: 0)
+            var priority = target
+            priority["type"] = "field"
+            priority["domain"] = forced
+            priority["inboundTag"] = ["packet"]
+            rules.insert(priority, at: 0)
+        }
+        if localSmart {
+            // Even a resolver in a direct IP group must go through the selected
+            // VPN. Keep the existing system resolver choice and do not add one.
+            var dns = target
+            dns["type"] = "field"
+            dns["inboundTag"] = ["packet"]
+            dns["network"] = "tcp,udp"
+            dns["port"] = "53"
+            rules.insert(dns, at: 0)
         }
     }
 }

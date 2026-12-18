@@ -3,7 +3,6 @@ import SwiftUI
 
 struct RoutingView: View {
     @ObservedObject var client: Client
-    @AppStorage("globalSites") private var globalSites = false
     @AppStorage("dns") private var dns = "1.1.1.1"
     @AppStorage("killSwitch") private var killSwitch = false
     @AppStorage("ruleSniffer") private var ruleSniffer = true
@@ -12,18 +11,8 @@ struct RoutingView: View {
 
     var body: some View {
         Form {
+            SiteSettings(client: client)
             Section {
-                Picker("Режим сайтов", selection: $globalSites) {
-                    Text("По профилю").tag(false)
-                    Text("Всё через VPN").tag(true)
-                }
-                .pickerStyle(.menu)
-                .adaptiveSelectionHaptic(trigger: globalSites)
-
-                if !globalSites {
-                    NavigationLink("Правила доменов") { DomainRulesView() }
-                }
-
                 NavigationLink {
                     DNSSelection(dns: $dns)
                 } label: {
@@ -33,15 +22,8 @@ struct RoutingView: View {
                     }
                 }
             } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    if globalSites {
-                        Text("Весь трафик идёт через VPN, прямые правила профиля отключаются (балансировка сохраняется).")
-                    } else {
-                        Text("Используются Smart-правила выбранного профиля и ваши пользовательские домены с приоритетом.")
-                    }
-                    if client.vpnLoaded && !client.inactive {
-                        Label("Изменения маршрутизации и DNS вступят в силу при следующем подключении.", systemImage: "info.circle.fill")
-                    }
+                if client.vpnLoaded && !client.inactive {
+                    Label("Изменения маршрутизации и DNS вступят в силу при следующем подключении.", systemImage: "info.circle.fill")
                 }
             }
             systemRulesSection
@@ -204,7 +186,7 @@ private enum RulesEditorMode: Int, CaseIterable, Identifiable {
     }
 }
 
-private struct DomainRulesView: View {
+struct DomainRulesView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("directSites") private var directSites = ""
     @AppStorage("proxySites") private var proxySites = ""

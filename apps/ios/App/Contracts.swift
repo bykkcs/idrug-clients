@@ -58,7 +58,12 @@ struct Usage: Codable, Sendable, Equatable {
         let sum = (values["upload"] ?? 0).addingReportingOverflow(values["download"] ?? 0)
         used = sum.overflow || (values["upload"] == nil && values["download"] == nil) ? nil : sum.partialValue
         total = values["total"].flatMap { $0 > 0 ? $0 : nil }
-        until = values["expire"].flatMap { $0 > 0 ? Date(timeIntervalSince1970:Double($0)) : nil }
+        until = values["expire"].flatMap { timestamp in
+            guard timestamp > 0 else { return nil }
+            let seconds = timestamp > 32_000_000_000 ? Double(timestamp) / 1000 : Double(timestamp)
+            guard seconds < 253_402_300_800 else { return nil }
+            return Date(timeIntervalSince1970: seconds)
+        }
     }
 
     nonisolated static func formatBytes<T: BinaryInteger>(_ value: T) -> String {
@@ -168,6 +173,34 @@ struct SubscriptionInput: Sendable {
     }
 
     var external: Bool { url.map { !SubscriptionIdentity.trusted($0) } ?? false }
+}
+
+/// Plain text from the provider's announce and profile-description headers.
+enum SubscriptionNotice {
+    static func text(announce: String?, description: String?) -> String? {
+        let first = announce.flatMap(decode)
+        let second = description.flatMap(decode)
+        guard let first else { return second }
+        guard let second, second != first else { return first }
+        return first + "\n\n" + second
+    }
+
+    private static func decode(_ header: String) -> String? {
+        // Bound each untrusted header before allocating a decoded copy. A bad
+        // field must not hide a valid message from the other header.
+        guard header.utf8.count <= 8192 else { return nil }
+        var value = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.prefix(7).lowercased() == "base64:" {
+            guard let data = SubscriptionParser.decodeBase64(String(value.dropFirst(7))),
+                  let decoded = String(data: data, encoding: .utf8) else { return nil }
+            value = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !value.isEmpty, value.utf8.count <= 4096,
+              !value.unicodeScalars.contains(where: {
+                  $0.properties.generalCategory == .control && !$0.properties.isWhitespace
+              }) else { return nil }
+        return value
+    }
 }
 
 enum SubscriptionIdentity {

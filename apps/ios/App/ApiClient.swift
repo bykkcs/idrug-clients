@@ -194,7 +194,7 @@ public final class ApiClient {
         return request
     }
 
-    func fetchSubscriptionBytes(url: URL, partnerHWID: Bool) async throws -> (Data, Usage?) {
+    func fetchSubscriptionBytes(url: URL, partnerHWID: Bool) async throws -> (Data, Usage?, String?) {
         let request = try subscriptionRequest(url: url, partnerHWID: partnerHWID)
         let data: Data
         let response: URLResponse
@@ -211,7 +211,12 @@ public final class ApiClient {
         }
         guard (200...299).contains(http.statusCode) else { throw ApiError.serverError(http.statusCode) }
         guard !data.isEmpty else { throw ApiError.invalidResponse }
-        return (data, http.value(forHTTPHeaderField: "subscription-userinfo").map(Usage.init))
+        let usage = http.value(forHTTPHeaderField: "subscription-userinfo").map(Usage.init)
+        let notice = SubscriptionNotice.text(
+            announce: http.value(forHTTPHeaderField: "announce"),
+            description: http.value(forHTTPHeaderField: "profile-description")
+        )
+        return (data, usage, notice)
     }
 
     public func request(
@@ -431,28 +436,16 @@ public final class ApiClient {
         }
         if let currentCount { return (currentCount, false) }
         try Task.checkCancellation()
+        let downloads = try await downloadGeo()
+        let count = try await ProfileWork.shared.saveGeo(consume downloads, ipHash: ipHash, siteHash: siteHash)
+        return (count, true)
+    }
+
+    // End both child tasks before the index and binary plist are built.
+    nonisolated private static func downloadGeo() async throws -> GeoDownloads {
         async let ipDownload = geoAsset("geoip.dat", limit: 4 * 1024 * 1024)
         async let siteDownload = geoAsset("geosite.dat", limit: 4 * 1024 * 1024)
-        let (ip, site) = try await (ipDownload, siteDownload)
-        let count = try await ProfileWork.shared.perform {
-            try Task.checkCancellation()
-            try SmartGeo.verify(ip, digest: ipHash)
-            try SmartGeo.verify(site, digest: siteHash)
-            var size: Int32 = 0
-            let pointer = ip.withUnsafeBytes { a in
-                site.withUnsafeBytes { b in
-                    DrugGeoTables(a.baseAddress, Int32(a.count), b.baseAddress, Int32(b.count), &size)
-                }
-            }
-            guard let pointer, size > 0 else { throw SubscriptionError.invalid }
-            let decoded = Data(bytesNoCopy: pointer, count: Int(size), deallocator: .free)
-            try Task.checkCancellation()
-            let snapshot = try SmartGeo.Asset(ipHash: ipHash, siteHash: siteHash, json: decoded)
-            try Task.checkCancellation()
-            try SmartGeo.save(snapshot)
-            return snapshot.count
-        }
-        return (count, true)
+        return try await GeoDownloads(ip: ipDownload, site: siteDownload)
     }
 
     // MARK: - Support
@@ -505,5 +498,40 @@ public final class ApiClient {
         }
         guard let result = SupportPayload.ticket(reply), !result.messages.isEmpty else { return nil }
         return result
+    }
+}
+
+private struct GeoDownloads: Sendable {
+    let ip: Data
+    let site: Data
+}
+
+private extension ProfileWork {
+    // Keep conversion and cache replacement on the same actor without a suspension point.
+    func saveGeo(_ files: consuming GeoDownloads, ipHash: String, siteHash: String) throws -> Int {
+        // Only the native output needs to survive into indexing and serialization.
+        let decoded = try autoreleasepool { [files = consume files] in
+            try Task.checkCancellation()
+            try SmartGeo.verify(files.ip, digest: ipHash)
+            try SmartGeo.verify(files.site, digest: siteHash)
+            try Task.checkCancellation()
+            var size: Int32 = 0
+            let pointer = files.ip.withUnsafeBytes { a in
+                files.site.withUnsafeBytes { b in
+                    DrugGeoTables(a.baseAddress, Int32(a.count), b.baseAddress, Int32(b.count), &size)
+                }
+            }
+            guard let pointer, size > 0 else { throw SubscriptionError.invalid }
+            return Data(bytesNoCopy: pointer, count: Int(size), deallocator: .free)
+        }
+        return try perform {
+            try Task.checkCancellation()
+            let snapshot = try autoreleasepool {
+                try SmartGeo.Asset(ipHash: ipHash, siteHash: siteHash, json: decoded)
+            }
+            try Task.checkCancellation()
+            try SmartGeo.save(snapshot)
+            return snapshot.count
+        }
     }
 }

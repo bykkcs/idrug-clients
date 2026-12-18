@@ -7,6 +7,56 @@ import Crypto
 #endif
 
 final class ParserTests: XCTestCase {
+    func testSubscriptionOwnershipAndRefreshCannotExposeProviderRows() throws {
+        let local = Server(id: "old", name: "One", kind: "Test", config: Data())
+        let url = try XCTUnwrap(URL(string: "https://example.org/list"))
+        var library = LibraryState(servers: [local])
+        XCTAssertFalse(library.isSubscription)
+        XCTAssertFalse(library.replacesList(with: nil))
+        XCTAssertTrue(library.replacesList(with: url))
+        library.source = url
+        library.subscriptionNotice = "План\nДоступен до конца месяца"
+        library.usage = Usage("upload=500; download=600; total=10000; expire=1924992000")
+        let restored = try JSONDecoder().decode(LibraryState.self, from: JSONEncoder().encode(library))
+        XCTAssertEqual(restored, library)
+        XCTAssertTrue(restored.isSubscription)
+        XCTAssertFalse(restored.usesIDrugRules)
+        XCTAssertTrue(restored.replacesList(with: nil))
+        XCTAssertTrue(restored.replacesList(with: url))
+        library.source = URL(string: "https://sub.idrug.pw/path")
+        XCTAssertTrue(library.usesIDrugRules)
+        library.source = URL(string: "https://idrug.pw.example.org/path")
+        XCTAssertFalse(library.usesIDrugRules)
+        library.official = true
+        XCTAssertTrue(library.usesIDrugRules)
+        XCTAssertNil(try JSONDecoder().decode(LibraryState.self, from: Data("{}".utf8)).subscriptionNotice)
+    }
+
+    func testMappedGeoKeysAreBoundToCompleteFileAndCacheMissChecksIntegrity() throws {
+        let rows: ResourceTable = ["domain": ["ru-direct": ["domain:x.test"]]]
+        let json = try JSONEncoder().encode(rows)
+        let asset = try SmartGeo.Asset(ipHash: "a", siteHash: "b", json: json)
+        let bytes = try PropertyListEncoder().encode(asset)
+        let inputs = SmartGeo.Inputs(archive: nil, mappedAPI: bytes)
+        let direct = SmartGeo.Inputs(archive: nil, api: asset)
+        let config = Data("private".utf8)
+        let binary = Data("iDrugGeo2".utf8) + Data(repeating: 1, count: 8)
+        let package = Data("iDrugPkg2\0".utf8) + Data([1, 0, 0, 0, 1]) + binary
+        let entry = try XCTUnwrap(inputs.makeEntry(package: package, config: config))
+        XCTAssertEqual(SmartGeo.Inputs(archive: nil, mappedAPI: bytes).cachedGeo(entry), binary)
+        XCTAssertNil(SmartGeo.Inputs(archive: nil, mappedAPI: bytes, bundleDigest: Data([9])).cachedGeo(entry))
+        let archive = try XCTUnwrap(ResourceArchive(rows))
+        XCTAssertNil(SmartGeo.Inputs(archive: archive, mappedAPI: bytes).cachedGeo(entry))
+        let fromFile = try JSONDecoder().decode(ResourceTable.self, from: inputs.resources())
+        XCTAssertEqual(fromFile, try JSONDecoder().decode(ResourceTable.self, from: direct.resources()))
+        var modified = try XCTUnwrap(PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any])
+        modified["json"] = Data("{}".utf8)
+        let changed = try PropertyListSerialization.data(fromPropertyList: modified, format: .binary, options: 0)
+        let invalid = SmartGeo.Inputs(archive: nil, mappedAPI: changed)
+        XCTAssertNil(invalid.cachedGeo(entry))
+        XCTAssertThrowsError(try invalid.resources())
+    }
+
     func testLocationKindMatchesAndroidLabelsAndExplicitMetadata() throws {
         for title in ["🇪🇺 Лучший для вас | iDrug", "🔀 Best FOR you!", "🧠 Лучший для вас"] {
             XCTAssertEqual(LocationKind.classify(name: title), .auto)
@@ -352,6 +402,9 @@ final class ExtendedTests: XCTestCase {
             let server = try XCTUnwrap(Server.parse(Data(raw.utf8)).0.first)
             XCTAssertEqual(server.kind, awg ? "AmneziaWG" : "WireGuard")
             XCTAssertTrue(String(decoding: try server.config, as: UTF8.self).contains("private_key=0101"))
+            XCTAssertFalse(server.canUseLocalSmart())
+            XCTAssertEqual(try server.preparedConfig(dns: "1.1.1.1", policy: SitePolicy(smart: true)), try server.config)
+            XCTAssertThrowsError(try server.compactConfig(dns: "1.1.1.1", policy: SitePolicy(smart: true)))
         }
     }
 
@@ -505,6 +558,119 @@ final class SubscriptionNoticeTests: XCTestCase {
         XCTAssertFalse(Array(rows.prefix(2)).isExpiryNotice)
         XCTAssertTrue(rows.isExpiryNotice)
         XCTAssertFalse((rows + [Server(id: "fi", name: "FI", kind: "VLESS · RAW", config: Data())]).isExpiryNotice)
+    }
+}
+
+final class LocalSmartTests: XCTestCase {
+    private func runtime(_ server: Server, _ policy: SitePolicy) throws -> ObjectMap {
+        let data = try server.compactConfig(dns: "1.1.1.1", policy: policy)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? ObjectMap)
+    }
+
+    func testManagedSubscriptionIgnoresSavedModeAndManualRules() throws {
+        let link = "vless://11111111-1111-4111-8111-111111111111@example.org:443?security=tls&type=tcp#Paris"
+        let server = try XCTUnwrap(Server.parse(Data(link.utf8)).0.first)
+        for global in [true, false] {
+            let preferences = SitePolicy(global: global, direct: "one.example", proxy: "two.example")
+            let managed = preferences.resolved(for: server, managed: true)
+            XCTAssertFalse(managed.global)
+            XCTAssertFalse(managed.smart)
+            XCTAssertTrue(managed.proxy.isEmpty && managed.direct.isEmpty)
+            let external = preferences.resolved(for: server, managed: false)
+            XCTAssertEqual(external.smart, !global)
+            XCTAssertEqual(external.global, global)
+            XCTAssertEqual(external.direct, global ? "" : "one.example")
+            XCTAssertEqual(SitePolicy.WebsiteMode.resolve(managed: true, eligible: true, global: global), .profile)
+            XCTAssertEqual(SitePolicy.WebsiteMode.resolve(managed: false, eligible: false, global: global), .profile)
+            XCTAssertEqual(SitePolicy.WebsiteMode.resolve(managed: false, eligible: true, global: global),
+                           global ? .direct : .smart)
+        }
+    }
+
+    func testPlainLinkKeepsVPNForDNSForcedDomainsAndFallback() throws {
+        let url = "vless://11111111-1111-4111-8111-111111111111@example.org:443?security=tls&type=tcp#Paris"
+        let server = try XCTUnwrap(Server.parse(Data(url.utf8)).0.first)
+        let saved = try server.config
+        let original = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? ObjectMap)
+        XCTAssertTrue(Server.supportsLocalSmart(original))
+        XCTAssertEqual(server.supportsLocalSmart, true)
+        let legacy = Server(id: server.id, name: server.name, kind: server.kind, config: saved)
+        XCTAssertTrue(legacy.canUseLocalSmart())
+        let policy = SitePolicy(direct: "example.ru", proxy: "secure.example.ru", smart: true)
+        let doc = try runtime(server, policy)
+        XCTAssertNil(doc["dns"])
+        let outs = try XCTUnwrap(doc["outbounds"] as? [ObjectMap])
+        let vpn = try XCTUnwrap(outs.first { $0["protocol"] as? String == "vless" }?["tag"] as? String)
+        let direct = try XCTUnwrap(outs.first { $0["protocol"] as? String == "freedom" }?["tag"] as? String)
+        XCTAssertNotEqual(vpn, direct)
+        XCTAssertEqual(outs.filter { $0["protocol"] as? String == "freedom" }.count, 1)
+        let routing = try XCTUnwrap(doc["routing"] as? ObjectMap)
+        XCTAssertEqual(routing["domainStrategy"] as? String, "IPIfNonMatch")
+        // The independent QUIC toggle can insert an earlier UDP/443 block.
+        let rules = try XCTUnwrap(routing["rules"] as? [ObjectMap]).filter { $0["port"] as? String != "443" }
+        guard rules.count == 8 else { return XCTFail("Unexpected routing rule count: \(rules.count)") }
+        XCTAssertEqual(rules.compactMap { $0["outboundTag"] as? String },
+                       [vpn, vpn, direct, vpn, vpn, direct, direct, vpn])
+        XCTAssertEqual(rules[0]["inboundTag"] as? [String], ["packet"])
+        XCTAssertEqual(rules[0]["port"] as? String, "53")
+        XCTAssertEqual(rules[0]["network"] as? String, "tcp,udp")
+        XCTAssertNil(rules[0]["domain"])
+        XCTAssertEqual(rules[1]["domain"] as? [String], ["domain:secure.example.ru"])
+        XCTAssertEqual(rules[2]["domain"] as? [String], ["domain:example.ru"])
+        XCTAssertEqual(rules[3]["domain"] as? [String], ["geosite:ru-proxy"])
+        XCTAssertEqual(rules[4]["ip"] as? [String], ["geoip:ru-proxy"])
+        XCTAssertEqual(rules[5]["domain"] as? [String], ["geosite:ru-direct", "geosite:private", "domain:ru", "domain:xn--p1ai"])
+        XCTAssertEqual(rules[6]["ip"] as? [String], ["geoip:ru-direct", "geoip:private"])
+        XCTAssertEqual(rules[7]["network"] as? String, "tcp,udp")
+        XCTAssertTrue(rules.allSatisfy { $0["domain"] == nil || $0["ip"] == nil })
+        if Bundle.main.url(forResource: "Routing", withExtension: "json") != nil {
+            var validation = doc
+            try Server.expand(&validation, resources: [:], validateOnly: true)
+        }
+        XCTAssertEqual(try server.config, saved)
+        XCTAssertFalse(server.isSmart)
+    }
+
+    func testLocalSmartAvoidsTagCollisionsAndGlobalWins() throws {
+        for tag in [nil, "", "idrug-local"] as [String?] {
+            var proxy: ObjectMap = ["protocol": "trojan"]
+            proxy["tag"] = tag
+            let raw = try JSONSerialization.data(withJSONObject: ["outbounds": [proxy]])
+            let server = try XCTUnwrap(Server.parse(raw).0.first)
+            let smart = try runtime(server, SitePolicy(smart: true))
+            let outs = try XCTUnwrap(smart["outbounds"] as? [ObjectMap])
+            let tags = outs.compactMap { $0["tag"] as? String }
+            XCTAssertEqual(tags.count, outs.count)
+            XCTAssertFalse(tags.contains(""))
+            XCTAssertEqual(Set(tags).count, outs.count)
+            let global = try runtime(server, SitePolicy(global: true, smart: true))
+            let expected = try runtime(server, SitePolicy(global: true))
+            XCTAssertEqual(global as NSDictionary, expected as NSDictionary)
+        }
+    }
+
+    func testReadyProfilesAndChainsRemainUnchanged() throws {
+        let base: ObjectMap = ["protocol": "vless", "tag": "vpn"]
+        let cases: [ObjectMap] = [
+            ["routing": ["rules": [["type": "field", "network": "tcp,udp", "outboundTag": "vpn"]]]],
+            ["routing": ["balancers": [["tag": "auto", "selector": ["vpn"]] as ObjectMap]]],
+            ["dns": ["servers": ["1.1.1.1"]]],
+            ["fakedns": []], ["observatory": ObjectMap()], ["burstObservatory": ObjectMap()],
+            ["outbounds": [base, ["protocol": "trojan", "tag": "next"]]],
+            ["outbounds": [["protocol": "wireguard"]]],
+            ["outbounds": [["protocol": "vless", "proxySettings": ["tag": "next"]] as ObjectMap]],
+            ["outbounds": [["protocol": "vless", "streamSettings": ["sockopt": ["dialerProxy": "next"]]] as ObjectMap]]
+        ]
+        for (index, extra) in cases.enumerated() {
+            var doc: ObjectMap = ["outbounds": [base], "inbounds": [["protocol": "tun", "tag": "packet"]]]
+            doc.merge(extra) { _, value in value }
+            XCTAssertFalse(Server.supportsLocalSmart(doc), "Case \(index)")
+            let server = Server(id: "test", name: "Test", kind: "Xray",
+                                config: try JSONSerialization.data(withJSONObject: doc), supportsLocalSmart: true)
+            let expected = try runtime(server, SitePolicy())
+            let smart = try runtime(server, SitePolicy(smart: true))
+            XCTAssertEqual(smart as NSDictionary, expected as NSDictionary, "Case \(index)")
+        }
     }
 }
 

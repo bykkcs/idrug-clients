@@ -128,7 +128,7 @@ struct SubscriptionImporter: ViewModifier {
     private func receive(_ value: String, fromQR: Bool = false) {
         do {
             let input = try SubscriptionInput(value)
-            if fromQR || input.external || client.library.official || client.library.source != nil {
+            if fromQR || input.external || client.library.replacesList(with: input.url) {
                 review = input
                 source = .confirming
             } else {
@@ -153,10 +153,8 @@ struct SubscriptionImporter: ViewModifier {
                                        : String(localized: "Используется защищённый HWID iDrug"))
             }
         }
-        if client.library.official || (input.url != nil && input.url == client.library.source) {
+        if client.library.replacesList(with: input.url) {
             lines.append(String(localized: "Текущий список локаций будет заменён."))
-        } else if client.library.source != nil {
-            lines.append(String(localized: "После импорта прежняя подписка перестанет обновляться."))
         }
         if lines.isEmpty { return String(localized: "Импортировать конфигурацию из QR-кода?") }
         return lines.joined(separator: "\n\n")

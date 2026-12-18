@@ -64,6 +64,30 @@ final class ContractsTests: XCTestCase {
         XCTAssertEqual(retry, 123)
     }
 
+    func testSubscriptionNoticePreservesProviderOrderAndParagraphs() {
+        let announcement = "📣 Обновление\nВторая строка"
+        let encoded = Data("  \(announcement)\n".utf8).base64EncodedString()
+        let header = "  BaSe64:\(encoded)  "
+        XCTAssertEqual(SubscriptionNotice.text(announce: header, description: "  Тариф  "),
+                       announcement + "\n\nТариф")
+        XCTAssertEqual(SubscriptionNotice.text(announce: announcement, description: header), announcement)
+        XCTAssertEqual(SubscriptionNotice.text(announce: nil, description: "base64:SGVsbG8"), "Hello")
+        XCTAssertEqual(SubscriptionNotice.text(announce: "  Текст ", description: " \t "), "Текст")
+        XCTAssertNil(SubscriptionNotice.text(announce: nil, description: nil))
+        XCTAssertNil(SubscriptionNotice.text(announce: "\r\n", description: "base64:ICA="))
+    }
+
+    func testSubscriptionNoticeRejectsInvalidOrOversizedFieldsIndependently() {
+        let longText = String(repeating: "я", count: 2048)
+        XCTAssertEqual(SubscriptionNotice.text(announce: longText, description: nil), longText)
+        for invalid in ["base64:%%%", "base64:/w==", "base64:", "A\u{0}B", longText + "!",
+                        "base64:" + Data((longText + "!").utf8).base64EncodedString(),
+                        String(repeating: " ", count: 8192) + "x"] {
+            XCTAssertEqual(SubscriptionNotice.text(announce: invalid, description: "Описание"), "Описание")
+            XCTAssertEqual(SubscriptionNotice.text(announce: "Новость", description: invalid), "Новость")
+        }
+    }
+
     func testImportConsentIsBoundToOneOrigin() throws {
         let trusted = try SubscriptionInput("  https://idrug.pw/sub/test\n")
         XCTAssertFalse(trusted.external)
@@ -226,6 +250,17 @@ final class ContractsTests: XCTestCase {
         XCTAssertTrue(Usage.formatBytes(UInt64.max).hasSuffix(" ТБ"))
         XCTAssertEqual(Usage.formatBytes(1024) { $0 == "КБ" ? "KB" : $0 }, "1.0 KB")
         XCTAssertEqual(Usage.formatBytes(0) { _ in "B" }, "0 B")
+    }
+
+    func testSubscriptionTimestampsAndTrafficBounds() {
+        let seconds = Usage("upload=23; download=57; total=100; expire=1924992000")
+        XCTAssertEqual(seconds.until, Usage("expire=1924992000000").until)
+        XCTAssertEqual(seconds.until?.timeIntervalSince1970, 1_924_992_000)
+        XCTAssertNil(Usage("expire=0").until)
+        XCTAssertNil(Usage("expire=9223372036854775807").until)
+        XCTAssertNil(Usage("upload=9223372036854775807; download=12").used)
+        XCTAssertNil(Usage("expire=1550000000").used)
+        XCTAssertNil(Usage("total=0").total)
     }
 
     func testUsage() {

@@ -46,7 +46,7 @@ struct LoginBrowser: UIViewControllerRepresentable {
 }
 
 enum SectionTab: Hashable {
-    case connection, routing, account, settings
+    case connection, routing, account
 }
 
 struct Root: View {
@@ -59,53 +59,43 @@ struct Root: View {
     @State var showSupport = false
     @State var confirmingLogout = false
     @State private var refreshedAccount = false
+    @State private var metricsVisible = false
+
+    private enum PollMode { case stopped, visible, diagnostics }
+
+    private var pollMode: PollMode {
+        guard phase == .active, client.status == .connected else { return .stopped }
+        return tab == .connection && metricsVisible && !showSupport && !importing ? .visible : .diagnostics
+    }
 
     private var home: some View {
-        ConnectionScreen(client: client, tab: $tab, importing: $importing)
-    }
-
-    private var settings: some View {
-        SettingsScreen(client: client)
-    }
-
-    // The safe-area inset reserves space for the one floating support action.
-    // The standard tab bar and navigation stacks own all other chrome.
-    private func withSupport<Content: View>(_ content: Content) -> some View {
-        content.safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
-            GlobalSupportButton { showSupport = true }
-        }
+        ConnectionScreen(client: client, tab: $tab, importing: $importing, metricsVisible: $metricsVisible)
     }
 
     @ViewBuilder private var systemTabs: some View {
         if #available(iOS 18, *) {
             TabView(selection: $tab) {
                 Tab("VPN", systemImage: "shield.lefthalf.filled", value: SectionTab.connection) {
-                    NavigationStack { withSupport(home) }
+                    NavigationStack { home }
                 }
-                Tab("Маршруты", systemImage: "point.3.connected.trianglepath.dotted", value: SectionTab.routing) {
-                    NavigationStack { withSupport(RoutingView(client: client)) }
+                Tab("Маршруты", systemImage: "arrow.trianglehead.swap", value: SectionTab.routing) {
+                    NavigationStack { RoutingView(client: client) }
                 }
                 Tab("Профиль", systemImage: "person.crop.circle", value: SectionTab.account) {
-                    NavigationStack { withSupport(account) }
-                }
-                Tab("Настройки", systemImage: "gearshape", value: SectionTab.settings) {
-                    NavigationStack { withSupport(settings) }
+                    NavigationStack { account }
                 }
             }
         } else {
             TabView(selection: $tab) {
-                NavigationStack { withSupport(home) }
+                NavigationStack { home }
                     .tabItem { Label("VPN", systemImage: "shield.lefthalf.filled") }
                     .tag(SectionTab.connection)
-                NavigationStack { withSupport(RoutingView(client: client)) }
-                    .tabItem { Label("Маршруты", systemImage: "point.3.connected.trianglepath.dotted") }
+                NavigationStack { RoutingView(client: client) }
+                    .tabItem { Label("Маршруты", systemImage: "arrow.triangle.swap") }
                     .tag(SectionTab.routing)
-                NavigationStack { withSupport(account) }
+                NavigationStack { account }
                     .tabItem { Label("Профиль", systemImage: "person.crop.circle") }
                     .tag(SectionTab.account)
-                NavigationStack { withSupport(settings) }
-                    .tabItem { Label("Настройки", systemImage: "gearshape") }
-                    .tag(SectionTab.settings)
             }
         }
     }
@@ -122,8 +112,11 @@ struct Root: View {
             if next == .background { Server.releaseBundledGeo() }
         }
         .onChange(of: liveVPN) { _ in client.updateLiveStatus(force: true) }
-        .task(id: phase) {
-            if phase == .active { await client.refreshGeo() }
+        .task(id: phase == .active && !importing && client.shouldRefreshGeo, priority: .utility) {
+            guard phase == .active, !importing, client.shouldRefreshGeo else { return }
+            // Let foreground restoration and pending imports take priority.
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            await client.refreshGeo()
         }
         .task(id: phase) {
             guard phase == .active else { return }
@@ -141,11 +134,14 @@ struct Root: View {
                 client.updateLiveStatus()
             }
         }
-        .task(id: phase == .active && client.status == .connected) {
-            guard phase == .active, client.status == .connected else { return }
+        .task(id: pollMode) { [pollMode] in
+            guard pollMode != .stopped else { return }
+            // Keep the 30-second diagnostic snapshot even when the counters are offscreen.
+            let initialDelay: Duration = pollMode == .visible ? .milliseconds(250) : .seconds(15)
+            do { try await Task.sleep(for: initialDelay) } catch { return }
             while !Task.isCancelled {
                 client.poll()
-                let delay = tab == .connection && !showSupport ? (ProcessInfo.processInfo.isLowPowerModeEnabled ? 5 : 2) : 5
+                let delay = pollMode == .visible ? (ProcessInfo.processInfo.isLowPowerModeEnabled ? 5 : 2) : 15
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             }
         }

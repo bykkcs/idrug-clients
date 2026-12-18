@@ -39,6 +39,7 @@ enum TunnelIPC {
                 let shouldResume = state.withLock { s -> Bool in
                     guard !s.done else { return false }
                     s.done = true
+                    s.buffer = Data()
                     return true
                 }
                 if shouldResume {

@@ -102,7 +102,7 @@ enum Vault {
     static func readDocument(_ name: String) -> Data? {
         if let dir = try? storageDirectory() {
             let file = dir.appendingPathComponent(name + ".enc")
-            if let ciphertext = try? Data(contentsOf: file),
+            if let ciphertext = try? Data(contentsOf: file, options: .mappedIfSafe),
                let symKey = try? documentKey(),
                let box = try? AES.GCM.SealedBox(combined: ciphertext),
                let compressed = try? AES.GCM.open(box, using: symKey) {

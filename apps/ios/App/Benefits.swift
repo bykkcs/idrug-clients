@@ -117,8 +117,6 @@ struct Benefits: View {
             Section {
                 if referralsUnavailable {
                     Label("Не удалось обновить данные о приглашениях.", systemImage: "exclamationmark.triangle")
-                    Button("Повторить") { refreshID += 1 }
-                        .disabled(loading)
                 }
                 if let balanceRub {
                     VStack(alignment: .leading, spacing: 8) {
@@ -188,8 +186,6 @@ struct Benefits: View {
             Section("Семейный доступ") {
                 if let loadError {
                     Label(loadError, systemImage: "exclamationmark.triangle")
-                    Button("Повторить") { refreshID += 1 }
-                        .disabled(loading)
                 } else if !familyAvailable {
                     Text("Семейный доступ сейчас недоступен для текущего тарифа.")
                         .foregroundStyle(.secondary)
@@ -242,7 +238,9 @@ struct Benefits: View {
                 if loading || client.busy {
                     ProgressView().accessibilityLabel("Обновление")
                 } else {
-                    Button("Обновить", systemImage: "arrow.clockwise") { refreshID += 1 }
+                    Button { refreshID += 1 } label: {
+                        Label(loadError != nil || referralsUnavailable ? "Повторить" : "Обновить", systemImage: "arrow.clockwise")
+                    }
                 }
             }
         }

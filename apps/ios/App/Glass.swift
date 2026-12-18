@@ -85,17 +85,6 @@ extension View {
         }
     }
 
-    /// The support affordance is navigation chrome, not a content card.
-    @ViewBuilder func supportButtonStyle() -> some View {
-        if #available(iOS 26, *) {
-            self.buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-        } else {
-            self.buttonStyle(.bordered)
-                .circularBorderShape()
-        }
-    }
-
     /// A single glass surface for the chat input accessory. Its child controls
     /// use normal content styles; they must never have a second glass effect.
     @ViewBuilder func chatComposerSurface() -> some View {
@@ -117,7 +106,7 @@ extension View {
         self.buttonStyle(.bordered)
     }
 
-    /// No scroll-driven hiding: all four top-level destinations stay available.
+    /// No scroll-driven hiding: all top-level destinations stay available.
     @ViewBuilder func fixedTabBar() -> some View {
         if #available(iOS 26, *) {
             self.tabBarMinimizeBehavior(.never)
@@ -148,27 +137,6 @@ extension View {
         } else {
             self
         }
-    }
-}
-
-/// A single reusable, accessible action placed above the system tab bar via
-/// safeAreaInset on each root destination. No screen coordinates or tab-bar overlay.
-struct GlobalSupportButton: View {
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: "bubble.left.and.bubble.right")
-                .font(.title2)
-                .foregroundStyle(Color.drugLeaf)
-                .frame(minWidth: 44, minHeight: 44)
-        }
-        .supportButtonStyle()
-        .accessibilityLabel("Поддержка")
-        .accessibilityHint("Открывает чат с поддержкой")
-        .accessibilityIdentifier("tab.support")
-        .padding(.trailing, 16)
-        .padding(.bottom, 6)
     }
 }
 
@@ -297,7 +265,8 @@ extension Usage {
     func update(_ next: [UInt64]) {
         guard bytes != next else { return }
         bytes = next
-        labels = next.count == 2 ? next.map(Usage.displayBytes) : []
+        let formatted = next.count == 2 ? next.map(Usage.displayBytes) : []
+        if labels != formatted { labels = formatted }
     }
 }
 

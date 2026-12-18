@@ -1,6 +1,48 @@
 import XCTest
 
 final class ContractsTests: XCTestCase {
+    func testProcessCPUTimeIsCumulative() throws {
+        let start = try XCTUnwrap(AppCPU.milliseconds())
+        XCTAssertGreaterThanOrEqual(start, 0)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(AppCPU.milliseconds()), start)
+    }
+
+    func testCombinedMemoryUsesPairedReadingsOnly() {
+        var samples = CombinedFootprint()
+        samples.record(app: 0, tunnel: 20_000_000)
+        XCTAssertNil(samples.current)
+        samples.record(app: 40_000_000, tunnel: 20_000_000)
+        samples.record(app: 30_000_000, tunnel: 25_000_000)
+        samples.record(app: UInt64.max, tunnel: 1)
+        XCTAssertEqual(samples.maximum, CombinedFootprint.target)
+        XCTAssertEqual(samples.current, 55_000_000)
+        XCTAssertNil(CombinedFootprint().maximum)
+    }
+
+    func testSubscriptionRefreshInterval() {
+        let now = Date(timeIntervalSinceReferenceDate: 1_000_000)
+        func due(_ age: TimeInterval?, attempt: TimeInterval = 600, enabled: Bool = true, lowPower: Bool = false) -> Bool {
+            SubscriptionRefreshPolicy.isDue(now: now, lastRefresh: age.map { now.addingTimeInterval(-$0) },
+                lastAttempt: now.addingTimeInterval(-attempt), hours: 6, enabled: enabled, deferForPower: lowPower)
+        }
+        XCTAssertFalse(due(21599))
+        XCTAssertTrue(due(21600))
+        XCTAssertTrue(due(nil))
+        XCTAssertFalse(due(nil, attempt: 299))
+        XCTAssertFalse(due(86400, enabled: false))
+        XCTAssertFalse(due(86400, lowPower: true))
+    }
+
+    func testServerDisplayName() {
+        for name in ["🇪🇺 🧠 Лучший для вас", "🇩🇪 Германия 🍏", "🧑‍💻 Home", "🏳️‍🌈", "1️⃣ Test"] {
+            let display = ServerDisplayName(name) { "🌐" }
+            XCTAssertEqual(display.icon, String(name.first!))
+            XCTAssertEqual(display.title, name)
+        }
+        XCTAssertEqual(ServerDisplayName("12 Berlin") { "🇩🇪" }.body, "12 Berlin")
+        XCTAssertEqual(ServerDisplayName("Berlin 🇩🇪") { "🇩🇪" }.body, "Berlin 🇩🇪")
+    }
+
     let flow = BrowserLogin(port:53022,state:"a1b2c3")
     func testLastMemoryContainsOnlyTypedMeasurements() throws {
         let data = Data(#"{"currentBytes":10,"peakBytes":14,"systemPeak":true,"tcp":2,"udp":1,"note":"private"}"#.utf8)

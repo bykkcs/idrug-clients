@@ -20,7 +20,7 @@ extension Dictionary where Key == String, Value == Set<String> {
 
 /// Keep imported routing data packed while browsing, editing and saving the library.
 /// Only the encrypted library contains this archive. Old libraries migrate on the next save.
-struct ResourceArchive: Codable, Sendable {
+struct ResourceArchive: Codable, Sendable, Equatable {
     let bytes: Data
     let groups: ResourceGroups
     private let compressed: Bool
@@ -59,7 +59,33 @@ struct ResourceArchive: Codable, Sendable {
     }
 }
 
-struct LibraryState: Codable {
+/// Only presentation preferences change when selecting or starring a server.
+/// The encrypted preference file is valid for exactly one full library write.
+struct LibraryChoices: Codable, Equatable {
+    let generation: UUID
+    let selected: String
+    let favorites: Set<String>
+
+    init?(_ state: LibraryState) {
+        guard let generation = state.generation else { return nil }
+        self.generation = generation
+        selected = state.selected
+        favorites = Set(state.servers.lazy.filter(\.favorite).map(\.id))
+    }
+
+    func apply(to state: inout LibraryState) {
+        guard state.generation == generation else { return }
+        let ids = Set(state.servers.lazy.map(\.id))
+        guard (selected == state.selected || ids.contains(selected)), favorites.isSubset(of: ids) else { return }
+        state.selected = selected
+        for index in state.servers.indices {
+            state.servers[index].favorite = favorites.contains(state.servers[index].id)
+        }
+    }
+}
+
+struct LibraryState: Codable, Equatable {
+    var generation: UUID?
     var servers = [Server]()
     var selected = ""
     var source: URL?
@@ -89,12 +115,48 @@ struct LibraryState: Codable {
         self.resourceArchive = resourceArchive
     }
 
+    // Credentials may rotate. A label can only carry preferences across IDs if
+    // it identifies exactly one server in both versions of this subscription.
+    func rotatedChoices(in incoming: [Server], ids: Set<String>) -> [String: String] {
+        func needsTransfer(_ item: Server) -> Bool {
+            (item.favorite || item.id == selected) && !ids.contains(item.id)
+        }
+        guard servers.contains(where: needsTransfer) else { return [:] }
+        struct Key: Hashable {
+            let name: String
+            let kind: String
+            let smart: Bool
+            init(_ server: Server) {
+                name = server.name
+                kind = server.kind
+                smart = server.isSmart
+            }
+        }
+        var pending = [Key: String]()
+        for item in servers where needsTransfer(item) { pending[Key(item)] = item.id }
+        for item in servers {
+            let key = Key(item)
+            if let old = pending[key], old != item.id { pending[key] = nil }
+        }
+        var replacements = [String: String]()
+        for item in incoming {
+            let key = Key(item)
+            guard let old = pending[key] else { continue }
+            if replacements.updateValue(item.id, forKey: old) != nil {
+                replacements[old] = nil
+                pending[key] = nil
+            }
+        }
+        return replacements
+    }
+
     enum CodingKeys: String, CodingKey {
-        case servers, selected, source, official, partnerHWID, usage, removedLocally, resourceArchive
+        case generation, servers, selected, source, official, partnerHWID, usage, removedLocally, resourceArchive
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        generation = try c.decodeIfPresent(UUID.self, forKey: .generation)
         servers = try c.decodeIfPresent([Server].self, forKey: .servers) ?? []
         selected = try c.decodeIfPresent(String.self, forKey: .selected) ?? ""
         source = try c.decodeIfPresent(URL.self, forKey: .source)
@@ -165,6 +227,94 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
 
     static func parseBundle(_ data: Data) throws -> ParsedSubscription {
         guard data.count <= SubscriptionParser.maxImportBytes else { throw SubscriptionError.tooLarge }
+        let batch: SubscriptionBatch
+        var extractedResources: ResourceTable = [:]
+
+        // Normal JSON envelopes may contain megabytes of rule tables. Parse them
+        // before making any whole-input strings. Fall back for INI, Base64, BOM
+        // and legacy text that needs UTF-8 repair.
+        if let first = data.first(where: { $0 != 32 && $0 != 9 && $0 != 10 && $0 != 13 }),
+           first == 0x7b || first == 0x5b,
+           let object = try? JSONSerialization.jsonObject(with: data) {
+            batch = try jsonBatch(object, original: data, resources: &extractedResources)
+        } else {
+            batch = try textBatch(data, resources: &extractedResources)
+        }
+
+        var result = [Server]()
+        var seen = Set<String>()
+        var rejected = batch.rejected
+        var total = 0
+
+        func add(_ item: Server?) throws {
+            guard let item else { rejected += 1; return }
+            if seen.insert(item.id).inserted {
+                total += item.config.count
+                guard result.count < 200, total <= 48 * 1024 * 1024 else { throw SubscriptionError.tooLarge }
+                result.append(item)
+            }
+        }
+
+        for item in batch.profiles {
+            switch item {
+            case .awg(let p):
+                try add(try? wireGuard(p))
+            case .json(let p):
+                if p.summary.engine == .xray {
+                    try add(try? xray(p, resources: extractedResources))
+                } else {
+                    for node in p.document["outbounds"] as? [ObjectMap] ?? [] {
+                        if ["selector", "urltest", "direct", "block", "dns"].contains(node["type"] as? String ?? "") {
+                            continue
+                        }
+                        try add(try? xray(convert(node), resources: extractedResources))
+                    }
+                }
+            }
+        }
+
+        guard !result.isEmpty else { throw SubscriptionError.unsupported }
+        return ParsedSubscription(servers: result, rejected: rejected, resources: extractedResources)
+    }
+
+    private static func jsonBatch(_ object: Any, original: Data,
+                                  resources: inout ResourceTable) throws -> SubscriptionBatch {
+        var changed = false
+        func normalize(_ object: Any) -> Any {
+            if let items = object as? [Any] { return items.map(normalize) }
+            guard var map = object as? ObjectMap else { return object }
+            if let entries = map["profiles"] as? [Any] { map["profiles"] = entries.map(normalize) }
+            if ["amneziawg", "wireguard"].contains((map["type"] as? String ?? "").lowercased()),
+               var servers = map["servers"] as? [ObjectMap] {
+                changed = true
+                map["type"] = "amneziawg"
+                for i in servers.indices {
+                    if let text = servers[i]["config"] as? String,
+                       let decoded = SubscriptionParser.decodeBase64(text),
+                       let ini = String(data: decoded, encoding: .utf8) {
+                        servers[i]["config"] = ini
+                    }
+                }
+                map["servers"] = servers
+            }
+            return map
+        }
+        var root = object
+        if var envelope = object as? ObjectMap, let table = envelope["resources"] as? ObjectMap {
+            resources = decodeResourceTable(table)
+            if envelope["type"] as? String == "idrug-full-profiles" {
+                // Shared parser validates the envelope. Pass the original rules separately.
+                envelope["resources"] = ObjectMap()
+                root = envelope
+                changed = true
+            }
+        }
+        let normalized = normalize(root)
+        let json = changed ? try JSONSerialization.data(withJSONObject: normalized) : original
+        return try SubscriptionParser.parseSubscription(data: json)
+    }
+
+    private static func textBatch(_ data: Data, resources: inout ResourceTable) throws -> SubscriptionBatch {
         let raw = String(decoding: data, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\u{feff} \n\r\t"))
         // JSON and INI cannot be Base64. Avoid five whole-string replacements on large subscriptions.
         let body: String
@@ -174,44 +324,12 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
             body = SubscriptionParser.decodeBase64(raw).flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? raw
         }
         var batch = SubscriptionBatch()
-        var extractedResources: ResourceTable = [:]
-
         if body.hasPrefix("[Interface]") || body.hasPrefix("[Device]") {
-            batch = try SubscriptionParser.parseSubscription(data: Data(body.utf8))
+            return try SubscriptionParser.parseSubscription(data: Data(body.utf8))
         } else if body.hasPrefix("{") || body.hasPrefix("[") {
-            var json = Data(body.utf8)
-            if var rootObj = try? JSONSerialization.jsonObject(with: json) as? ObjectMap,
-               let rawRes = rootObj["resources"] as? ObjectMap {
-                extractedResources = Self.decodeResourceTable(rawRes)
-                // The shared parser validates the envelope. iOS passes the original table to xray separately.
-                if rootObj["type"] as? String == "idrug-full-profiles" {
-                    rootObj["resources"] = ObjectMap()
-                    json = try JSONSerialization.data(withJSONObject: rootObj)
-                }
-            }
-            let normalized = String(decoding: json, as: UTF8.self).lowercased()
-            if normalized.contains("wireguard") || normalized.contains("amneziawg") {
-                func normalize(_ object: Any) -> Any {
-                    if let items = object as? [Any] { return items.map(normalize) }
-                    guard var m = object as? ObjectMap else { return object }
-                    if let entries = m["profiles"] as? [Any] { m["profiles"] = entries.map(normalize) }
-                    if ["amneziawg", "wireguard"].contains((m["type"] as? String ?? "").lowercased()),
-                       var servers = m["servers"] as? [ObjectMap] {
-                        m["type"] = "amneziawg"
-                        for i in servers.indices {
-                            if let text = servers[i]["config"] as? String,
-                               let decoded = SubscriptionParser.decodeBase64(text),
-                               let ini = String(data: decoded, encoding: .utf8) {
-                                servers[i]["config"] = ini
-                            }
-                        }
-                        m["servers"] = servers
-                    }
-                    return m
-                }
-                json = try JSONSerialization.data(withJSONObject: normalize(JSONSerialization.jsonObject(with: json)))
-            }
-            batch = try SubscriptionParser.parseSubscription(data: json)
+            let json = Data(body.utf8)
+            guard let object = try? JSONSerialization.jsonObject(with: json) else { throw SubscriptionError.invalid }
+            return try jsonBatch(object, original: json, resources: &resources)
         } else if body.contains("proxies:") {
             #if canImport(Yams)
             guard data.count <= 2_097_152,
@@ -250,41 +368,7 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
                 guard batch.profiles.count <= 200 else { throw SubscriptionError.tooLarge }
             }
         }
-
-        var result = [Server]()
-        var seen = Set<String>()
-        var rejected = batch.rejected
-        var total = 0
-
-        func add(_ item: Server?) throws {
-            guard let item else { rejected += 1; return }
-            if seen.insert(item.id).inserted {
-                total += item.config.count
-                guard result.count < 200, total <= 48 * 1024 * 1024 else { throw SubscriptionError.tooLarge }
-                result.append(item)
-            }
-        }
-
-        for item in batch.profiles {
-            switch item {
-            case .awg(let p):
-                try add(try? wireGuard(p))
-            case .json(let p):
-                if p.summary.engine == .xray {
-                    try add(try? xray(p, resources: extractedResources))
-                } else {
-                    for node in p.document["outbounds"] as? [ObjectMap] ?? [] {
-                        if ["selector", "urltest", "direct", "block", "dns"].contains(node["type"] as? String ?? "") {
-                            continue
-                        }
-                        try add(try? xray(convert(node), resources: extractedResources))
-                    }
-                }
-            }
-        }
-
-        guard !result.isEmpty else { throw SubscriptionError.unsupported }
-        return ParsedSubscription(servers: result, rejected: rejected, resources: extractedResources)
+        return batch
     }
 
     static func decodeResourceTable(_ raw: ObjectMap) -> ResourceTable {

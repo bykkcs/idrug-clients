@@ -294,14 +294,16 @@ extension Server {
 
     static let bundledDigest = Data(SHA256.hash(data: bundledBytes() ?? Data()))
 
-    // Index group names without keeping a second copy of the bundled strings.
-    fileprivate static let bundledGroups: ResourceGroups = {
+    // Import validation needs only the entry budget. Do not materialize every
+    // bundled domain and CIDR just to count the entries of a referenced group.
+    private static let bundledCounts: [String: [String: Int]] = {
         guard let data = bundledBytes() else { return [:] }
         if let index = try? JSONDecoder().decode([String: [String: SmartGeo.Group]].self, from: data) {
-            return index.mapValues { Set($0.keys) }
+            return index.mapValues { $0.mapValues(\.count) }
         }
-        return fallbackResources.mapValues { Set($0.keys) }
+        return fallbackResources.mapValues { $0.mapValues(\.count) }
     }()
+    fileprivate static let bundledGroups: ResourceGroups = bundledCounts.mapValues { Set($0.keys) }
 
     // Cache one immutable table. NSCache can evict it under pressure.
     private final class BundledGeo: @unchecked Sendable {
@@ -342,15 +344,22 @@ extension Server {
                     if loaded == nil { loaded = try archive?.table() }
                     let code = String(value.drop(while: { $0 != ":" }).dropFirst()).lowercased()
                     let alias = (kind == "ip" && code == "ru") ? "ru-country" : code
-                    if let items = loaded?[kind]?[code]
-                        ?? loaded?[kind]?[alias]
-                        ?? fallbackResources[kind]?[code]
-                        ?? fallbackResources[kind]?[alias] {
+                    let supplied = loaded?[kind]?[code] ?? loaded?[kind]?[alias]
+                    if validateOnly {
+                        if let count = supplied?.count ?? bundledCounts[kind]?[code] ?? bundledCounts[kind]?[alias] {
+                            guard count <= budget else { throw SubscriptionError.tooLarge }
+                            budget -= count
+                        } else if !allowUnresolvedWhenNoBundle || !bundledCounts.isEmpty {
+                            throw SubscriptionError.unsupported
+                        }
+                        continue
+                    }
+                    if let items = supplied ?? fallbackResources[kind]?[code] ?? fallbackResources[kind]?[alias] {
                         guard items.count <= budget else { throw SubscriptionError.tooLarge }
                         budget -= items.count
-                        if !validateOnly { rows.append(contentsOf: items) }
+                        rows.append(contentsOf: items)
                     } else if allowUnresolvedWhenNoBundle && fallbackResources.isEmpty {
-                        if !validateOnly { rows.append(value) }
+                        rows.append(value)
                     } else {
                         throw SubscriptionError.unsupported
                     }

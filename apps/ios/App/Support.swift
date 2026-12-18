@@ -59,7 +59,7 @@ struct SupportChat: View {
         NavigationStack {
             ScrollViewReader { reader in
                 ScrollView {
-                    LazyVStack(spacing: 16) {
+                    LazyVStack(spacing: 12) {
                         if hasActiveTicket { conversationHeader }
                         ForEach(ticket?.messages ?? []) { entry in
                             SupportMessage(entry: entry)
@@ -138,40 +138,30 @@ struct SupportChat: View {
         .onChange(of: scenePhase) { phase in
             if phase == .active, owner != Vault.token { invalidateSession() }
         }
-        .interactiveDismissDisabled(pending == .send || !draft.isEmpty)
+        .modifier(SupportDraftGuard(draft: $draft, sending: pending == .send))
     }
 
     @ViewBuilder private var conversationHeader: some View {
         if hasActiveTicket {
             let topic = Self.topics.first { $0.id == category }
-            VStack(spacing: 4) {
-                Label("Диалог открыт", systemImage: "bubble.left.and.bubble.right.fill")
-                    .font(.headline)
-                    .foregroundStyle(Color.drugMint)
+            LabeledContent {
                 Text(topic?.title ?? "Другое")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+            } label: {
+                Label("Диалог открыт", systemImage: "bubble.left.and.bubble.right.fill")
+                    .foregroundStyle(Color.drugMint)
             }
+            .font(.subheadline)
             .accessibilityElement(children: .combine)
         } else if pending == .refresh && ticket == nil {
             Text("Загрузка чата…").foregroundStyle(.secondary)
         } else if !invalidSession {
-            VStack(spacing: 8) {
-                if ticket?.status == "closed" {
-                    Label("Обращение закрыто", systemImage: "checkmark.seal")
-                        .font(.headline)
-                    Text("Выберите тему для нового обращения.")
-                } else {
-                    Image(systemName: "bubble.left.and.bubble.right.fill")
-                        .font(.largeTitle)
-                        .foregroundStyle(Color.drugMint)
-                        .accessibilityHidden(true)
-                    Text("Чем мы можем помочь?")
-                        .font(.title2.bold())
-                        .accessibilityAddTraits(.isHeader)
-                    Text("Выберите тему и опишите вопрос. Ответ появится в этом чате.")
-                        .foregroundStyle(.secondary)
-                }
+            let closed = ticket?.status == "closed"
+            EmptyStateView(
+                closed ? String(localized: "Обращение закрыто") : String(localized: "Чем мы можем помочь?"),
+                systemImage: closed ? "checkmark.seal" : "bubble.left.and.bubble.right.fill",
+                description: closed ? String(localized: "Выберите тему для нового обращения.")
+                    : String(localized: "Выберите тему и опишите вопрос. Ответ появится в этом чате.")
+            ) {
                 Picker("Тема", selection: $category) {
                     ForEach(Self.topics) { item in
                         Label(item.title, systemImage: item.symbol).tag(item.id)
@@ -182,7 +172,6 @@ struct SupportChat: View {
                 .adaptiveSelectionHaptic(trigger: category)
                 .disabled(pending != nil)
             }
-            .multilineTextAlignment(.center)
         }
     }
 
@@ -250,6 +239,14 @@ struct SupportChat: View {
                 next = try await api.conversation(owner, guest)
                 try checkSession(action)
             }
+            // Polling an unchanged conversation shouldn't rebuild the transcript.
+            if action == nil, !sentWithoutHistory, let ticket, let next,
+               ticket.id == next.id, ticket.status == next.status, ticket.category == next.category,
+               ticket.messages.elementsEqual(next.messages, by: { lhs, rhs in
+                   lhs.id == rhs.id && lhs.sender == rhs.sender && lhs.createdAt == rhs.createdAt && lhs.body == rhs.body
+               }) {
+                return
+            }
             ticket = next
             if let next, next.status == "open" {
                 category = next.category.isEmpty ? "other" : next.category
@@ -274,6 +271,16 @@ struct SupportChat: View {
                     : String(localized: "Не удалось загрузить чат. Нажмите «Обновить».")
             }
         }
+    }
+}
+
+// Observe typing here and in the composer, independently of the conversation history.
+private struct SupportDraftGuard: ViewModifier {
+    @Binding var draft: String
+    let sending: Bool
+
+    func body(content: Content) -> some View {
+        content.interactiveDismissDisabled(sending || !draft.isEmpty)
     }
 }
 
@@ -346,7 +353,8 @@ private struct SupportComposer: View {
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Сообщение…", text: $draft, axis: .vertical)
                     .lineLimit(1...(compact ? 2 : 5))
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
+                    .padding(.leading, 8)
                     .frame(minHeight: 44)
                     .privacySensitive()
                     .accessibilityLabel("Сообщение")

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 #if canImport(CryptoKit)
 import CryptoKit
 #else
@@ -42,7 +45,7 @@ struct BrowserLogin: Sendable {
     }
 }
 
-struct Usage: Codable, Sendable {
+struct Usage: Codable, Sendable, Equatable {
     let used: Int64?
     let total: Int64?
     let until: Date?
@@ -355,5 +358,56 @@ struct TunnelDisconnect: Codable {
         if localCoreEvents.isEmpty { result.append("coreEvents=unavailable") }
         if memory == nil && peak == nil { result.append("peakBytes=unavailable") }
         return result + checkpoints.suffix(12).map(\.description)
+    }
+}
+
+/// Keep complete grapheme clusters, including flags and joined emoji.
+struct ServerDisplayName {
+    let icon: String
+    let body: String
+    var title: String { body.isEmpty ? icon : "\(icon) \(body)" }
+
+    init(_ raw: String, fallback: () -> String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = text.first, first.unicodeScalars.contains(where: {
+            $0.properties.isEmojiPresentation || $0.value == 0xfe0f || $0.value == 0x20e3
+        }) {
+            icon = String(first)
+            body = String(text.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            icon = text.unicodeScalars.contains { (0x1f1e6...0x1f1ff).contains($0.value) } ? "🌐" : fallback()
+            body = text
+        }
+    }
+}
+
+enum SubscriptionRefreshPolicy {
+    static func isDue(now: Date, lastRefresh: Date?, lastAttempt: Date, hours: Int,
+                      enabled: Bool, deferForPower: Bool) -> Bool {
+        enabled && !deferForPower && now.timeIntervalSince(lastAttempt) >= 300
+            && now.timeIntervalSince(lastRefresh ?? .distantPast) >= Double(hours) * 3600
+    }
+}
+
+/// Cumulative process CPU time across threads. Independent of wall time spent waiting for I/O.
+enum AppCPU {
+    static func milliseconds() -> Int? {
+        var time = timespec()
+        guard clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &time) == 0 else { return nil }
+        return Int(time.tv_sec) * 1_000 + Int(time.tv_nsec) / 1_000_000
+    }
+}
+
+/// Adjacent samples from the same VPN session. Never add process lifetime peaks.
+struct CombinedFootprint {
+    static let target: UInt64 = 60_000_000
+    private(set) var current: UInt64?
+    private(set) var maximum: UInt64?
+
+    mutating func record(app: UInt64, tunnel: UInt64) {
+        let (total, overflow) = app.addingReportingOverflow(tunnel)
+        guard app > 0, tunnel > 0, !overflow else { return }
+        current = total
+        maximum = max(maximum ?? 0, total)
     }
 }

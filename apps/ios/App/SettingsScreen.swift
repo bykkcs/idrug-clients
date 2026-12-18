@@ -9,11 +9,10 @@ struct SettingsScreen: View {
     @AppStorage("autoUpdate") private var autoUpdate = true
     @AppStorage("deferLow") private var deferLow = true
     @AppStorage("hours") private var hours = 6
-    @AppStorage("locationsGrid") private var locationsGrid = false
 
     var body: some View {
         Form {
-            Section("Оформление") {
+            Section {
                 Picker(selection: $appearance) {
                     Text("Системное").tag(0)
                     Text("Светлое").tag(1)
@@ -21,19 +20,13 @@ struct SettingsScreen: View {
                 } label: {
                     SettingsLabel(title: "Тема оформления", symbol: "circle.lefthalf.filled", color: .drugMint)
                 }
-                Toggle(isOn: $locationsGrid) {
-                    SettingsLabel(title: "Локации сеткой", symbol: "square.grid.2x2.fill", color: .drugLeaf)
-                }
-            }
-
-            if #available(iOS 16.2, *) {
-                Section {
+                if #available(iOS 16.2, *) {
                     Toggle(isOn: $liveVPN) {
                         SettingsLabel(title: "Live Activity и Dynamic Island", symbol: "livephoto", color: .drugLeaf)
                     }
-                } header: {
-                    Text("Индикация статуса")
-                } footer: {
+                }
+            } footer: {
+                if #available(iOS 16.2, *), liveVPN {
                     Text("После подключения на 10 секунд показывает подтверждение на экране блокировки и в Dynamic Island.")
                 }
             }
@@ -75,40 +68,13 @@ struct SettingsScreen: View {
                 Text("Внешние подписки получают изолированный HWID только с вашего согласия при импорте.")
             }
 
-            if let issue = client.vpnIssue {
-                Section("Системный профиль VPN") {
-                    Text(issue).font(.footnote).foregroundStyle(.secondary)
-                    Button("Проверить разрешение VPN") {
-                        Task { await client.restoreVPN() }
-                    }
-                }
-            }
-
             Section {
                 NavigationLink {
                     TunnelLogView(client: client)
                 } label: {
                     SettingsLabel(title: "Журнал VPN", symbol: "list.bullet.rectangle", color: .drugLeaf)
                 }
-                Button {
-                    client.poll(diagnostics: true)
-                } label: {
-                    SettingsLabel(title: "Измерить память", symbol: "memorychip", color: .drugMint)
-                }
-                if let sample = client.appMemorySample {
-                    Text(sample).font(.body.monospacedDigit())
-                }
-                if let sample = client.memorySample {
-                    Text("VPN \(sample)").font(.body.monospacedDigit())
-                    Text("Цель для VPN — пик ниже 40 МБ с запасом 10 МБ. Пики приложения и VPN считаются отдельно с запуска каждого процесса.").font(.caption).foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("Диагностика")
-            } footer: {
-                Text("Открыть отчёт и поделиться им можно в журнале VPN.")
-            }
-
-            Section("Приложение") {
+                .accessibilityIdentifier("settings.diagnostics")
                 NavigationLink {
                     AboutView()
                 } label: {
@@ -116,18 +82,8 @@ struct SettingsScreen: View {
                 }
                 .accessibilityIdentifier("settings.about")
             }
-
-            if !client.library.servers.isEmpty {
-                Section {
-                    RemoveLibraryButton(client: client)
-                } footer: {
-                    if !client.inactive {
-                        Text("Отключите VPN перед удалением сохранённых профилей.")
-                    }
-                }
-            }
         }
         .navigationTitle("Настройки")
-        .navigationBarTitleDisplayMode(.large)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

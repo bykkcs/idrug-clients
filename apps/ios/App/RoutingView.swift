@@ -1,225 +1,54 @@
 import Network
 import SwiftUI
 
-enum RoutingSectionTab: Int, CaseIterable, Identifiable {
-    case basics = 0
-    case rules = 1
-
-    var id: Int { rawValue }
-    var title: LocalizedStringKey {
-        switch self {
-        case .basics: "Базовые"
-        case .rules: "Правила"
-        }
-    }
-}
-
-enum RulesEditorMode: Int, CaseIterable, Identifiable {
-    case list = 0
-    case text = 1
-
-    var id: Int { rawValue }
-    var title: LocalizedStringKey {
-        switch self {
-        case .list: "Список"
-        case .text: "Текст"
-        }
-    }
-}
-
 struct RoutingView: View {
-    @Environment(\.dynamicTypeSize) private var typeSize
     @ObservedObject var client: Client
-
     @AppStorage("globalSites") private var globalSites = false
-    @AppStorage("directSites") private var directSites = ""
-    @AppStorage("proxySites") private var proxySites = ""
     @AppStorage("dns") private var dns = "1.1.1.1"
     @AppStorage("killSwitch") private var killSwitch = false
     @AppStorage("ruleSniffer") private var ruleSniffer = true
     @AppStorage("ruleDnsHijack") private var ruleDnsHijack = true
     @AppStorage("ruleBlockQuic") private var ruleBlockQuic = false
 
-    @State private var activeTab = RoutingSectionTab.basics
-    @State private var editorMode = RulesEditorMode.list
-    @State private var addingTarget: RuleTarget?
-    @State private var newDomain = ""
-    @State private var domainError: LocalizedStringKey?
-    @State private var customDnsDraft = ""
-    private enum Field: Hashable { case dns, direct, proxy }
-    @FocusState private var field: Field?
-    @State private var clearingRules = false
-
-    enum RuleTarget: String, Identifiable {
-        case direct, proxy
-        var id: String { rawValue }
-        var title: LocalizedStringKey { self == .direct ? "Напрямую (без VPN)" : "Всегда через VPN" }
-    }
-
-    private struct DnsPreset: Identifiable {
-        let id: String
-        let name: String
-        let primary: String
-    }
-
-    private let dnsPresets: [DnsPreset] = [
-        DnsPreset(id: "1.1.1.1", name: "Cloudflare", primary: "1.1.1.1"),
-        DnsPreset(id: "8.8.8.8", name: "Google", primary: "8.8.8.8"),
-        DnsPreset(id: "9.9.9.9", name: "Quad9", primary: "9.9.9.9"),
-        DnsPreset(id: "94.140.14.14", name: "AdGuard DNS", primary: "94.140.14.14")
-    ]
-
-    private var dnsValid: Bool {
-        let trimmed = dns.trimmingCharacters(in: .whitespacesAndNewlines)
-        return IPv4Address(trimmed) != nil || IPv6Address(trimmed) != nil
-    }
-
-    private var directList: [String] {
-        parseDomainTokens(directSites)
-    }
-
-    private var proxyList: [String] {
-        parseDomainTokens(proxySites)
-    }
-
-    private var textRulesValid: Bool {
-        (try? SitePolicy.domains(directSites)) != nil && (try? SitePolicy.domains(proxySites)) != nil
-    }
-
     var body: some View {
         Form {
             Section {
-                Picker("Раздел маршрутизации", selection: $activeTab) {
-                    ForEach(RoutingSectionTab.allCases) { tab in
-                        Text(tab.title).tag(tab)
+                Picker("Режим сайтов", selection: $globalSites) {
+                    Text("По профилю").tag(false)
+                    Text("Всё через VPN").tag(true)
+                }
+                .pickerStyle(.menu)
+                .adaptiveSelectionHaptic(trigger: globalSites)
+
+                if !globalSites {
+                    NavigationLink("Правила доменов") { DomainRulesView() }
+                }
+
+                NavigationLink {
+                    DNSSelection(dns: $dns)
+                } label: {
+                    LabeledContent("DNS-сервер") {
+                        Text(verbatim: DNSSelection.providerName(for: dns) ?? dns)
+                            .privacySensitive()
                     }
                 }
-                .adaptivePickerStyle(compact: typeSize < .xxLarge)
-                .listRowBackground(Color.clear)
-            }
-
-            if client.vpnLoaded && !client.inactive {
-                Section {
-                    Label {
-                        Text("Изменения маршрутизации и DNS вступят в силу при следующем подключении.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    } icon: {
-                        Image(systemName: "info.circle.fill")
-                            .foregroundStyle(Color.drugMint)
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    if globalSites {
+                        Text("Весь трафик идёт через VPN, прямые правила профиля отключаются (балансировка сохраняется).")
+                    } else {
+                        Text("Используются Smart-правила выбранного профиля и ваши пользовательские домены с приоритетом.")
+                    }
+                    if client.vpnLoaded && !client.inactive {
+                        Label("Изменения маршрутизации и DNS вступят в силу при следующем подключении.", systemImage: "info.circle.fill")
                     }
                 }
             }
-
-            websiteModeSection
-
-            if activeTab == .basics {
-                dnsProviderSection
-                systemRulesSection
-                smartGeoSection
-            } else {
-                rulesTabSections
-            }
+            systemRulesSection
+            smartGeoSection
         }
-        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Маршруты")
         .navigationBarTitleDisplayMode(.large)
-        .toolbar {
-            if activeTab == .rules && !globalSites {
-                ToolbarItem(placement: .topBarTrailing) {
-                    presetsMenu
-                }
-            }
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button("Готово") { field = nil }
-            }
-        }
-        .sheet(item: $addingTarget) { target in
-            addDomainSheet(for: target)
-        }
-        .onAppear {
-            customDnsDraft = dns
-        }
-    }
-
-    // MARK: - Website routing
-
-    private var websiteModeSection: some View {
-        Section {
-            Picker("Режим сайтов", selection: $globalSites) {
-                Text("По профилю").tag(false)
-                Text("Всё через VPN").tag(true)
-            }
-            .pickerStyle(.inline)
-            .adaptiveSelectionHaptic(trigger: globalSites)
-        } header: {
-            Text("Маршрутизация сайтов")
-        } footer: {
-            if globalSites {
-                Text("Весь трафик идёт через VPN, прямые правила профиля отключаются (балансировка сохраняется).")
-            } else {
-                Text("Используются Smart-правила выбранного профиля и ваши пользовательские домены с приоритетом.")
-            }
-        }
-    }
-
-    // MARK: - Basics Tab
-
-    private var dnsProviderSection: some View {
-        Section {
-            ForEach(dnsPresets) { preset in
-                Button {
-                    dns = preset.primary
-                    customDnsDraft = preset.primary
-                } label: {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(preset.name)
-                                .font(.body)
-                                .foregroundStyle(.primary)
-                            Text(preset.primary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if dns.trimmingCharacters(in: .whitespacesAndNewlines) == preset.primary {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(Color.drugLeaf)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(dns.trimmingCharacters(in: .whitespacesAndNewlines) == preset.primary ? .isSelected : [])
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Свой DNS").font(.subheadline)
-                TextField("1.1.1.1", text: $customDnsDraft)
-                    .keyboardType(.asciiCapable)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .focused($field, equals: .dns)
-                    .accessibilityLabel("Свой DNS")
-                    .privacySensitive()
-                    .onChange(of: customDnsDraft) { next in
-                        let cleaned = next.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if IPv4Address(cleaned) != nil || IPv6Address(cleaned) != nil {
-                            dns = cleaned
-                        }
-                    }
-                if !dnsValid || customDnsDraft.trimmingCharacters(in: .whitespacesAndNewlines) != dns {
-                    Label("Адрес не сохранён. Проверьте формат IPv4 или IPv6.", systemImage: "exclamationmark.triangle")
-                        .font(.footnote)
-                }
-            }
-        } header: {
-            Text("DNS-сервер")
-        } footer: {
-            Text("Укажите IPv4 или IPv6 адрес. Некорректный ввод не перезапишет рабочий DNS.")
-        }
     }
 
     private var systemRulesSection: some View {
@@ -267,22 +96,142 @@ struct RoutingView: View {
         } header: {
             Text("Smart · GeoIP и GeoSite")
         } footer: {
-            Text("Базы автоматически проверяются раз в сутки и применяются при следующем запуске Smart.")
+            Text("Для профилей Smart автоматическая проверка доступна раз в сутки при отключённом VPN. Изменения вступят в силу при следующем подключении.")
         }
     }
+}
 
-    // MARK: - Rules
+private struct DNSSelection: View {
+    @Binding var dns: String
+    @State private var customDnsDraft = ""
+    @FocusState private var editing: Bool
 
-    @ViewBuilder private var rulesTabSections: some View {
-        if globalSites {
+    private struct Preset: Identifiable {
+        let name: String
+        let id: String
+    }
+
+    private static let presets = [
+        Preset(name: "Cloudflare", id: "1.1.1.1"),
+        Preset(name: "Google", id: "8.8.8.8"),
+        Preset(name: "Quad9", id: "9.9.9.9"),
+        Preset(name: "AdGuard DNS", id: "94.140.14.14")
+    ]
+
+    static func providerName(for dns: String) -> String? {
+        presets.first { $0.id == dns }?.name
+    }
+
+    private var dnsValid: Bool {
+        let trimmed = dns.trimmingCharacters(in: .whitespacesAndNewlines)
+        return IPv4Address(trimmed) != nil || IPv6Address(trimmed) != nil
+    }
+
+    var body: some View {
+        Form {
             Section {
-                EmptyStateView(
-                    String(localized: "Режим «Всё через VPN»"),
-                    systemImage: "globe",
-                    description: String(localized: "Выберите «По профилю», чтобы настроить списки доменов.")
-                )
+                Picker("DNS-сервер", selection: $dns) {
+                    ForEach(Self.presets) { preset in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: preset.name)
+                            Text(verbatim: preset.id)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .tag(preset.id)
+                    }
+                    if Self.providerName(for: dns) == nil {
+                        Text("Свой DNS").tag(dns)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.inline)
+                .onChange(of: dns) { next in
+                    if customDnsDraft != next { customDnsDraft = next }
+                }
             }
-        } else {
+            Section {
+                TextField("1.1.1.1", text: $customDnsDraft)
+                    .keyboardType(.asciiCapable)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .focused($editing)
+                    .accessibilityLabel("Свой DNS")
+                    .privacySensitive()
+                    .onChange(of: customDnsDraft) { next in
+                        let cleaned = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if IPv4Address(cleaned) != nil || IPv6Address(cleaned) != nil {
+                            dns = cleaned
+                        }
+                    }
+            } header: {
+                Text("Свой DNS")
+            } footer: {
+                if !dnsValid || customDnsDraft.trimmingCharacters(in: .whitespacesAndNewlines) != dns {
+                    Label("Адрес не сохранён. Проверьте формат IPv4 или IPv6.", systemImage: "exclamationmark.triangle")
+                } else {
+                    Text("Укажите IPv4 или IPv6 адрес. Некорректный ввод не перезапишет рабочий DNS.")
+                }
+            }
+        }
+        .navigationTitle("DNS-сервер")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { customDnsDraft = dns }
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Готово") { editing = false }
+            }
+        }
+    }
+}
+
+private enum RulesEditorMode: Int, CaseIterable, Identifiable {
+    case list = 0
+    case text = 1
+
+    var id: Int { rawValue }
+    var title: LocalizedStringKey {
+        switch self {
+        case .list: "Список"
+        case .text: "Текст"
+        }
+    }
+}
+
+private struct DomainRulesView: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @AppStorage("directSites") private var directSites = ""
+    @AppStorage("proxySites") private var proxySites = ""
+    @State private var editorMode = RulesEditorMode.list
+    @State private var addingTarget: RuleTarget?
+    @State private var newDomain = ""
+    @State private var domainError: LocalizedStringKey?
+    private enum Field: Hashable { case direct, proxy }
+    @FocusState private var field: Field?
+    @State private var clearingRules = false
+
+    enum RuleTarget: String, Identifiable {
+        case direct, proxy
+        var id: String { rawValue }
+        var title: LocalizedStringKey { self == .direct ? "Напрямую (без VPN)" : "Всегда через VPN" }
+    }
+
+    private var directList: [String] {
+        parseDomainTokens(directSites)
+    }
+
+    private var proxyList: [String] {
+        parseDomainTokens(proxySites)
+    }
+
+    private var textRulesValid: Bool {
+        (try? SitePolicy.domains(directSites)) != nil && (try? SitePolicy.domains(proxySites)) != nil
+    }
+
+    var body: some View {
+        Form {
             Section {
                 Picker("Формат редактора", selection: $editorMode) {
                     ForEach(RulesEditorMode.allCases) { mode in
@@ -333,6 +282,21 @@ struct RoutingView: View {
                     }
                 }
             }
+        }
+        .navigationTitle("Правила доменов")
+        .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                presetsMenu
+            }
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Готово") { field = nil }
+            }
+        }
+        .sheet(item: $addingTarget) { target in
+            addDomainSheet(for: target)
         }
     }
 

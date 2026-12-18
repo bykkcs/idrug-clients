@@ -23,15 +23,12 @@ final class ClientTests: XCTestCase {
         XCTAssertTrue(add.waitForExistence(timeout: 20))
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: add)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 15), .completed)
-        XCTAssertTrue(app.buttons["vpn.power"].exists)
-        XCTAssertTrue(app.buttons["tab.support"].exists)
+        XCTAssertFalse(app.buttons["tab.support"].exists)
+        XCTAssertFalse(app.tabBars.buttons["Настройки"].exists)
+        XCTAssertTrue(app.navigationBars.buttons["import.add"].exists)
         photo("Empty")
 
         add.tap()
-        let manual = app.buttons["Файл или вручную"]
-        XCTAssertTrue(manual.waitForExistence(timeout: 10))
-        manual.tap()
-
         let submit = app.buttons["import.submit"]
         XCTAssertTrue(submit.waitForExistence(timeout: 20))
         photo("Import")
@@ -39,29 +36,66 @@ final class ClientTests: XCTestCase {
 
         let servers = app.buttons["vpn.servers"]
         XCTAssertTrue(servers.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["vpn.power"].exists)
+        XCTAssertTrue(servers.label.contains("🧠"))
         servers.tap()
         let server = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "VLESS")).firstMatch
         XCTAssertTrue(server.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["Выбрано"].exists)
+        let menu = app.buttons["locations.menu"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 10))
         photo("Locations")
+        menu.tap()
+        let list = app.buttons["Список"]
+        XCTAssertTrue(list.waitForExistence(timeout: 5))
+        list.tap()
+        photo("List")
+        menu.tap()
+        app.buttons["Сетка"].tap()
 
         app.swipeUp()
         photo("Scrolled")
 
         app.swipeDown()
+        app.tabBars.buttons["Маршруты"].tap()
+        XCTAssertTrue(app.navigationBars["Маршруты"].waitForExistence(timeout: 10))
+        XCTAssertFalse(add.exists)
+        XCTAssertFalse(app.buttons["tab.support"].exists)
+        photo("Routes")
         app.tabBars.buttons["Профиль"].tap()
         XCTAssertTrue(app.buttons["Войти через Google"].waitForExistence(timeout: 12))
         photo("Account")
 
-        app.tabBars.buttons["Настройки"].tap()
+        XCTAssertFalse(add.exists)
+        XCTAssertTrue(app.navigationBars.buttons["tab.support"].exists)
+        app.navigationBars.buttons["profile.settings"].tap()
+        XCTAssertTrue(app.navigationBars["Настройки"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.switches["Локации сеткой"].exists)
         let about = app.buttons["settings.about"]
         if !about.isHittable { app.swipeUp() }
         XCTAssertTrue(about.waitForExistence(timeout: 12))
         photo("Settings")
+        app.buttons["settings.diagnostics"].tap()
+        let sample = app.staticTexts["memory.app"]
+        XCTAssertTrue(sample.waitForExistence(timeout: 10))
+        let reading = XCTAttachment(string: sample.label)
+        reading.name = "App memory after fixture import and tab navigation"
+        reading.lifetime = .keepAlways
+        self.add(reading)
+        photo("Diagnostics")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(about.waitForExistence(timeout: 10))
+        if !about.isHittable { app.swipeUp() }
         about.tap()
         XCTAssertTrue(app.staticTexts["AmneziaWG"].waitForExistence(timeout: 12))
         app.navigationBars.buttons.firstMatch.tap()
 
-        app.buttons["tab.support"].tap()
+        XCTAssertTrue(app.navigationBars["Настройки"].waitForExistence(timeout: 10))
+        app.navigationBars.buttons.firstMatch.tap()
+        let support = app.buttons["tab.support"]
+        XCTAssertTrue(support.waitForExistence(timeout: 10))
+        if !support.isHittable { app.swipeUp() }
+        support.tap()
         XCTAssertTrue(app.navigationBars["Поддержка"].waitForExistence(timeout: 12))
     }
 }

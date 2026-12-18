@@ -1,143 +1,92 @@
+import ImageIO
 import SwiftUI
 
 extension Root {
     var account: some View {
-        List {
+        Group {
             if client.signedIn {
-                if client.account.isEmpty && client.busy {
-                    ProgressView("Обновляем профиль…")
-                } else {
-                    profileHeaderSection
-                    subscriptionSummarySection
-                    PricingPromoSection(client: client)
-                    accessAndDevicesSection
-                    linkedAccountsSection
+                List {
+                    if client.account.isEmpty {
+                        accountLoadState
+                    } else {
+                        profileHeaderSection
+                        subscriptionSummarySection
+                        accessAndDevicesSection
+                        LinkedAccounts(client: client)
+                    }
+                    signOutSection
                 }
-                signOutSection
+                .refreshable { await client.refreshAccount() }
             } else {
-                signInSection
-            }
-            if !client.library.official && !client.library.servers.isEmpty {
-                importedSection
+                List { signInSection }
             }
         }
         .listStyle(.insetGrouped)
-        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Профиль")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if client.signedIn {
-                    if client.busy {
-                        ProgressView()
-                    } else {
-                        Button("Обновить", systemImage: "arrow.clockwise") {
-                            client.run {
-                                if let jwt = Vault.token {
-                                    try await client.refresh(jwt)
-                                }
-                            }
-                        }
-                    }
+                Button { showSupport = true } label: {
+                    Label("Поддержка", systemImage: "bubble.left.and.bubble.right")
                 }
+                .accessibilityHint("Открывает чат с поддержкой")
+                .accessibilityIdentifier("tab.support")
+                NavigationLink {
+                    SettingsScreen(client: client)
+                } label: {
+                    Label("Настройки", systemImage: "gearshape")
+                }
+                .accessibilityIdentifier("profile.settings")
             }
         }
     }
 
-    // MARK: - Header
+    private var accountLoadState: some View {
+        Section {
+            if client.busy || !client.vpnLoaded {
+                ProgressView("Обновляем профиль…")
+            } else {
+                Label("Не удалось получить данные профиля", systemImage: "exclamationmark.triangle")
+                Button("Повторить") {
+                    Task { await client.refreshAccount() }
+                }
+            }
+        }
+    }
 
     private var profileHeaderSection: some View {
         Section {
-            VStack(spacing: 10) {
-                profileAvatar
-                    .frame(width: 80, height: 80)
-                    .clipShape(Circle())
-                    .accessibilityHidden(true)
-
-                VStack(spacing: 3) {
-                    Text(client.account.isEmpty ? "iDrug" : client.account)
-                        .font(.title2.weight(.bold))
-                    if !client.email.isEmpty {
-                        Text(client.email)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .multilineTextAlignment(.center)
+            AccountIdentity(name: client.account, detail: client.email, url: client.photo, guest: false)
                 .privacySensitive()
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .listRowBackground(Color.clear)
-        }
-    }
-
-    @ViewBuilder private var profileAvatar: some View {
-        if let url = client.photo {
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().scaledToFill()
-                case .failure, .empty:
-                    avatarMonogram
-                @unknown default:
-                    avatarMonogram
-                }
-            }
-        } else {
-            avatarMonogram
-        }
-    }
-
-    private var avatarMonogram: some View {
-        ZStack {
-            Circle().fill(Color.drugForest)
-            Text(String((client.account.isEmpty ? "I" : client.account).prefix(1)).uppercased())
-                .font(.largeTitle.weight(.semibold))
-                .minimumScaleFactor(0.5)
-                .lineLimit(1)
-                .foregroundStyle(.white)
         }
     }
 
     private var subscriptionSummarySection: some View {
-        Section("Подписка iDrug") {
-            switch client.subscriptionStatus {
-            case "active":
-                Label("Подписка активна", systemImage: "checkmark.seal.fill")
-                    .foregroundStyle(Color.drugLeaf)
-            case "expired":
-                Label("Подписка истекла", systemImage: "clock.badge.exclamationmark")
-            default:
-                if client.account.isEmpty {
-                    Label("Не удалось получить данные профиля", systemImage: "exclamationmark.triangle")
-                    Button("Повторить") {
-                        client.run {
-                            guard let jwt = Vault.token else { throw ApiError.loginRequired }
-                            try await client.refresh(jwt)
-                        }
-                    }
-                    .disabled(client.busy)
-                } else {
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                switch client.subscriptionStatus {
+                case "active":
+                    Label("Подписка активна", systemImage: "checkmark.seal.fill")
+                        .foregroundStyle(Color.drugLeaf)
+                case "expired":
+                    Label("Подписка истекла", systemImage: "clock.badge.exclamationmark")
+                default:
                     Label("Статус подписки не подтверждён", systemImage: "person.crop.circle")
                 }
-            }
-
-            if !client.expiry.isEmpty {
-                LabeledContent("Дата окончания", value: formatISODate(client.expiry))
-            }
-            if let days = client.daysLeft, days >= 0 {
-                LabeledContent("Дней осталось", value: days.formatted())
-                    .monospacedDigit()
-            }
-
-            if client.library.servers.isEmpty && client.inactive {
-                Button {
-                    client.run { try await client.restoreSubscription() }
-                } label: {
-                    SettingsLabel(title: "Загрузить локации на iPhone", symbol: "arrow.down.circle.fill", color: .drugMint)
+                if !client.expiry.isEmpty {
+                    LabeledContent("Дата окончания", value: formatISODate(client.expiry))
+                        .font(.subheadline)
                 }
-                .disabled(client.locationChangesBlocked)
+                if let days = client.daysLeft, days >= 0 {
+                    LabeledContent("Дней осталось", value: days.formatted())
+                        .font(.subheadline.monospacedDigit())
+                }
+            }
+            .padding(.vertical, 4)
+            NavigationLink {
+                PlanScreen(client: client)
+            } label: {
+                SettingsLabel(title: "Управление тарифом", symbol: "creditcard.fill", color: .drugLeaf)
             }
         }
     }
@@ -160,27 +109,6 @@ extension Root {
                 Benefits(client: client)
             } label: {
                 SettingsLabel(title: "Семья и рефералы", symbol: "person.2.fill", color: .drugLeaf)
-            }
-        }
-    }
-
-    @ViewBuilder private var linkedAccountsSection: some View {
-        if client.google || !client.telegram.isEmpty {
-            Section("Способы входа") {
-                if client.google {
-                    LabeledContent {
-                        ContentBadgePill(String(localized: "Подключён"), symbol: "checkmark", tone: .success)
-                    } label: {
-                        SettingsLabel(title: "Google", symbol: "person.badge.key.fill", color: .drugMint)
-                    }
-                }
-                if !client.telegram.isEmpty {
-                    LabeledContent {
-                        ContentBadgePill(String(localized: "Подключён"), symbol: "paperplane.fill", tone: .accent)
-                    } label: {
-                        SettingsLabel(title: "Telegram", symbol: "paperplane.fill", color: .blue)
-                    }
-                }
             }
         }
     }
@@ -216,62 +144,28 @@ extension Root {
 
     private var signInSection: some View {
         Section {
-            VStack(spacing: 18) {
-                Image(systemName: "person.crop.circle.badge.checkmark")
-                    .font(.largeTitle)
-                    .accessibilityHidden(true)
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(Color.drugMint)
-                    .padding(.top, 8)
-
-                VStack(spacing: 6) {
-                    Text("Аккаунт iDrug")
-                        .font(.title2.weight(.bold))
-                    Text("Войдите, чтобы синхронизировать Smart-подписку, устройства, семью и бонусы.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-
+            VStack(alignment: .leading, spacing: 16) {
+                AccountIdentity(
+                    name: String(localized: "Аккаунт iDrug"),
+                    detail: String(localized: "Управляйте подпиской и устройствами."),
+                    url: nil, guest: true
+                )
                 if client.loginActive {
-                    VStack(spacing: 12) {
-                        ProgressView("Ожидаем подтверждение входа…")
-                        Button("Отменить") {
-                            client.cancelLogin()
-                        }
+                    ProgressView("Ожидаем подтверждение входа…")
+                    Button("Отменить") { client.cancelLogin() }
                         .contentSecondaryButton()
-                    }
                 } else if client.busy {
                     ProgressView("Проверяем данные…")
                 } else {
-                    Button {
-                        client.googleLogin()
-                    } label: {
-                        Label("Войти через Google", systemImage: "person.badge.key.fill")
+                    Button { client.googleLogin() } label: {
+                        Text("Войти через Google")
+                            .font(.headline)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
                     }
                     .contentPrimaryButton()
-                    .disabled(client.busy)
                 }
-                Link("Политика конфиденциальности", destination: URL(string: "https://idrug.pw/privacy")!)
-                    .font(.footnote)
-                    .buttonStyle(.borderless)
-                    .frame(minHeight: 44)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 12)
-            .listRowBackground(Color.clear)
-        }
-    }
-
-    private var importedSection: some View {
-        Section("На этом iPhone") {
-            NavigationLink {
-                ImportedLocations(client: client)
-            } label: {
-                LabeledContent("Импортированные локации", value: client.library.servers.count.formatted())
-            }
+            .padding(.vertical, 8)
         }
     }
 
@@ -280,9 +174,93 @@ extension Root {
     }
 }
 
+private struct AccountIdentity: View {
+    let name: String
+    let detail: String
+    let url: URL?
+    let guest: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.displayScale) private var scale
+    @State private var thumbnail: CGImage?
+    @State private var loadedURL: URL?
+
+    var body: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 14))
+        layout {
+            avatar
+                .frame(width: 56, height: 56)
+                .clipShape(Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(name).font(.title3.weight(.semibold))
+                if !detail.isEmpty {
+                    Text(detail).font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+        .task(id: url) {
+            guard loadedURL != url else { return }
+            loadedURL = nil
+            thumbnail = nil
+            guard let url else { return }
+            let pixels = Int((56 * scale).rounded(.up))
+            guard let image = try? await accountThumbnail(url: url, pixels: pixels),
+                  !Task.isCancelled else { return }
+            loadedURL = url
+            thumbnail = image
+        }
+    }
+
+    @ViewBuilder private var avatar: some View {
+        if guest {
+            Image(systemName: "person.crop.circle.fill")
+                .resizable()
+                .scaledToFit()
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(Color.drugLeaf)
+        } else if loadedURL == url, let thumbnail {
+            Image(decorative: thumbnail, scale: scale)
+                .resizable()
+                .scaledToFill()
+        } else {
+            Circle().fill(Color.drugForest)
+                .overlay {
+                    Text(String(name.prefix(1)).uppercased())
+                        .font(.title.weight(.semibold))
+                        .minimumScaleFactor(0.5)
+                        .lineLimit(1)
+                        .foregroundStyle(.white)
+                }
+        }
+    }
+}
+
+// Decode only the display-sized thumbnail, outside the UI actor. No client headers or cookies.
+@concurrent
+private func accountThumbnail(url: URL, pixels: Int) async throws -> CGImage? {
+    guard url.scheme == "https", url.user == nil, url.password == nil else { return nil }
+    let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+    let (data, response) = try await ApiClient.bounded(request, limit: 2 * 1024 * 1024, cookies: false)
+    try Task.checkCancellation()
+    guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+          let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+    let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceShouldCacheImmediately: true,
+        kCGImageSourceThumbnailMaxPixelSize: pixels
+    ]
+    return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+}
+
 // MARK: - Pricing and promo codes
 
-private struct PricingPromoSection: View {
+private struct PlanScreen: View {
     @ObservedObject var client: Client
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var phase
@@ -291,6 +269,7 @@ private struct PricingPromoSection: View {
     }
 
     @State private var paymentStage = PaymentStage.idle
+    @State private var request: Task<Void, Never>?
     @State private var selectedDuration: UInt32 = 30
     @State private var promoCode = ""
     @State private var promoBusy = false
@@ -313,7 +292,12 @@ private struct PricingPromoSection: View {
 
     var body: some View {
         let durations = client.prices.keys.sorted()
-        Section {
+        // The server might omit the default 30-day offer.
+        let selection = Binding<UInt32>(
+            get: { client.prices[selectedDuration] != nil ? selectedDuration : durations.first ?? selectedDuration },
+            set: { selectedDuration = $0 }
+        )
+        Form {
             if durations.isEmpty {
                 if client.busy {
                     ProgressView("Получаем тарифы…")
@@ -322,61 +306,61 @@ private struct PricingPromoSection: View {
                         .foregroundStyle(.secondary)
                 }
             } else {
-                // Prices can arrive after this section appears, without the default 30-day plan.
-                let selection = Binding<UInt32>(
-                    get: { client.prices[selectedDuration] == nil ? (durations.first ?? selectedDuration) : selectedDuration },
-                    set: { selectedDuration = $0 }
-                )
-                Picker("Тариф", selection: selection) {
-                    ForEach(durations, id: \.self) { days in
-                        if let price = client.prices[days] {
-                            Text("\(planTitle(days)) · \(price.formatted()) ₽").tag(days)
+                Section {
+                    Picker("Тариф", selection: selection) {
+                        ForEach(durations, id: \.self) { days in
+                            if let price = client.prices[days] {
+                                Text(verbatim: "\(planTitle(days)) · \(price.formatted()) ₽").tag(days)
+                            }
                         }
                     }
-                }
-                .pickerStyle(.inline)
-                .disabled(blocked)
-                .adaptiveSelectionHaptic(trigger: selectedDuration)
-
-                TextField("Промокод", text: $promoCode)
-                    .textInputAutocapitalization(.characters)
-                    .autocorrectionDisabled()
-                    .privacySensitive()
+                    .pickerStyle(.inline)
                     .disabled(blocked)
-                    .submitLabel(.done)
-                    .onSubmit { applyPromo() }
-                if !promo.isEmpty {
-                    if promoBusy {
-                        ProgressView("Проверяем промокод…")
-                    } else if let quote = currentQuote {
-                        LabeledContent("Итого", value: "\(quote.finalPriceRub.formatted()) ₽")
-                            .font(.headline.monospacedDigit())
-                        if quote.discountRub > 0 {
-                            LabeledContent("Скидка", value: "\(quote.discountRub.formatted()) ₽")
-                        }
-                        if quote.bonusDays > 0 {
-                            LabeledContent("Бонусные дни", value: quote.bonusDays.formatted())
-                        }
-                    } else {
-                        Button("Применить промокод") { applyPromo() }
-                            .disabled(blocked)
-                        if let promoError { failure(promoError) }
-                    }
+                    .adaptiveSelectionHaptic(trigger: selectedDuration)
                 }
+                Section {
+                    TextField("Промокод", text: $promoCode)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .privacySensitive()
+                        .disabled(blocked)
+                        .submitLabel(.done)
+                        .onSubmit { applyPromo() }
+                    if !promo.isEmpty {
+                        if promoBusy {
+                            ProgressView("Проверяем промокод…")
+                        } else if let quote = currentQuote {
+                            LabeledContent("Итого", value: "\(quote.finalPriceRub.formatted()) ₽")
+                                .font(.headline.monospacedDigit())
+                            if quote.discountRub > 0 {
+                                LabeledContent("Скидка", value: "\(quote.discountRub.formatted()) ₽")
+                            }
+                            if quote.bonusDays > 0 {
+                                LabeledContent("Бонусные дни", value: quote.bonusDays.formatted())
+                            }
+                        } else {
+                            Button("Применить промокод") { applyPromo() }
+                                .disabled(blocked)
+                            if let promoError { failure(promoError) }
+                        }
+                    }
 
-                paymentControl
-                if let payError { failure(payError) }
+                    paymentControl
+                    if let payError { failure(payError) }
+                } footer: {
+                    Text("Оплата откроется в браузере. После возвращения проверьте срок подписки в профиле.")
+                }
             }
 
             Link(destination: URL(string: "https://idrug.pw/profile")!) {
                 SettingsLabel(title: "Личный кабинет на сайте", symbol: "safari.fill", color: .drugMint)
             }
-        } header: {
-            Text("Управление тарифом")
-        } footer: {
-            Text("Оплата откроется в браузере. После возвращения проверьте срок подписки в профиле.")
         }
+        .navigationTitle("Управление тарифом")
+        .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
         .onAppear { selectAvailablePlan() }
+        .onDisappear { request?.cancel() }
         .onChange(of: client.prices) { _ in
             selectAvailablePlan()
             resetQuote()
@@ -413,7 +397,7 @@ private struct PricingPromoSection: View {
         paymentStage = .idle
         client.run {
             guard let token = Vault.token else { throw ApiError.loginRequired }
-            try await client.refresh(token)
+            try await client.refresh(token, afterPayment: true)
         }
     }
 
@@ -452,14 +436,18 @@ private struct PricingPromoSection: View {
         let owner = Vault.token
         paymentStage = .requesting
         payError = nil
-        Task {
-            defer { if paymentStage == .requesting { paymentStage = .idle } }
+        request = Task {
+            defer {
+                request = nil
+                if paymentStage == .requesting { paymentStage = .idle }
+            }
             do {
                 let url = try await ApiClient.shared.createPayment(
                     duration: duration,
                     promoCode: appliedPromo,
                     token: owner
                 )
+                try Task.checkCancellation()
                 guard owner == Vault.token, client.signedIn else { return }
                 paymentStage = .opening
                 openURL(url) { accepted in
@@ -474,6 +462,7 @@ private struct PricingPromoSection: View {
             } catch is CancellationError {
                 return
             } catch {
+                guard !Task.isCancelled else { return }
                 payError = String(localized: "Не удалось получить ссылку на оплату. Повторите попытку.")
             }
         }
@@ -496,15 +485,20 @@ private struct PricingPromoSection: View {
         let owner = Vault.token
         promoBusy = true
         resetQuote()
-        Task {
-            defer { promoBusy = false }
+        request = Task {
+            defer {
+                request = nil
+                promoBusy = false
+            }
             do {
                 let response = try await ApiClient.shared.validatePromo(duration: duration, code: code, token: owner)
+                try Task.checkCancellation()
                 guard owner == Vault.token, selectedDuration == duration, code == promo else { return }
                 quote = response
             } catch is CancellationError {
                 return
             } catch {
+                guard !Task.isCancelled else { return }
                 promoError = String(localized: "Не удалось применить промокод. Проверьте код и выбранный тариф.")
             }
         }
@@ -573,7 +567,7 @@ private struct DevicesSheetView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     if client.busy {
                         ProgressView()
-                    } else {
+                    } else if !client.account.isEmpty {
                         Button("Обновить", systemImage: "arrow.clockwise") {
                             client.run {
                                 guard let jwt = Vault.token else { throw ApiError.loginRequired }
@@ -667,7 +661,7 @@ private struct DevicesSheetView: View {
     }
 }
 
-private struct ImportedLocations: View {
+struct ImportedLocations: View {
     @ObservedObject var client: Client
     @Environment(\.dismiss) private var dismiss
     @State private var selected = Set<String>()
@@ -698,8 +692,8 @@ private struct ImportedLocations: View {
             } header: {
                 if client.library.source != nil { Text("Внешняя подписка") }
             } footer: {
-                if client.vpnIssue != nil {
-                    Text("Проверьте доступ к профилю VPN в настройках.")
+                if let issue = client.vpnIssue {
+                    Text(issue)
                 } else if !client.inactive {
                     Text("Для удаления отключите VPN.")
                 } else if client.library.source != nil {

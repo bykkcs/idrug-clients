@@ -62,6 +62,16 @@ extension Client {
     }
 
     func googleLogin() {
+        guard !signedIn else { return }
+        startGoogle(linkToken: nil)
+    }
+
+    func linkGoogle() {
+        guard signedIn, !google, let token = Vault.token, !token.isEmpty else { return }
+        startGoogle(linkToken: token)
+    }
+
+    private func startGoogle(linkToken: String?) {
         guard !busy, !loginActive else { return }
         AppDelegate.configureFirebaseIfNeeded()
         guard let config = FirebaseApp.app()?.options,
@@ -116,23 +126,45 @@ extension Client {
                 withIDToken: token,
                 accessToken: result.user.accessToken.tokenString
             )
+            var linked = false
+            defer {
+                if linkToken != nil && !linked { self.clearGoogle() }
+            }
             do {
+                if let linkToken {
+                    guard self.signedIn, Vault.token == linkToken else { throw ApiError.stale }
+                }
                 let session = try await Auth.auth().signIn(with: credential)
                 let firebase = try await session.user.getIDToken(forcingRefresh: true)
                 self.record("Firebase Auth: токен получен, обмен с сервером iDrug")
                 let versionCode = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 16
-                let body: [String: Any] = [
+                var body: [String: Any] = [
                     "idToken": firebase,
                     "redirect": "ios",
                     "platform": "ios",
                     "packageName": config.bundleID,
                     "versionCode": versionCode
                 ]
+                if let linkToken {
+                    guard self.signedIn, Vault.token == linkToken else { throw ApiError.stale }
+                    body["linkExisting"] = true
+                }
                 let data = try await ApiClient.shared.request(
                     path: "/auth/firebase",
                     method: "POST",
-                    body: JSONSerialization.data(withJSONObject: body)
+                    body: JSONSerialization.data(withJSONObject: body),
+                    token: linkToken
                 )
+                if let linkToken {
+                    // Verify against the original session. Never adopt another account's JWT.
+                    try await self.refreshLinkedAccounts(linkToken)
+                    guard self.google, let address = session.user.email,
+                          self.email.caseInsensitiveCompare(address) == .orderedSame else {
+                        throw ApiError.networkError(String(localized: "Привязка Google не подтверждена. Проверьте профиль."))
+                    }
+                    linked = true
+                    return
+                }
                 guard let jwt = SessionExchange.token(data) else {
                     self.record("Backend /auth/firebase: ответ без JWT")
                     throw ApiError.invalidResponse

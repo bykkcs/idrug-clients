@@ -7,6 +7,70 @@ import Crypto
 #endif
 
 final class ParserTests: XCTestCase {
+    func testChoicesAreSmallAndBoundToOneSavedLibrary() throws {
+        let payload = Data(repeating: 42, count: 128 * 1024)
+        let a = Server(id: "a", name: "One", kind: "Test", config: payload, favorite: true)
+        let b = Server(id: "b", name: "Two", kind: "Test", config: payload)
+        var state = LibraryState(servers: [a, b], selected: a.id)
+        XCTAssertNil(LibraryChoices(state))
+        state.generation = UUID()
+        let persisted = try JSONEncoder().encode(state)
+        state.selected = b.id
+        state.servers[0].favorite = false
+        state.servers[1].favorite = true
+        let data = try JSONEncoder().encode(XCTUnwrap(LibraryChoices(state)))
+        XCTAssertLessThan(data.count, 256)
+        let overlay = try JSONDecoder().decode(LibraryChoices.self, from: data)
+        var restored = try JSONDecoder().decode(LibraryState.self, from: persisted)
+        overlay.apply(to: &restored)
+        XCTAssertEqual(restored.selected, b.id)
+        XCTAssertEqual(restored.servers, state.servers)
+        var replaced = try JSONDecoder().decode(LibraryState.self, from: persisted)
+        replaced.generation = UUID()
+        overlay.apply(to: &replaced)
+        XCTAssertEqual(replaced.selected, a.id)
+        XCTAssertEqual(replaced.servers, [a, b])
+        replaced.generation = state.generation
+        replaced.servers = [a]
+        overlay.apply(to: &replaced)
+        XCTAssertEqual(replaced.selected, a.id)
+        XCTAssertEqual(replaced.servers, [a])
+    }
+
+    func testTransferOnlyUnambiguousRotatedChoices() {
+        func server(_ id: String, _ name: String, smart: Bool = false, favorite: Bool = false) -> Server {
+            Server(id: id, name: name, kind: "Test", config: Data(), favorite: favorite, isSmart: smart)
+        }
+        let state = LibraryState(servers: [
+            server("1", "Finland"), server("2", "Finland", smart: true, favorite: true),
+            server("3", "France", favorite: true), server("4", "France"),
+            server("5", "Canada", favorite: true), server("6", "Singapore"), server("7", "Italy", favorite: true)
+        ], selected: "1")
+        let updated = [
+            server("a", "Finland"), server("b", "Finland", smart: true),
+            server("c", "France"), server("d", "Canada"), server("e", "Canada"), server("f", "Canada"),
+            server("g", "Singapore"), server("7", "Italy")
+        ]
+        let moves = state.rotatedChoices(in: updated, ids: Set(updated.map(\.id)))
+        XCTAssertEqual(moves, ["1": "a", "2": "b"])
+    }
+
+    func testLibraryWithoutSelectionRestoresFavorites() throws {
+        let server = Server(id: "legacy", name: "Test", kind: "Test", config: Data())
+        var state = LibraryState(servers: [server])
+        state.generation = UUID()
+        var edited = state
+        edited.servers[0].favorite = true
+        try XCTUnwrap(LibraryChoices(edited)).apply(to: &state)
+        XCTAssertTrue(state.servers[0].favorite)
+        XCTAssertTrue(state.selected.isEmpty)
+        edited.selected = "missing"
+        edited.servers[0].favorite = false
+        try XCTUnwrap(LibraryChoices(edited)).apply(to: &state)
+        XCTAssertTrue(state.servers[0].favorite)
+        XCTAssertTrue(state.selected.isEmpty)
+    }
+
     func testResourceArchiveMigratesAndRoundTripsLibrary() throws {
         let rows = (0..<1200).map { "domain:host-\($0).example.org" }
         let table: ResourceTable = ["domain": ["ru-proxy": rows], "ip": ["private": ["10.0.0.0/8"]]]
@@ -357,6 +421,38 @@ final class SubscriptionNoticeTests: XCTestCase {
 }
 
 final class SmartResourceTests: XCTestCase {
+    func testValidationPrefersSuppliedGroupsAndAccountsForBundledAliases() throws {
+        let rule: ObjectMap = ["ip": ["geoip:RU"]]
+        var doc: ObjectMap = ["routing": ["rules": [rule]]]
+        let exact: ResourceTable = ["ip": ["ru": ["192.0.2.0/24"],
+                                           "ru-country": Array(repeating: "198.51.100.0/24", count: Server.maxExpandedRuleEntries + 1)]]
+        try Server.expand(&doc, resources: exact, validateOnly: true)
+        let aliasOnly: ResourceTable = ["ip": ["ru-country": ["192.0.2.0/24"]]]
+        try Server.expand(&doc, resources: aliasOnly, validateOnly: true)
+
+        guard let url = Bundle.main.url(forResource: "Routing", withExtension: "json") else {
+            // Portable tests also exercise installations without a bundled fallback.
+            XCTAssertThrowsError(try Server.expand(&doc, resources: [:], validateOnly: true))
+            try Server.expand(&doc, resources: [:], allowUnresolvedWhenNoBundle: true, validateOnly: true)
+            return
+        }
+        let bundle = try JSONDecoder().decode(ResourceTable.self, from: Data(contentsOf: url))
+        let count = try XCTUnwrap(bundle["ip"]?["ru"]?.count ?? bundle["ip"]?["ru-country"]?.count)
+        guard count > 0, count <= Server.maxExpandedRuleEntries else { return XCTFail("Unexpected RU group size") }
+        let remaining = Server.maxExpandedRuleEntries - count
+        doc["dns"] = ["servers": [["domains": ["geosite:fixture"]]]]
+        for extra in [0, 1] {
+            let table: ResourceTable = ["domain": ["fixture": Array(repeating: "full:example.org", count: remaining + extra)]]
+            if extra == 0 {
+                try Server.expand(&doc, resources: table, validateOnly: true)
+            } else {
+                XCTAssertThrowsError(try Server.expand(&doc, resources: table, validateOnly: true)) { error in
+                    guard case SubscriptionError.tooLarge = error else { return XCTFail("Expected size limit") }
+                }
+            }
+        }
+    }
+
     func testValidationDoesNotMaterializeOrMutateRules() throws {
         let table: ResourceTable = [
             "domain": ["test-a": ["domain:example.org"]],
@@ -396,6 +492,19 @@ final class SmartResourceTests: XCTestCase {
         XCTAssertEqual(plain.resources, encoded.resources)
         XCTAssertEqual(plain.servers, encoded.servers)
         XCTAssertEqual(plain.servers.count, 1)
+    }
+
+    func testJSONFastPathAndLegacyEnvelopeAgree() throws {
+        let source = sampleEnvelope.replacingOccurrences(of: "\"Smart\"", with: "\"🇩🇪 🧠 Smart 🍏\"")
+        let reference = try Server.parseBundle(Data(source.utf8))
+        XCTAssertEqual(reference.servers.first?.name, "🇩🇪 🧠 Smart 🍏")
+        for text in ["  \r\n" + source, "\u{feff}" + source, Data(source.utf8).base64EncodedString()] {
+            let parsed = try Server.parseBundle(Data(text.utf8))
+            XCTAssertEqual(parsed.servers, reference.servers)
+            XCTAssertEqual(parsed.resources, reference.resources)
+        }
+        let invalid = source.replacingOccurrences(of: "\"version\":1", with: "\"version\":2")
+        XCTAssertThrowsError(try Server.parseBundle(Data(invalid.utf8)))
     }
 
     private var sampleEnvelope: String {

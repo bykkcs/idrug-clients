@@ -49,15 +49,16 @@ extension Server {
         let stream = AsyncStream<Int> { continuation in
             let timer = DispatchSource.makeTimerSource(queue: Self.latencyQueue)
             timer.schedule(deadline: .now() + 4)
-            timer.setEventHandler {
-                connection.cancel()
+            timer.setEventHandler { [weak connection] in
+                connection?.cancel()
                 continuation.finish()
             }
-            continuation.onTermination = { _ in
+            continuation.onTermination = { [weak connection] _ in
+                timer.setEventHandler(handler: nil)
                 timer.cancel()
-                connection.cancel()
+                connection?.cancel()
             }
-            connection.stateUpdateHandler = { state in
+            connection.stateUpdateHandler = { [weak connection] state in
                 switch state {
                 case .ready:
                     let elapsed = Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
@@ -69,7 +70,7 @@ extension Server {
                     continuation.finish()
                 case .waiting:
                     timer.cancel()
-                    connection.cancel()
+                    connection?.cancel()
                     continuation.finish()
                 default:
                     break
@@ -78,7 +79,10 @@ extension Server {
             timer.resume()
             connection.start(queue: Self.latencyQueue)
         }
-        defer { connection.cancel() }
+        defer {
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+        }
         for await ms in stream { return ms }
         throw ApiError.networkError("Сервер не ответил за 4 секунды")
     }

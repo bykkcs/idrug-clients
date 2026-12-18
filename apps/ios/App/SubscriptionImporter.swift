@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 @concurrent
@@ -17,6 +18,65 @@ private func readProfileFile(_ url: URL) async throws -> String {
     return text
 }
 
+// Keep multiline configuration editing on UIKit's main actor. The crash log
+// shows TextKit 2 configuring viewport fragments on a SwiftUI display thread.
+@MainActor
+private struct ProfileTextInput: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var editing: Bool
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text, editing: $editing)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView(usingTextLayoutManager: false)
+        view.delegate = context.coordinator
+        view.backgroundColor = .clear
+        view.font = .preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.autocorrectionType = .no
+        view.autocapitalizationType = .none
+        view.spellCheckingType = .no
+        view.smartQuotesType = .no
+        view.smartDashesType = .no
+        view.smartInsertDeleteType = .no
+        view.accessibilityLabel = String(localized: "Ссылка подписки, URI или JSON")
+        view.accessibilityIdentifier = "subscription.input"
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        if view.isEditable != isEnabled { view.isEditable = isEnabled }
+        if !isEnabled || !editing {
+            if view.isFirstResponder { view.resignFirstResponder() }
+        }
+        // Do not reset the selection or interrupt marked text on every keystroke.
+        if view.markedTextRange == nil && view.text != text {
+            view.text = text
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextViewDelegate {
+        private let text: Binding<String>
+        private let editing: Binding<Bool>
+
+        init(text: Binding<String>, editing: Binding<Bool>) {
+            self.text = text
+            self.editing = editing
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) { editing.wrappedValue = true }
+        func textViewDidEndEditing(_ textView: UITextView) {
+            if editing.wrappedValue { editing.wrappedValue = false }
+        }
+        func textViewDidChange(_ textView: UITextView) { text.wrappedValue = textView.text }
+    }
+}
+
 struct SubscriptionImporter: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var client: Client
@@ -28,7 +88,9 @@ struct SubscriptionImporter: View {
     @State private var selectedFile: URL?
     @State private var submitting = false
     @State private var fileFailed = false
-    @FocusState private var editing: Bool
+    @State private var editing = false
+    @State private var expandedInput = false
+    @ScaledMetric(relativeTo: .body) private var inputHeight: CGFloat = 120
 
     private func partnerOrigin(_ url: URL) -> String? {
         guard url.scheme?.lowercased() == "https",
@@ -40,8 +102,9 @@ struct SubscriptionImporter: View {
     // MARK: - Importer Sheet
 
     var body: some View {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parsedLink = trimmed.prefix(8).lowercased().hasPrefix("https://") ? URL(string: trimmed) : nil
+        let input = raw.drop(while: { $0.isWhitespace })
+        let parsedLink = input.prefix(8).lowercased() == "https://"
+            ? URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) : nil
         let validLink = parsedLink.flatMap { partnerOrigin($0) != nil ? $0 : nil }
         let origin = validLink.flatMap { partnerOrigin($0) }
         let partnerConsent = Binding<Bool>(
@@ -52,31 +115,39 @@ struct SubscriptionImporter: View {
         return NavigationStack {
             Form {
                 Section {
-                    ZStack(alignment: .topLeading) {
-                        if raw.isEmpty {
-                            Text("Ссылка подписки, URI или JSON")
-                                .font(.callout.monospaced())
-                                .foregroundStyle(.tertiary)
-                                .padding(.top, 8)
-                                .padding(.leading, 4)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
+                    // TextKit can allocate a second attributed copy of a multi-MB file.
+                    // Keep the entire value for import, and build the editor only on request.
+                    if raw.utf8.count > 64 * 1024 && !editing && !expandedInput {
+                        LabeledContent("Размер профиля", value: Usage.displayBytes(raw.utf8.count))
+                        Button("Редактировать") { expandedInput = true }
+                        Button("Очистить", role: .destructive) { raw = "" }
+                    } else {
+                        ZStack(alignment: .topLeading) {
+                            if raw.isEmpty {
+                                Text("Ссылка подписки, URI или JSON")
+                                    .font(.body)
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.top, 8)
+                                    .padding(.leading, 4)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
+                            ProfileTextInput(text: $raw, editing: $editing)
+                                .frame(height: min(inputHeight, 240))
+                                .privacySensitive()
+                                .opacity(phase == .active ? 1 : 0)
+                                .accessibilityHidden(phase != .active)
                         }
-                        TextEditor(text: $raw)
-                            .scrollContentBackground(.hidden)
-                            .font(.callout.monospaced())
-                            .frame(minHeight: 112)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .focused($editing)
-                            .accessibilityLabel("Ссылка подписки, URI или JSON")
-                            .privacySensitive()
-                            .redacted(reason: phase == .active ? [] : .privacy)
-                            .accessibilityIdentifier("subscription.input")
                     }
 
                     PasteButton(payloadType: String.self) { values in
-                        raw = values.first ?? ""
+                        guard let value = values.first, !value.isEmpty else { return }
+                        Task { @MainActor in
+                            guard !submitting, selectedFile == nil else { return }
+                            editing = false
+                            expandedInput = false
+                            raw = value
+                        }
                     }
                     if selectedFile != nil { ProgressView("Чтение файла…") }
                     if submitting { ProgressView("Добавление профиля…") }
@@ -122,7 +193,10 @@ struct SubscriptionImporter: View {
                 }
             }
             .disabled(submitting || selectedFile != nil)
-            .onChange(of: raw) { _ in if fileFailed { fileFailed = false } }
+            .onChange(of: raw) { value in
+                if fileFailed { fileFailed = false }
+                if value.isEmpty { expandedInput = false }
+            }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Импорт")
             .navigationBarTitleDisplayMode(.inline)
@@ -151,7 +225,7 @@ struct SubscriptionImporter: View {
                         }
                     }
                     .fontWeight(.semibold)
-                    .disabled(trimmed.isEmpty || selectedFile != nil || submitting || client.locationChangesBlocked)
+                    .disabled(input.isEmpty || selectedFile != nil || submitting || client.locationChangesBlocked)
                     .accessibilityIdentifier("import.submit")
                 }
             }
@@ -166,11 +240,14 @@ struct SubscriptionImporter: View {
             Text(client.warning ?? "")
         }
         .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data]) { selection in
-            do {
-                selectedFile = try selection.get()
-                fileFailed = false
-            } catch {
-                if (error as NSError).code != NSUserCancelledError { fileFailed = true }
+            Task { @MainActor in
+                guard !submitting else { return }
+                do {
+                    selectedFile = try selection.get()
+                    fileFailed = false
+                } catch {
+                    if (error as NSError).code != NSUserCancelledError { fileFailed = true }
+                }
             }
         }
         .task(id: selectedFile) { [selectedFile] in
@@ -178,6 +255,8 @@ struct SubscriptionImporter: View {
             do {
                 let text = try await readProfileFile(selectedFile)
                 try Task.checkCancellation()
+                expandedInput = false
+                editing = false
                 raw = text
             } catch {
                 guard !Task.isCancelled else { return }

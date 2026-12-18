@@ -23,13 +23,29 @@ for name, source in sources.items():
         errors.append(f"{name}: review Liquid Glass functional surfaces in Glass.swift")
 
 for name, patterns in {
-    "Glass.swift": [".buttonStyle(.glass)", ".buttonStyle(.glassProminent)", ".buttonBorderShape(.circle)", ".tabBarMinimizeBehavior(.never)", '"tab.support"'],
-    "iDrugApp.swift": ["TabView(selection: $tab)", "NavigationStack", ".safeAreaInset(edge: .bottom", "withSupport(home)", "withSupport(account)", "withSupport(settings)", "withSupport(RoutingView"],
-    "Locations.swift": ["connectionButtonStyle(connected:", "dynamicTypeSize.isAccessibilitySize", '"import.add"', '"import.manual"'],
+    "Glass.swift": [".buttonStyle(.glass)", ".buttonStyle(.glassProminent)", ".buttonBorderShape(.circle)", ".tabBarMinimizeBehavior(.never)"],
+    "iDrugApp.swift": ["TabView(selection: $tab)", "NavigationStack", "arrow.trianglehead.swap", "arrow.triangle.swap"],
+    "Account.swift": ['"tab.support"', '"profile.settings"', "SettingsScreen(client: client)", "LinkedAccounts(client: client)"],
+    "LinkedAccounts.swift": ["Привязать Telegram", "Привязать Google"],
+    "Locations.swift": ["connectionButtonStyle(connected:", "dynamicTypeSize.isAccessibilitySize", '"import.add"', '"locations.menu"', '"subscription.refresh"', "ToolbarItem(placement: .topBarTrailing)", ".lineLimit(2, reservesSpace: true)"],
 }.items():
     for pattern in patterns:
         if pattern not in sources.get(name, ""):
             errors.append(f"{name}: missing expected native pattern: {pattern}")
+
+for name, patterns in {
+    "iDrugApp.swift": ["SectionTab.settings", "withSupport(", "GlobalSupportButton"],
+    "Locations.swift": [".safeAreaInset(edge: .bottom", ".refreshable", "import.manual", 'Text("Выбрано ·', 'Label(connectedHere ?'],
+    "SettingsScreen.swift": ["locationsGrid", "RemoveLibraryButton("],
+}.items():
+    for pattern in patterns:
+        if pattern in sources.get(name, ""):
+            errors.append(f"{name}: duplicate or obsolete control: {pattern}")
+
+for marker in ('"tab.support"', '"profile.settings"', '"import.add"', '"locations.menu"',
+               '"subscription.refresh"', 'client.reload()', '@AppStorage("locationsGrid")'):
+    if sum(source.count(marker) for source in sources.values()) != 1:
+        errors.append(f"Expected a single owner of {marker}")
 
 if errors:
     sys.exit("\n".join(errors))

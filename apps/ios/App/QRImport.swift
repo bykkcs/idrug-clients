@@ -1,8 +1,10 @@
 import AVFoundation
+import CoreTransferable
 import ImageIO
 import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import Vision
 #if canImport(VisionKit)
 import VisionKit
@@ -16,44 +18,69 @@ private struct QRPhotoError: Error {
     }
 }
 
-// Decode off the main actor while retaining the cancellation of the SwiftUI task.
+// Photos guarantees the temporary file only during the transfer. Return just
+// the payload or a local error, never a photo buffer or a borrowed URL.
+private enum QRPhoto: Transferable {
+    case scanned(String)
+    case rejected(QRPhotoError)
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation<QRPhoto>(importedContentType: .image) { transfer in
+            do {
+                return QRPhoto.scanned(try await decodeQRCode(from: transfer.file))
+            } catch let error as QRPhotoError {
+                return QRPhoto.rejected(error)
+            }
+        }
+    }
+}
+
 @concurrent
-private func decodeQRCodeFromImageData(_ data: Data?) async throws -> String {
+private func decodeQRCode(from file: URL) async throws -> String {
     try Task.checkCancellation()
-    guard let data else { throw QRPhotoError(String(localized: "Не удалось загрузить изображение.")) }
-    guard data.count <= 25 * 1024 * 1024 else {
+    let metadata = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+    guard metadata.isRegularFile == true, let size = metadata.fileSize, size > 0 else {
+        throw QRPhotoError(String(localized: "Не удалось загрузить изображение."))
+    }
+    guard size <= 25 * 1024 * 1024 else {
         throw QRPhotoError(String(localized: "Изображение больше 25 МБ."))
     }
-    guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-        throw QRPhotoError(String(localized: "Неподдерживаемый формат изображения."))
+    return try autoreleasepool {
+        let options: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2048
+        ]
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            throw QRPhotoError(String(localized: "Неподдерживаемый формат изображения."))
+        }
+        try Task.checkCancellation()
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw QRPhotoError(String(localized: "Не удалось прочитать изображение."))
+        }
+        try Task.checkCancellation()
+        // Scan once at the original inspection resolution. A smaller preview
+        // could miss a second code elsewhere in the frame.
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        do {
+            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        } catch {
+            try Task.checkCancellation()
+            throw QRPhotoError(String(localized: "Не удалось распознать изображение. Попробуйте другое фото."))
+        }
+        try Task.checkCancellation()
+        let results = request.results ?? []
+        guard results.count <= 1 else {
+            throw QRPhotoError(String(localized: "На изображении несколько QR-кодов. Обрежьте нужный код."))
+        }
+        guard let code = results.first?.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !code.isEmpty else {
+            throw QRPhotoError(String(localized: "Читаемый QR-код не найден."))
+        }
+        return code
     }
-    let options: [CFString: Any] = [
-        kCGImageSourceCreateThumbnailFromImageAlways: true,
-        kCGImageSourceCreateThumbnailWithTransform: true,
-        kCGImageSourceThumbnailMaxPixelSize: 2048
-    ]
-    guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-        throw QRPhotoError(String(localized: "Не удалось прочитать изображение."))
-    }
-    try Task.checkCancellation()
-    let request = VNDetectBarcodesRequest()
-    request.symbologies = [.qr]
-    do {
-        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-    } catch {
-        throw QRPhotoError(String(localized: "Не удалось распознать изображение. Попробуйте другое фото."))
-    }
-    try Task.checkCancellation()
-    let codes = (request.results ?? [])
-        .compactMap { $0.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .filter { !$0.isEmpty }
-    guard let code = codes.first else {
-        throw QRPhotoError(String(localized: "Читаемый QR-код не найден."))
-    }
-    guard codes.count == 1 else {
-        throw QRPhotoError(String(localized: "На изображении несколько QR-кодов. Обрежьте нужный код."))
-    }
-    return code
 }
 
 private struct QRPhotoReader: ViewModifier {
@@ -80,10 +107,14 @@ private struct QRPhotoReader: ViewModifier {
     private func read(_ item: PhotosPickerItem) async {
         defer { if photo == item { photo = nil } }
         do {
-            let data = try await item.loadTransferable(type: Data.self)
-            let value = try await decodeQRCodeFromImageData(data)
+            guard let result = try await item.loadTransferable(type: QRPhoto.self) else {
+                throw QRPhotoError(String(localized: "Не удалось загрузить изображение."))
+            }
             guard !Task.isCancelled, photo == item else { return }
-            onRead(value)
+            switch result {
+            case .scanned(let value): onRead(value)
+            case .rejected(let error): errorMessage = error.message
+            }
         } catch {
             guard !Task.isCancelled, photo == item, !(error is CancellationError) else { return }
             errorMessage = (error as? QRPhotoError)?.message
@@ -116,8 +147,9 @@ struct QRImport: View {
         #endif
 
         let original = raw
+        let readingPhoto = photo != nil
         PhotosPicker(selection: $photo, matching: .images) {
-            if photo != nil {
+            if readingPhoto {
                 ProgressView("Чтение QR-кода…")
             } else {
                 Label("Выбрать QR-код из фото", systemImage: "photo")

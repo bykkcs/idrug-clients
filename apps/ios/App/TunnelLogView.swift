@@ -3,25 +3,35 @@ import UniformTypeIdentifiers
 
 struct TunnelLogView: View {
     @ObservedObject var client: Client
+    @ObservedObject private var log: ClientLog
+
+    init(client: Client) {
+        self.client = client
+        self.log = client.log
+    }
+
     @State private var copied = false
     @State private var confirmingClear = false
     @State private var showDetails = false
+    @State private var showReport = false
     @Environment(\.scenePhase) private var phase
 
     private var empty: Bool {
-        client.journal.isEmpty && client.tunnelEvents.isEmpty && client.lastCrashEvents.isEmpty
+        log.journal.isEmpty && log.tunnelEvents.isEmpty && !log.hasCrashEvents
     }
 
     var body: some View {
         List {
             Section {
-                if let sample = client.appMemorySample { Text(sample).monospacedDigit() }
-                if let sample = client.memorySample { Text("VPN \(sample)").monospacedDigit() }
-                if let channel = client.ipcChannelName {
+                if let sample = log.appMemorySample {
+                    Text(sample).monospacedDigit().accessibilityIdentifier("memory.app")
+                }
+                if let sample = log.memorySample { Text("VPN \(sample)").monospacedDigit() }
+                if let channel = log.ipcChannelName {
                     LabeledContent("Канал диагностики", value: channel)
                 }
                 Toggle(isOn: Binding(
-                    get: { client.coreLogVerbose },
+                    get: { log.coreLogVerbose },
                     set: { client.setCoreLogVerbose($0) }
                 )) {
                     Label("Подробный журнал", systemImage: "text.magnifyingglass")
@@ -30,7 +40,11 @@ struct TunnelLogView: View {
                 Text("Подробные события могут содержать адреса и маршруты. Они доступны только при просмотре на устройстве.")
             }
 
-            reportSection
+            Section {
+                DisclosureGroup("Сводка для поддержки", isExpanded: $showReport) {
+                    if showReport { reportContent }
+                }
+            }
             if empty {
                 Section {
                     EmptyStateView(String(localized: "Событий пока нет"), systemImage: "list.bullet.rectangle")
@@ -42,9 +56,9 @@ struct TunnelLogView: View {
                     Text("Скрывайте события перед записью экрана. В сводку попадают только технические показатели.")
                 }
                 if showDetails {
-                    logSection("Журнал приложения", entries: client.journal)
-                    logSection("PacketTunnel и ядро · UTC", entries: client.tunnelEvents)
-                    logSection("Последний обрыв", entries: client.lastCrashEvents)
+                    logSection("Журнал приложения", entries: log.journal)
+                    logSection("PacketTunnel и ядро · UTC", entries: log.tunnelEvents)
+                    logSection("Последний обрыв", entries: log.lastCrashEvents)
                 }
                 Section {
                     Button("Очистить журнал", role: .destructive) { confirmingClear = true }
@@ -75,12 +89,9 @@ struct TunnelLogView: View {
         }
     }
 
-    private var reportSection: some View {
+    private var reportContent: some View {
         let summary = client.diagnosticsReport
-        return Section("Сводка для поддержки") {
-            DisclosureGroup("Предпросмотр") {
-                Text(verbatim: summary).font(.caption.monospaced())
-            }
+        return Group {
             ShareLink(item: summary) {
                 Label("Поделиться сводкой", systemImage: "square.and.arrow.up")
             }
@@ -97,6 +108,9 @@ struct TunnelLogView: View {
                     Label("Скопировать сводку", systemImage: "doc.on.doc")
                 }
             }
+            Text(verbatim: summary)
+                .font(.caption.monospaced())
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

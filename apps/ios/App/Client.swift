@@ -5,7 +5,30 @@ import Network
 import os
 import SwiftUI
 
+// Only the log screen observes diagnostics. Checkpoints must not invalidate all three tabs.
+@MainActor final class ClientLog: ObservableObject {
+    @Published fileprivate(set) var memorySample: String?
+    @Published fileprivate(set) var appMemorySample: String?
+    @Published fileprivate(set) var journal = UserDefaults.standard.stringArray(forKey: "vpn.events") ?? []
+    @Published fileprivate(set) var coreLogVerbose = UserDefaults.standard.bool(forKey: "coreLogVerbose")
+    @Published fileprivate(set) var ipcChannelName: String?
+    @Published fileprivate(set) var tunnelEvents = UserDefaults.standard.stringArray(forKey: "vpn.tunnelEvents") ?? []
+    @Published fileprivate(set) var lastDisconnect = UserDefaults.standard.data(forKey: "vpn.lastDisconnect").flatMap {
+        try? JSONDecoder().decode(TunnelDisconnect.self, from: $0)
+    }
+    @Published fileprivate(set) var previousCrash = UserDefaults.standard.stringArray(forKey: "vpn.lastCrashEvents")
+
+    var hasCrashEvents: Bool { lastDisconnect != nil || previousCrash?.isEmpty == false }
+
+    var lastCrashEvents: [String] {
+        guard let lastDisconnect else { return previousCrash ?? [] }
+        let stamp = lastDisconnect.endedAt.formatted(date: .numeric, time: .standard)
+        return ["[\(stamp)]"] + lastDisconnect.lines + lastDisconnect.localCoreEvents
+    }
+}
+
 @MainActor final class Client: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
+    let log = ClientLog()
     @Published var library = LibraryState()
     @Published private(set) var status = NEVPNStatus.invalid
     @Published private(set) var vpnLoaded = false
@@ -14,14 +37,23 @@ import SwiftUI
     @Published var warning: String?
     @Published var busy = false
     @Published private(set) var vpnBusy = false
-    @Published var memorySample: String?
-    @Published private(set) var appMemorySample: String?
-    @Published private(set) var journal = UserDefaults.standard.stringArray(forKey: "vpn.events") ?? []
+    private var combinedFootprint = CombinedFootprint()
+    // One point per phase, replaced on the next import. No polling, disk writes or view updates.
+    private enum AppPhase: String, CaseIterable {
+        case startup, libraryReady, vpnRestored, importStart, importParsed, importSaved
+        case smartGeoReady, prepared, connected, latestReading
+    }
+    private var memoryPoints: [AppPhase: (current: UInt64, peak: UInt64, cpuMS: Int?)] = [:]
+
+    private func captureFootprint(_ point: AppPhase) {
+        let reading = DrugReadMemory()
+        guard reading.current > 0 else { return }
+        memoryPoints[point] = (UInt64(reading.current), UInt64(reading.peak), AppCPU.milliseconds())
+    }
+
     @Published private(set) var geoBusy = false
     @Published private(set) var geoDate = UserDefaults.standard.object(forKey: "geo.v2.checked") as? Date
     @Published private(set) var geoFailure: String?
-    @Published var coreLogVerbose = UserDefaults.standard.bool(forKey: "coreLogVerbose")
-    @Published private(set) var ipcChannelName: String?
     private var lastGeoAttempt = Date.distantPast
     private var lastAutoRefreshAttempt = Date.distantPast
     private var lastLoggedMemory = Date.distantPast
@@ -47,20 +79,8 @@ import SwiftUI
     }
 
     func record(_ event: String) {
-        journal = Array((journal + [Date().formatted(date: .numeric, time: .standard) + "  " + event]).suffix(120))
-        UserDefaults.standard.set(journal, forKey: "vpn.events")
-    }
-
-    @Published private(set) var tunnelEvents = UserDefaults.standard.stringArray(forKey: "vpn.tunnelEvents") ?? []
-    @Published private var lastDisconnect = UserDefaults.standard.data(forKey: "vpn.lastDisconnect").flatMap {
-        try? JSONDecoder().decode(TunnelDisconnect.self, from: $0)
-    }
-    @Published private var previousCrash = UserDefaults.standard.stringArray(forKey: "vpn.lastCrashEvents")
-
-    var lastCrashEvents: [String] {
-        guard let lastDisconnect else { return previousCrash ?? [] }
-        let stamp = lastDisconnect.endedAt.formatted(date: .numeric, time: .standard)
-        return ["[\(stamp)]"] + lastDisconnect.lines + lastDisconnect.localCoreEvents
+        log.journal = Array((log.journal + [Date().formatted(date: .numeric, time: .standard) + "  " + event]).suffix(120))
+        UserDefaults.standard.set(log.journal, forKey: "vpn.events")
     }
 
     // A SwiftUI ShareLink can read this on every refresh. Never decode rule tables here.
@@ -77,23 +97,39 @@ import SwiftUI
         var lines = [
             "iDrug Connections iOS \(version) (\(build)) · Xray 26.10.21 · AmneziaWG 3.1.20260814",
             "\(label) · \(ProcessInfo.processInfo.operatingSystemVersionString)",
-            "KillSwitch=\(killSwitch) · verbose=\(coreLogVerbose)",
+            "KillSwitch=\(killSwitch) · verbose=\(log.coreLogVerbose)",
             "SmartGeo=\(geoSummary)"
         ]
+        let configBytes = library.servers.reduce(0) { $0 + $1.config.count }
+        lines.append("Library servers=\(library.servers.count) configBytes=\(configBytes) archiveBytes=\(library.resourceArchive?.bytes.count ?? 0)")
         if let current { lines.append("Selected: smart=\(current.isSmart) wire=\(current.wire)") }
-        if let appMemorySample { lines.append(appMemorySample) }
-        if let memorySample {
+        if let appMemorySample = log.appMemorySample { lines.append(appMemorySample) }
+        #if targetEnvironment(simulator)
+        lines.append("App target=simulator")
+        #else
+        lines.append("App target=device")
+        #endif
+        for phase in AppPhase.allCases {
+            if let point = memoryPoints[phase] {
+                let cpu = point.cpuMS.map { " processCpuMs=\($0)" } ?? ""
+                lines.append("App \(phase.rawValue) currentBytes=\(point.current) lifetimePeakBytes=\(point.peak)\(cpu)")
+            }
+        }
+        if let maximum = combinedFootprint.maximum {
+            lines.append("App+PacketTunnel maxSampleBytes=\(maximum) targetBytes=\(CombinedFootprint.target)")
+        }
+        if let memorySample = log.memorySample {
             lines.append("PacketTunnel \(memorySample)")
         } else if let saved = UserDefaults.standard.data(forKey: "vpn.lastMemory"),
                   let last = try? JSONDecoder().decode(TunnelMemorySnapshot.self, from: saved) {
             lines.append("PacketTunnel (last available sample, any session) " + last.description)
         }
-        if let ipcChannelName { lines.append("IPC=\(ipcChannelName)") }
-        lines.append("App (history)\n" + DiagnosticSummary(journal).description)
-        lines.append("PacketTunnel (history)\n" + DiagnosticSummary(tunnelEvents).description)
-        if let lastDisconnect {
+        if let ipcChannelName = log.ipcChannelName { lines.append("IPC=\(ipcChannelName)") }
+        lines.append("App (history)\n" + DiagnosticSummary(log.journal).description)
+        lines.append("PacketTunnel (history)\n" + DiagnosticSummary(log.tunnelEvents).description)
+        if let lastDisconnect = log.lastDisconnect {
             lines.append("Last disconnect\n" + lastDisconnect.lines.joined(separator: "\n"))
-        } else if let previousCrash {
+        } else if let previousCrash = log.previousCrash {
             lines.append("Last disconnect (legacy)\n" + DiagnosticSummary(previousCrash).description)
         }
         return lines.joined(separator: "\n")
@@ -114,14 +150,14 @@ import SwiftUI
             defaults.removeObject(forKey: "vpn.logCutoff")
             defaults.removeObject(forKey: "vpn.coreLogsCleared")
         }
-        if var incident = lastDisconnect, incident.recover(from: trimmed) {
+        if var incident = log.lastDisconnect, incident.recover(from: trimmed) {
             saveDisconnect(incident)
         }
         if diagnosticSession?.token == activeIPCToken {
             diagnosticSession?.capture(trimmed, receivedAt: Date())
         }
-        guard trimmed != tunnelEvents else { return }
-        tunnelEvents = trimmed
+        guard trimmed != log.tunnelEvents else { return }
+        log.tunnelEvents = trimmed
         defaults.set(trimmed, forKey: "vpn.tunnelEvents")
     }
 
@@ -205,14 +241,14 @@ import SwiftUI
     }
 
     private func noteIPCChannel(_ channel: String) {
-        if ipcChannelName != channel {
-            ipcChannelName = channel
+        if log.ipcChannelName != channel {
+            log.ipcChannelName = channel
             record("PacketTunnel · канал логов активен (\(channel))")
         }
     }
 
     func setCoreLogVerbose(_ enabled: Bool) {
-        coreLogVerbose = enabled
+        log.coreLogVerbose = enabled
         UserDefaults.standard.set(enabled, forKey: "coreLogVerbose")
         guard status == .connected else { return }
         Task { @MainActor [weak self] in
@@ -283,14 +319,16 @@ import SwiftUI
     func clearJournal() {
         journalRequest += 1
         journalClearRevision += 1
-        journal = []
-        appMemorySample = nil
+        log.journal = []
+        memoryPoints.removeAll()
+        combinedFootprint = CombinedFootprint()
+        log.appMemorySample = nil
         diagnosticSession?.clear()
-        memorySample = nil
+        log.memorySample = nil
         UserDefaults.standard.removeObject(forKey: "vpn.lastMemory")
-        tunnelEvents = []
-        lastDisconnect = nil
-        previousCrash = nil
+        log.tunnelEvents = []
+        log.lastDisconnect = nil
+        log.previousCrash = nil
         UserDefaults.standard.removeObject(forKey: "vpn.events")
         UserDefaults.standard.removeObject(forKey: "vpn.tunnelEvents")
         UserDefaults.standard.removeObject(forKey: "vpn.lastCrashEvents")
@@ -301,27 +339,33 @@ import SwiftUI
         if status == .connected { refreshTunnelJournal(clear: true) }
     }
 
+    var shouldRefreshGeo: Bool {
+        vpnLoaded && inactive && !busy && !loginActive && !vpnBusy && restoreTask == nil &&
+            Date().timeIntervalSince(geoDate ?? .distantPast) >= 86400 &&
+            (library.official || library.resourceArchive == nil) && library.servers.contains(where: \.isSmart)
+    }
+
     func refreshGeo(manual: Bool = false) async {
         guard !geoBusy else { return }
         if !manual {
-            guard !vpnBusy, Date().timeIntervalSince(lastGeoAttempt) > 3600,
-                  Date().timeIntervalSince(geoDate ?? .distantPast) >= 86400 else { return }
+            guard shouldRefreshGeo, Date().timeIntervalSince(lastGeoAttempt) > 3600 else { return }
         }
         geoBusy = true
         lastGeoAttempt = Date()
         defer { geoBusy = false }
         do {
-            let result = try await Task.detached(priority: .utility) {
-                try await ApiClient.fetchGeo()
-            }.value
+            let result = try await ApiClient.fetchGeo()
             UserDefaults.standard.set(result.count, forKey: "geo.v2.lastCount")
+            captureFootprint(.smartGeoReady)
             geoDate = Date()
             UserDefaults.standard.set(geoDate, forKey: "geo.v2.checked")
             geoFailure = nil
             record((result.changed ? "Базы обновлены" : "Базы актуальны") + " · \(result.count) правил")
-        } catch is CancellationError {
-            return
         } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                lastGeoAttempt = .distantPast
+                return
+            }
             let reason: String
             if case ApiError.serverError(let code) = error { reason = "HTTP \(code)" }
             else if case SubscriptionError.tooLarge = error { reason = String(localized: "превышен лимит правил") }
@@ -332,6 +376,7 @@ import SwiftUI
     }
 
     private func beginDiagnostics(requestedAt: Date? = nil) {
+        combinedFootprint = CombinedFootprint()
         journalRequest += 1
         let saved = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         let attempt = (saved?["attempt"] as? NSNumber)?.intValue
@@ -339,11 +384,11 @@ import SwiftUI
     }
 
     private func saveDisconnect(_ incident: TunnelDisconnect) {
-        lastDisconnect = incident
+        log.lastDisconnect = incident
         let defaults = UserDefaults.standard
         defaults.set(try? JSONEncoder().encode(incident), forKey: "vpn.lastDisconnect")
-        if previousCrash != nil {
-            previousCrash = nil
+        if log.previousCrash != nil {
+            log.previousCrash = nil
             defaults.removeObject(forKey: "vpn.lastCrashEvents")
         }
     }
@@ -466,13 +511,22 @@ import SwiftUI
 
     override init() {
         super.init()
-        if let data = Vault.readDocument("library") {
-            do {
-                library = try JSONDecoder().decode(LibraryState.self, from: data)
-            } catch {
-                warning = String(localized: "Не удалось прочитать сохранённые профили")
+        captureFootprint(.startup)
+        do {
+            library = try autoreleasepool {
+                guard let data = Vault.readDocument("library") else { return LibraryState() }
+                let decoder = JSONDecoder()
+                var state = try decoder.decode(LibraryState.self, from: data)
+                if state.generation != nil, let bytes = Vault.readDocument("library-choices"),
+                   let choices = try? decoder.decode(LibraryChoices.self, from: bytes) {
+                    choices.apply(to: &state)
+                }
+                return state
             }
+        } catch {
+            warning = String(localized: "Не удалось прочитать сохранённые профили")
         }
+        captureFootprint(.libraryReady)
         NotificationCenter.default.addObserver(self, selector: #selector(changed(_:)), name: .NEVPNStatusDidChange, object: nil)
     }
 
@@ -496,8 +550,13 @@ import SwiftUI
         let changedSession = next == .connected && (diagnosticSession?.token != activeIPCToken
             || diagnosticSession?.connectedAt != connectedAt)
         if prev != next || changedSession {
-            appMemorySample = nil
-            memorySample = nil
+            if next == .connected {
+                captureFootprint(.connected)
+            } else if next == .invalid || next == .disconnected {
+                combinedFootprint = CombinedFootprint()
+            }
+            log.appMemorySample = nil
+            log.memorySample = nil
             if prev != next { status = next }
             if next == .connecting || next == .reasserting || next == .connected {
                 restoreIPCFromManager()
@@ -519,7 +578,7 @@ import SwiftUI
                 let timing = connectStartedAt.map { " за \(Int(Date().timeIntervalSince($0) * 1000)) мс" } ?? ""
                 connectStartedAt = nil
                 xpcFailedForSession = false
-                ipcChannelName = nil
+                log.ipcChannelName = nil
                 lastLoggedMemory = .distantPast
                 lastJournalSnapshot = Date()
                 record(label + timing)
@@ -531,7 +590,7 @@ import SwiftUI
                 }
             } else if next == .disconnected || next == .invalid {
                 xpcFailedForSession = false
-                ipcChannelName = nil
+                log.ipcChannelName = nil
                 record(label)
                 if prev == .connected || prev == .connecting || prev == .reasserting || prev == .disconnecting {
                     connectStartedAt = nil
@@ -550,7 +609,7 @@ import SwiftUI
             started = date
             traffic.update([])
         }
-        if inactive && memorySample != nil { memorySample = nil }
+        if inactive && log.memorySample != nil { log.memorySample = nil }
         if inactive { traffic.update([]) }
         if let statusWait, statusWait.untilInactive == inactive {
             statusWait.timeout.cancel()
@@ -580,21 +639,24 @@ import SwiftUI
         return String(localized: "\(amount) МБ")
     }
 
-    private func sampleAppMemory(tunnel: UInt64? = nil) {
+    private func sampleAppMemory(tunnel: UInt64? = nil, display: Bool = true) {
         let host = DrugReadMemory()
         guard host.current > 0 else {
-            appMemorySample = nil
+            if display { log.appMemorySample = nil }
             return
         }
+        memoryPoints[.latestReading] = (UInt64(host.current), UInt64(host.peak), AppCPU.milliseconds())
+        if let tunnel { combinedFootprint.record(app: UInt64(host.current), tunnel: tunnel) }
+        guard display else { return }
         var text = String(localized: "Приложение \(memoryText(host.current))")
         if host.peak > 0 {
             text += " · " + String(localized: "пик \(memoryText(host.peak))")
         }
-        if let tunnel, tunnel > 0 {
-            // Samples are adjacent in time. Summing lifetime peaks would overstate usage.
-            text += "\n" + String(localized: "Сейчас вместе с VPN ≈ \(memoryText(UInt64(host.current) + tunnel))")
+        if tunnel != nil, let total = combinedFootprint.current, let maximum = combinedFootprint.maximum {
+            text += "\n" + String(localized: "Сейчас вместе с VPN ≈ \(memoryText(total))")
+            text += "\n" + String(localized: "Максимум замеров за сеанс ≈ \(memoryText(maximum))")
         }
-        appMemorySample = text
+        log.appMemorySample = text
     }
 
     func poll(diagnostics: Bool = false) {
@@ -604,6 +666,7 @@ import SwiftUI
             return
         }
         if diagnostics {
+            log.memorySample = nil
             sampleAppMemory()
             diagnosticsRequested = true
         }
@@ -685,10 +748,9 @@ import SwiftUI
                     UserDefaults.standard.set(saved, forKey: "vpn.lastMemory")
                 }
                 self.record("VPN \(measured)\(budget) · peakBytes=\(peak)")
-                if includeDiagnostics {
-                    self.sampleAppMemory(tunnel: currentMem)
-                    self.memorySample = measured + budget
-                }
+                let display = includeDiagnostics || self.log.memorySample != nil
+                self.sampleAppMemory(tunnel: currentMem, display: display)
+                if display { self.log.memorySample = measured + budget }
             }
 
             // Periodically snapshot tunnel logs into UserDefaults so pre-crash core logs survive unexpected drops.
@@ -815,6 +877,7 @@ import SwiftUI
         }
         if !vpnLoaded { vpnLoaded = true }
         sync()
+        if firstRestore { captureFootprint(.vpnRestored) }
         if firstRestore, vpnIssue == nil, status == .disconnected,
            !UserDefaults.standard.bool(forKey: "vpn.pendingLogClear") {
             // Both processes may have exited. A system error cannot identify which
@@ -826,7 +889,7 @@ import SwiftUI
                 Task { @MainActor in
                     guard let self, self.journalRequest == request, self.inactive else { return }
                     let message = "Последняя ошибка iOS · сеанс неизвестен · code=\(code)"
-                    if self.journal.last?.hasSuffix(message) != true { self.record(message) }
+                    if self.log.journal.last?.hasSuffix(message) != true { self.record(message) }
                 }
             }
         }
@@ -937,6 +1000,7 @@ import SwiftUI
             let (result, info) = try prepare(api: nil)
             return (result, false, info, note)
         }
+        captureFootprint(.prepared)
         if let fallbackNote {
             record("Smart API кэш пропущен: \(fallbackNote)")
         }
@@ -967,7 +1031,7 @@ import SwiftUI
         p.providerConfiguration?["attempt"] = attempt
         p.providerConfiguration?["ipcPort"] = ipcPort
         p.providerConfiguration?["ipcToken"] = ipcToken
-        p.providerConfiguration?["coreLogVerbose"] = coreLogVerbose
+        p.providerConfiguration?["coreLogVerbose"] = log.coreLogVerbose
         m.protocolConfiguration = p
         m.localizedDescription = "iDrug Connections"
         m.isEnabled = true
@@ -991,7 +1055,7 @@ import SwiftUI
         }
         restoreIPCFromManager()
         xpcFailedForSession = false
-        ipcChannelName = nil
+        log.ipcChannelName = nil
         sync()
         guard inactive else { return }
 
@@ -1091,7 +1155,7 @@ import SwiftUI
         let retrySwitch = activeServerID != nil && activeServerID != id
         guard library.selected != id || retrySwitch else { return }
         let expectedStart = started
-        if library.selected != id { edit { $0.selected = id } }
+        if library.selected != id { saveChoice(selected: id) }
         vpnError = nil
         guard library.selected == id, activeServerID != id, !inactive else { return }
         runVPN {
@@ -1103,10 +1167,38 @@ import SwiftUI
         }
     }
 
-    func commit(_ value: LibraryState) throws {
-        try Vault.saveDocument("library", JSONEncoder().encode(value))
-        library = value
-        if value.servers.isEmpty { try? Vault.saveDocument("compiled-geo", nil) }
+    private func commit(_ value: LibraryState) throws {
+        var next = value
+        next.generation = next.servers.isEmpty ? nil : UUID()
+        try autoreleasepool {
+            try Vault.saveDocument("library", JSONEncoder().encode(next))
+        }
+        // A crash between these writes is safe because the previous choices
+        // cannot be applied to another generation, even with identical IDs.
+        if library.generation != nil { try? Vault.saveDocument("library-choices", nil) }
+        library = next
+        if next.servers.isEmpty { try? Vault.saveDocument("compiled-geo", nil) }
+    }
+
+    func toggleFavorite(_ id: String) {
+        guard let index = library.servers.firstIndex(where: { $0.id == id }) else { return }
+        saveChoice(favoriteIndex: index)
+    }
+
+    private func saveChoice(selected: String? = nil, favoriteIndex: Int? = nil) {
+        var next = library
+        if let selected { next.selected = selected }
+        if let favoriteIndex { next.servers[favoriteIndex].favorite.toggle() }
+        do {
+            // Libraries created by older builds migrate only on their first edit.
+            guard let choices = LibraryChoices(next) else { return try commit(next) }
+            try autoreleasepool {
+                try Vault.saveDocument("library-choices", JSONEncoder().encode(choices))
+            }
+            library = next
+        } catch {
+            warning = String(localized: "Не удалось сохранить профили на устройстве")
+        }
     }
 
     func edit(_ change: (inout LibraryState) -> Void) {
@@ -1141,7 +1233,11 @@ import SwiftUI
         await restoreTask?.value
         try Task.checkCancellation()
         guard canImportProfiles else { throw ApiError.networkError(String(localized: "Для обновления подписки отключите VPN.")) }
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        memoryPoints[.importParsed] = nil
+        memoryPoints[.importSaved] = nil
+        captureFootprint(.importStart)
+        let text = raw.first?.isWhitespace == true || raw.last?.isWhitespace == true
+            ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : raw
         guard !text.isEmpty else { throw SubscriptionError.invalid }
         let url = text.prefix(8).lowercased() == "https://" ? URL(string: text) : nil
         let data: Data
@@ -1153,9 +1249,11 @@ import SwiftUI
         }
         try Task.checkCancellation()
         let (servers, rejected, archive) = try await ProfileWork.shared.perform {
-            let parsed = try Server.parseBundle(data)
+            let parsed = try autoreleasepool { try Server.parseBundle(data) }
+            try Task.checkCancellation()
             return (parsed.servers, parsed.rejected, try ResourceArchive(parsed.resources))
         }
+        captureFootprint(.importParsed)
         guard !servers.isEmpty else { throw SubscriptionError.invalid }
         if servers.isExpiryNotice {
             throw ApiError.networkError(String(localized: "Подписка закончилась. Продлите её в профиле и обновите подписку. Сохранённые локации не изменены."))
@@ -1173,17 +1271,13 @@ import SwiftUI
         if replacing || archive != nil {
             next.resourceArchive = archive
         }
-        let incoming = Set(servers.map(\.id))
-        var stars = Set(library.servers.filter(\.favorite).map(\.id))
+        let incoming = Set(servers.lazy.map(\.id))
+        var stars = Set(library.servers.lazy.filter(\.favorite).map(\.id))
         if refreshSameSource {
-            // Profile IDs include credentials and routing rules, which can rotate on refresh.
-            // Transfer preferences only when a label and transport identify a unique row.
-            for old in library.servers where (old.favorite || old.id == library.selected) && !incoming.contains(old.id) {
-                let matches: (Server) -> Bool = { $0.name == old.name && $0.kind == old.kind && $0.isSmart == old.isSmart }
-                let candidates = servers.filter(matches)
-                guard candidates.count == 1, library.servers.filter(matches).count == 1 else { continue }
-                if old.favorite { stars.insert(candidates[0].id) }
-                if old.id == library.selected { next.selected = candidates[0].id }
+            let replacements = library.rotatedChoices(in: servers, ids: incoming)
+            for (old, new) in replacements {
+                if stars.contains(old) { stars.insert(new) }
+                if old == library.selected { next.selected = new }
             }
         }
         next.servers.removeAll { incoming.contains($0.id) }
@@ -1198,7 +1292,8 @@ import SwiftUI
         if !next.servers.contains(where: { $0.id == next.selected }) {
             next.selected = servers.first(where: \.isSmart)?.id ?? servers[0].id
         }
-        try commit(next)
+        if next != library { try commit(next) }
+        captureFootprint(.importSaved)
         UserDefaults.standard.set(Date(), forKey: "lastRefresh")
         if rejected > 0 {
             warning = String(localized: "Пропущено неподдерживаемых профилей · \(rejected.formatted())")
@@ -1267,16 +1362,19 @@ import SwiftUI
         safariURL = nil
     }
 
-    func autoRefresh() {
+    private var subscriptionRefreshDue: Bool {
         let prefs = UserDefaults.standard
-        let now = Date()
-        guard !locationChangesBlocked, library.source != nil,
-              prefs.object(forKey: "autoUpdate") as? Bool ?? true,
-              !(ProcessInfo.processInfo.isLowPowerModeEnabled && (prefs.object(forKey: "deferLow") as? Bool ?? true)),
-              now.timeIntervalSince(lastAutoRefreshAttempt) >= 300,
-              now.timeIntervalSince(prefs.object(forKey: "lastRefresh") as? Date ?? .distantPast) >= Double(prefs.object(forKey: "hours") as? Int ?? 6) * 3600
-        else { return }
-        lastAutoRefreshAttempt = now
+        return SubscriptionRefreshPolicy.isDue(
+            now: Date(), lastRefresh: prefs.object(forKey: "lastRefresh") as? Date,
+            lastAttempt: lastAutoRefreshAttempt, hours: prefs.object(forKey: "hours") as? Int ?? 6,
+            enabled: prefs.object(forKey: "autoUpdate") as? Bool ?? true,
+            deferForPower: ProcessInfo.processInfo.isLowPowerModeEnabled && (prefs.object(forKey: "deferLow") as? Bool ?? true)
+        )
+    }
+
+    func autoRefresh() {
+        guard !locationChangesBlocked, library.source != nil, subscriptionRefreshDue else { return }
+        lastAutoRefreshAttempt = Date()
         busy = true
         Task {
             defer { busy = false }
@@ -1287,11 +1385,11 @@ import SwiftUI
         }
     }
 
-    func pullToRefresh() async {
-        guard !locationChangesBlocked, library.source != nil else { return }
+    func refreshAccount() async {
+        guard signedIn, !busy, !loginActive, let jwt = Vault.token else { return }
         busy = true
         defer { busy = false }
-        do { try await reload() }
+        do { try await refresh(jwt) }
         catch is CancellationError { return }
         catch { warning = userMessage(error) }
     }
@@ -1304,7 +1402,27 @@ import SwiftUI
         }
     }
 
-    func refresh(_ jwt: String, restore: Bool = false) async throws {
+    func refreshLinkedAccounts(_ jwt: String) async throws {
+        let profile = try await ApiClient.shared.getProfile(token: jwt)
+        try Task.checkCancellation()
+        guard signedIn, Vault.token == jwt else { throw ApiError.stale }
+        updateLinkedAccounts(profile)
+    }
+
+    private func updateLinkedAccounts(_ root: [String: Any]) {
+        let user = root["user"] as? [String: Any] ?? [:]
+        let provider = (user["auth_provider"] ?? root["auth_provider"]) as? String
+        let address = user["email"] as? String ?? ""
+        // The website also identifies Google by email for accounts created via Telegram.
+        let hasGoogle = !address.isEmpty || provider?.lowercased().contains("google") == true
+        if google != hasGoogle { google = hasGoogle }
+        if email != address { email = address }
+        let tg = root["telegram"] as? [String: Any]
+        let linked = tg?["linked"] as? Bool == true ? "Подключён" : ""
+        if telegram != linked { telegram = linked }
+    }
+
+    func refresh(_ jwt: String, restore: Bool = false, afterPayment: Bool = false) async throws {
         let root: [String: Any]
         let activeJWT: String
         do {
@@ -1337,23 +1455,28 @@ import SwiftUI
             throw ApiError.stale
         }
         try Vault.save("jwt", Data(activeJWT.utf8))
-        signedIn = true
+        if !signedIn { signedIn = true }
         let user = root["user"] as? [String: Any]
-        account = user?["first_name"] as? String ?? user?["username"] as? String ?? "iDrug"
-        email = user?["email"] as? String ?? ""
+        let name = [user?["first_name"], user?["username"]]
+            .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? "iDrug"
+        if account != name { account = name }
         let avatar = (user?["photo_url"] ?? user?["avatar_url"]) as? String ?? ""
-        photo = avatar.hasPrefix("https://") ? URL(string: avatar) : nil
-        google = ((user?["auth_provider"] ?? root["auth_provider"]) as? String ?? "").lowercased().contains("google")
-        let tg = root["telegram"] as? [String: Any]
-        telegram = tg?["linked"] as? Bool == true ? "Подключён" : ""
-        prices = [:]
+        let imageURL = avatar.hasPrefix("https://") ? URL(string: avatar) : nil
+        if photo != imageURL { photo = imageURL }
+        updateLinkedAccounts(root)
+        var nextPrices = [UInt32: Int]()
         for (key, value) in root["prices"] as? [String: Int] ?? [:] {
-            if let days = UInt32(key), days > 0, value >= 0 { prices[days] = value }
+            if let days = UInt32(key), days > 0, value >= 0 { nextPrices[days] = value }
         }
+        if prices != nextPrices { prices = nextPrices }
         let subscription = root["subscription"] as? [String: Any]
-        subscriptionStatus = subscription?["status"] as? String ?? ""
-        daysLeft = subscription?["days_left"] as? Int
-        expiry = subscription?["expires_at"] as? String ?? ""
+        let state = subscription?["status"] as? String ?? ""
+        let days = subscription?["days_left"] as? Int
+        let end = subscription?["expires_at"] as? String ?? ""
+        if subscriptionStatus != state { subscriptionStatus = state }
+        if daysLeft != days { daysLeft = days }
+        if expiry != end { expiry = end }
 
         var partialError: Error?
         do { try await loadDevices(activeJWT) }
@@ -1362,14 +1485,17 @@ import SwiftUI
 
         await restoreTask?.value
         try Task.checkCancellation()
-        let shouldUpdate = UserDefaults.standard.object(forKey: "autoUpdate") as? Bool ?? true
-        if canImportProfiles,
-           Vault.token == activeJWT,
-           (restore || (library.removedLocally != true && (library.servers.isEmpty || shouldUpdate))),
-           let link = subscription?["subscription_url"] as? String,
-           link.hasPrefix("https://"),
-           library.official || library.servers.isEmpty {
-            try await install(link, official: true)
+        // Fetching account metadata must not reimport the same bundle on every launch.
+        if canImportProfiles, Vault.token == activeJWT,
+           library.official || library.servers.isEmpty,
+           restore || library.removedLocally != true,
+           let link = subscription?["subscription_url"] as? String, link.hasPrefix("https://") {
+            let enabled = UserDefaults.standard.object(forKey: "autoUpdate") as? Bool ?? true
+            let changed = library.source?.absoluteString != link
+            if restore || library.servers.isEmpty || subscriptionRefreshDue || (enabled && (changed || afterPayment)) {
+                lastAutoRefreshAttempt = Date()
+                try await install(link, official: true)
+            }
         }
         if let partialError { throw partialError }
     }
@@ -1377,9 +1503,11 @@ import SwiftUI
     func loadDevices(_ jwt: String) async throws {
         let response = try await ApiClient.shared.getDevices(token: jwt)
         guard Vault.token == jwt else { throw ApiError.stale }
-        deviceLimit = response["limit"] as? Int
-        deviceCount = response["used"] as? Int
-        devices = (response["devices"] as? [[String: Any]] ?? []).compactMap {
+        let limit = response["limit"] as? Int
+        let count = response["used"] as? Int
+        if deviceLimit != limit { deviceLimit = limit }
+        if deviceCount != count { deviceCount = count }
+        let rows: [[String: String]] = (response["devices"] as? [[String: Any]] ?? []).compactMap {
             guard let id = $0["id"] as? String, let name = $0["name"] as? String else { return nil }
             return [
                 "id": id,
@@ -1388,6 +1516,7 @@ import SwiftUI
                 "seen": $0["last_used_at"] as? String ?? ""
             ]
         }
+        if devices != rows { devices = rows }
     }
 
     private func clearSessionState(removeOfficialProfiles: Bool) {

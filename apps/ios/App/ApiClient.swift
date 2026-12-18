@@ -276,10 +276,11 @@ public final class ApiClient {
         }
     }
 
-    nonisolated private static func bounded(_ req: URLRequest, limit: Int, cookies: Bool) async throws -> (Data, URLResponse) {
+    nonisolated static func bounded(_ req: URLRequest, limit: Int, cookies: Bool) async throws -> (Data, URLResponse) {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = req.timeoutInterval > 0 ? req.timeoutInterval : 20
         config.timeoutIntervalForResource = max(30, config.timeoutIntervalForRequest + 10)
+        config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpShouldSetCookies = cookies
 
@@ -420,11 +421,13 @@ public final class ApiClient {
         async let ipDigest = geoHash("geoip.dat")
         async let siteDigest = geoHash("geosite.dat")
         let (ipHash, siteHash) = try await (ipDigest, siteDigest)
-        let currentCount = await ProfileWork.shared.perform { () -> Int? in
+        let currentCount = try await ProfileWork.shared.perform { () throws -> Int? in
+            try Task.checkCancellation()
             guard let old = SmartGeo.cached(), old.ipHash == ipHash, old.siteHash == siteHash else { return nil }
             return old.count
         }
         if let currentCount { return (currentCount, false) }
+        try Task.checkCancellation()
         async let ipDownload = geoAsset("geoip.dat", limit: 4 * 1024 * 1024)
         async let siteDownload = geoAsset("geosite.dat", limit: 4 * 1024 * 1024)
         let (ip, site) = try await (ipDownload, siteDownload)
@@ -440,6 +443,7 @@ public final class ApiClient {
             }
             guard let pointer, size > 0 else { throw SubscriptionError.invalid }
             let decoded = Data(bytesNoCopy: pointer, count: Int(size), deallocator: .free)
+            try Task.checkCancellation()
             let snapshot = try SmartGeo.Asset(ipHash: ipHash, siteHash: siteHash, json: decoded)
             try Task.checkCancellation()
             try SmartGeo.save(snapshot)
@@ -476,7 +480,7 @@ public final class ApiClient {
         } catch ApiError.serverError(404) {
             let obj = try await supportJSON("tickets", token, guest)
             let rows = obj["tickets"] as? [ObjectMap] ?? []
-            guard let active = rows.compactMap(SupportPayload.ticket).first(where: { $0.status == "open" }) else { return nil }
+            guard let active = rows.lazy.compactMap(SupportPayload.ticket).first(where: { $0.status == "open" }) else { return nil }
             let full = try await supportJSON("tickets/\(active.id)?after_id=0", token, guest)
             return SupportPayload.ticket(full) ?? active
         }

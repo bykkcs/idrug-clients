@@ -67,7 +67,20 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
 
 @MainActor final class Client: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
     private(set) lazy var log = ClientLog()
-    @Published var library = LibraryState()
+    @Published private(set) var library = LibraryState()
+    // A single discardable presentation index. Selection, VPN state changes,
+    // latency batches and account updates do not regroup or reformat the rows.
+    private var locationIndex: LocationCatalogue?
+
+    func locationCatalogue(favoritesOnly: Bool) -> LocationCatalogue {
+        if let locationIndex, locationIndex.favoritesOnly == favoritesOnly { return locationIndex }
+        let index = LocationCatalogue(library.servers, favoritesOnly: favoritesOnly)
+        locationIndex = index
+        return index
+    }
+
+    func releasePresentationCache() { locationIndex = nil }
+
     @Published private(set) var status = NEVPNStatus.invalid
     @Published private(set) var vpnLoaded = false
     @Published private(set) var activeServerID: String?
@@ -130,7 +143,8 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     @Published private(set) var geoDate = UserDefaults.standard.object(forKey: "geo.v2.checked") as? Date
     @Published private(set) var geoFailure: String?
     private var lastGeoAttempt = Date.distantPast
-    private var lastAutoRefreshAttempt = Date.distantPast
+    private var lastAutoRefreshAttempt = [UUID: Date]()
+    @Published private(set) var refreshingID: UUID?
     private var lastLoggedMemory = Date.distantPast
     private var lastJournalSnapshot = Date.distantPast
     private var connectStartedAt: Date?
@@ -143,6 +157,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     @Published private var restoreTask: Task<Void, Never>?
     private var stoppingVPN = false
     private var configuredServerID: String?
+    private var configuredSubscriptionID: UUID?
     private var statusWait: (untilInactive: Bool, timeout: Task<Void, Never>)?
 
     func record(_ event: String) {
@@ -169,7 +184,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         ]
         let configBytes = library.servers.reduce(0) { $0 + $1.configSize }
         let storedBytes = library.servers.reduce(0) { $0 + $1.storedConfigSize }
-        lines.append("Library servers=\(library.servers.count) configBytes=\(configBytes) storedConfigBytes=\(storedBytes) archiveBytes=\(library.resourceArchive?.bytes.count ?? 0)")
+        lines.append("Library servers=\(library.servers.count) configBytes=\(configBytes) storedConfigBytes=\(storedBytes) archiveBytes=\(library.archiveBytes)")
         if let current { lines.append("Selected: smart=\(current.isSmart) wire=\(current.wire)") }
         let preferences = !vpnLoaded ? "pending" : (vpnIssue == nil ? "available" : "unavailable")
         let onDemand = manager.map { $0.isOnDemandEnabled ? "on" : "off" } ?? "unknown"
@@ -243,6 +258,14 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         Data(SHA256.hash(data: Data((nonce + id).utf8)))
     }
 
+    // A provider can rotate every server ID. Keep the system profile bound
+    // to the list that created it across refreshes and process restarts.
+    private func rememberOwner(_ id: UUID?, nonce: String) {
+        configuredSubscriptionID = id
+        let fingerprint = id.map { profileFingerprint("source/" + $0.uuidString, nonce: nonce) }
+        UserDefaults.standard.set(fingerprint, forKey: "vpn.sourceFingerprint")
+    }
+
     private func restoreIPCFromManager() {
         guard let saved = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
               let p = (saved["ipcPort"] as? NSNumber)?.intValue, p > 0, p <= 65535,
@@ -250,11 +273,20 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
             activeIPCPort = 0
             activeIPCToken = ""
             configuredServerID = nil
+            configuredSubscriptionID = nil
             return
         }
         if activeIPCToken != tok || configuredServerID == nil {
-            configuredServerID = UserDefaults.standard.data(forKey: "vpn.profileFingerprint").flatMap { savedID in
-                library.servers.first { profileFingerprint($0.id, nonce: tok) == savedID }?.id
+            let configured = UserDefaults.standard.data(forKey: "vpn.profileFingerprint").flatMap { savedID in
+                library.servers.first { profileFingerprint($0.id, nonce: tok) == savedID }
+            }
+            configuredServerID = configured?.id
+            if let configured {
+                rememberOwner(configured.subscriptionID, nonce: tok)
+            } else {
+                configuredSubscriptionID = UserDefaults.standard.data(forKey: "vpn.sourceFingerprint").flatMap { owner in
+                    library.subscriptions.first { profileFingerprint("source/" + $0.id.uuidString, nonce: tok) == owner }?.id
+                }
             }
         }
         activeIPCPort = UInt16(p)
@@ -424,7 +456,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         #else
         vpnLoaded && vpnIssue == nil && inactive && !busy && !loginActive && !vpnBusy && restoreTask == nil &&
             Date().timeIntervalSince(geoDate ?? .distantPast) >= 86400 &&
-            ((library.official || library.resourceArchive == nil) && library.servers.contains(where: \.isSmart)
+            ((library.selectedSubscription?.official == true || library.resourceArchive == nil) && library.servers.contains(where: \.isSmart)
                 || (!library.usesIDrugRules && !UserDefaults.standard.bool(forKey: "globalSites")
                     && current?.supportsLocalSmart == true))
         #endif
@@ -570,7 +602,13 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     }
 
     var locationChangesBlocked: Bool { !canToggleVPN || !canImportProfiles }
-    var locationRemovalBlocked: Bool { locationChangesBlocked || vpnIssue != nil }
+    // When the system API is unavailable and no VPN profile has ever been
+    // configured here, local imports can still be managed entirely offline.
+    private var localOnly: Bool {
+        vpnIssue != nil && manager == nil && inactive &&
+            UserDefaults.standard.data(forKey: "vpn.profileFingerprint") == nil
+    }
+    var locationRemovalBlocked: Bool { locationChangesBlocked || (vpnIssue != nil && !localOnly) }
 
     var vpnActionTitle: String {
         if !vpnLoaded { return String(localized: "Проверка VPN…") }
@@ -883,6 +921,12 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
             default:
                 return NSLocalizedString(api.localizedDescription, comment: "Account or request error")
             }
+        case SubscriptionEditError.duplicate:
+            return String(localized: "Эта ссылка уже добавлена.")
+        case SubscriptionEditError.stale:
+            return String(localized: "Список изменился. Повторите действие.")
+        case SubscriptionEditError.invalid:
+            return String(localized: "Проверьте название или ссылку подписки.")
         case let subscription as SubscriptionError:
             return NSLocalizedString(subscription.localizedDescription, comment: "Subscription error")
         default:
@@ -1095,6 +1139,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         if (saved["ipcToken"] as? String) == ipcToken {
             UserDefaults.standard.set(profileFingerprint(current.id, nonce: ipcToken), forKey: "vpn.profileFingerprint")
             configuredServerID = current.id
+            rememberOwner(current.subscriptionID, nonce: ipcToken)
             activeIPCToken = ipcToken
         }
         restoreIPCFromManager()
@@ -1199,6 +1244,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
             }
         }
         UserDefaults.standard.removeObject(forKey: "vpn.profileFingerprint")
+        UserDefaults.standard.removeObject(forKey: "vpn.sourceFingerprint")
         restoreIPCFromManager()
         sync()
     }
@@ -1279,6 +1325,13 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         // cannot be applied to another generation, even with identical IDs.
         if library.generation != nil { try? Vault.saveDocument("library-choices", nil) }
         requestIdleReading()
+        if next.subscriptions.count < library.subscriptions.count {
+            let ids = Set(next.subscriptions.map { $0.id.uuidString })
+            refreshDates = refreshDates.filter { ids.contains($0.key) }
+            lastAutoRefreshAttempt = lastAutoRefreshAttempt.filter { ids.contains($0.key.uuidString) }
+            UserDefaults.standard.set(refreshDates, forKey: "subscriptionRefreshDates")
+        }
+        releasePresentationCache()
         library = next
         if next.servers.isEmpty { try? Vault.saveDocument("compiled-geo", nil) }
     }
@@ -1293,54 +1346,98 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         if let selected { next.selected = selected }
         if let favoriteIndex { next.servers[favoriteIndex].favorite.toggle() }
         do {
-            // Libraries created by older builds migrate only on their first edit.
-            guard let choices = LibraryChoices(next) else { return try commit(next) }
-            try autoreleasepool {
-                try Vault.saveDocument("library-choices", JSONEncoder().encode(choices))
-            }
-            library = next
+            try savePresentation(next, favoritesChanged: favoriteIndex != nil)
         } catch {
             warning = String(localized: "Не удалось сохранить профили на устройстве")
         }
     }
 
-    func edit(_ change: (inout LibraryState) -> Void) {
-        guard !library.isSubscription, !locationRemovalBlocked else { return }
-        var next = library
-        change(&next)
-        do { try commit(next) }
-        catch { warning = String(localized: "Не удалось сохранить профили на устройстве") }
+    private func savePresentation(_ next: LibraryState, favoritesChanged: Bool) throws {
+        guard let choices = LibraryChoices(next) else { return try commit(next) }
+        try autoreleasepool {
+            try Vault.saveDocument("library-choices", JSONEncoder().encode(choices))
+        }
+        if favoritesChanged { releasePresentationCache() }
+        library = next
     }
 
-    func removeAllLocations() async throws {
-        guard inactive, vpnLoaded, restoreTask == nil, !vpnBusy, vpnIssue == nil else {
+    func renameSubscription(id: UUID, name: String, generation: UUID?) throws {
+        guard canImportProfiles else { throw SubscriptionEditError.stale }
+        var next = library
+        try next.rename(id, to: name, generation: generation)
+        if next.subscriptions != library.subscriptions { try savePresentation(next, favoritesChanged: false) }
+    }
+
+    func removeSubscription(id: UUID, generation: UUID?) async throws {
+        var next = library
+        try next.removeCustom(id, generation: generation)
+        try await saveRemoval(next)
+    }
+
+    func removeManualLocations(_ ids: Set<String>, generation: UUID?) async throws {
+        guard generation == library.generation, !ids.isEmpty,
+              ids.isSubset(of: Set(library.manualServers.map(\.id))) else { throw SubscriptionEditError.stale }
+        var next = library
+        next.removeManual(ids)
+        try await saveRemoval(next)
+    }
+
+    private func saveRemoval(_ next: LibraryState) async throws {
+        guard canImportProfiles, vpnIssue == nil || localOnly else {
             throw ApiError.networkError(String(localized: "Сначала проверьте состояние VPN и отключитесь."))
         }
-        try await purgeSystemVPNProfile(disconnectIfNeeded: false)
-        var empty = LibraryState()
-        empty.removedLocally = true
-        try commit(empty)
-        UserDefaults.standard.removeObject(forKey: "lastRefresh")
-        traffic.update([])
-        started = nil
+        // Keep the installed configuration when it belongs to a different list.
+        let removesConfigured = configuredServerID.map { id in
+            library.servers.contains { $0.id == id } && !next.servers.contains { $0.id == id }
+        } ?? false
+        let removesOwner = configuredSubscriptionID.map { id in
+            !next.subscriptions.contains { $0.id == id }
+        } ?? false
+        if !localOnly && (next.servers.isEmpty || removesConfigured || removesOwner) {
+            try await purgeSystemVPNProfile(disconnectIfNeeded: false)
+        }
+        guard next.generation == library.generation, canImportProfiles else { throw SubscriptionEditError.stale }
+        try commit(next)
+        if next.servers.isEmpty {
+            traffic.update([])
+            started = nil
+        }
     }
 
     func restoreSubscription() async throws {
-        guard let jwt = Vault.token, inactive, library.servers.isEmpty else { throw ApiError.invalidInput }
+        guard let jwt = Vault.token, inactive, library.accountSubscription == nil else { throw ApiError.invalidInput }
         try await refresh(jwt, restore: true)
-        if library.servers.isEmpty {
+        if library.accountSubscription == nil {
             throw ApiError.networkError(String(localized: "В аккаунте нет доступной ссылки подписки."))
         }
     }
 
-    func install(_ raw: String, official: Bool = false, partnerHWID: Bool = false) async throws {
-        try await install(SubscriptionInput(raw), official: official, partnerHWID: partnerHWID)
-    }
-
-    func install(_ input: SubscriptionInput, official: Bool = false, partnerHWID: Bool = false) async throws {
+    func install(_ input: SubscriptionInput, official: Bool = false, partnerHWID: Bool = false,
+                 replacing id: UUID? = nil, generation: UUID? = nil) async throws {
         await restoreTask?.value
         try Task.checkCancellation()
         guard canImportProfiles else { throw ApiError.networkError(String(localized: "Для обновления подписки отключите VPN.")) }
+        let expected = library.generation
+        var item: StoredSubscription?
+        if let url = input.url {
+            if official {
+                item = library.accountSubscription
+            } else if let id {
+                item = try library.custom(id, generation: generation)
+            } else {
+                item = library.subscriptions.first { $0.isCustom && $0.source == url }
+            }
+            if item == nil { item = StoredSubscription(id: UUID(), official: official, source: url) }
+            guard !library.subscriptions.contains(where: { $0.id != item?.id && $0.source == url }) else {
+                throw SubscriptionEditError.duplicate
+            }
+            item?.source = url
+            item?.partnerHWID = partnerHWID
+            refreshingID = item?.id
+        } else if id != nil || official {
+            throw SubscriptionEditError.invalid
+        }
+        defer { refreshingID = nil }
         defer { requestIdleReading() }
         memoryPoints[.importParsed] = nil
         memoryPoints[.importSaved] = nil
@@ -1349,8 +1446,9 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         let data: Data
         var usage: Usage?
         var notice: String?
+        var title: String?
         if let url {
-            (data, usage, notice) = try await ApiClient.shared.fetchSubscriptionBytes(url: url, partnerHWID: partnerHWID)
+            (data, usage, notice, title) = try await ApiClient.shared.fetchSubscriptionBytes(url: url, partnerHWID: partnerHWID)
         } else {
             data = Data(input.text.utf8)
         }
@@ -1367,43 +1465,24 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         }
         await restoreTask?.value
         try Task.checkCancellation()
-        guard canImportProfiles else { throw ApiError.stale }
+        guard canImportProfiles, expected == library.generation else { throw SubscriptionEditError.stale }
         var next = library
-        next.removedLocally = nil
-        let refreshSameSource = (official && next.official) || (url != nil && next.source == url)
-        let replacing = next.replacesList(with: url, account: official)
-        if replacing {
-            next.servers = []
+        item?.usage = usage
+        item?.subscriptionNotice = notice
+        item?.providerTitle = title
+        try next.install(servers, archive: archive, subscription: item)
+        // Enforce the import budget across retained lists before expanding
+        // their configs for JSON. Existing larger libraries can still shrink.
+        let bytes = next.payloadBytes
+        guard bytes <= 48 * 1024 * 1024 || bytes <= library.payloadBytes else { throw SubscriptionError.tooLarge }
+        if let id = item?.id, next.onlyUsageChanged(from: library, id: id) {
+            try savePresentation(next, favoritesChanged: false)
+        } else if next != library {
+            try commit(next)
         }
-        if replacing || archive != nil {
-            next.resourceArchive = archive
-        }
-        let incoming = Set(servers.lazy.map(\.id))
-        var stars = Set(library.servers.lazy.filter(\.favorite).map(\.id))
-        if refreshSameSource {
-            let replacements = library.rotatedChoices(in: servers, ids: incoming)
-            for (old, new) in replacements {
-                if stars.contains(old) { stars.insert(new) }
-                if old == library.selected { next.selected = new }
-            }
-        }
-        next.servers.removeAll { incoming.contains($0.id) }
-        for var item in servers {
-            item.favorite = stars.contains(item.id)
-            next.servers.append(item)
-        }
-        next.usage = usage
-        next.subscriptionNotice = notice
-        next.partnerHWID = partnerHWID
-        next.source = url
-        next.official = official
-        if !next.servers.contains(where: { $0.id == next.selected }) {
-            next.selected = servers.first(where: \.locationKind.inSmartSection)?.id ?? servers[0].id
-        }
-        if next != library { try commit(next) }
+        if let id = item?.id { saveRefreshDate(for: id) }
         captureFootprint(.importSaved)
         record("Импорт · сохранено=\(servers.count) · пропущено=\(rejected)")
-        UserDefaults.standard.set(Date(), forKey: "lastRefresh")
         if rejected > 0 {
             warning = String(localized: "Пропущено неподдерживаемых профилей · \(rejected.formatted())")
         }
@@ -1471,33 +1550,52 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         safariURL = nil
     }
 
-    private var subscriptionRefreshDue: Bool {
+    // Keep successful refresh dates outside the large encrypted document.
+    // The preference keys contain random library IDs only.
+    private var refreshDates = UserDefaults.standard.dictionary(forKey: "subscriptionRefreshDates") as? [String: Date] ?? [:]
+
+    private func saveRefreshDate(for id: UUID) {
+        refreshDates[id.uuidString] = Date()
+        UserDefaults.standard.set(refreshDates, forKey: "subscriptionRefreshDates")
+    }
+
+    private func subscriptionRefreshDue(_ item: StoredSubscription) -> Bool {
         let prefs = UserDefaults.standard
         return SubscriptionRefreshPolicy.isDue(
-            now: Date(), lastRefresh: prefs.object(forKey: "lastRefresh") as? Date,
-            lastAttempt: lastAutoRefreshAttempt, hours: prefs.object(forKey: "hours") as? Int ?? 6,
+            now: Date(), lastRefresh: refreshDates[item.id.uuidString],
+            lastAttempt: lastAutoRefreshAttempt[item.id] ?? .distantPast, hours: prefs.object(forKey: "hours") as? Int ?? 6,
             enabled: prefs.object(forKey: "autoUpdate") as? Bool ?? true,
             deferForPower: ProcessInfo.processInfo.isLowPowerModeEnabled && (prefs.object(forKey: "deferLow") as? Bool ?? true)
         )
     }
 
     func nextSubscriptionCheck(hours: Int) -> Duration {
-        .seconds(SubscriptionRefreshPolicy.checkDelay(
-            now: Date(), lastRefresh: UserDefaults.standard.object(forKey: "lastRefresh") as? Date,
-            lastAttempt: lastAutoRefreshAttempt, hours: hours
-        ))
+        let now = Date()
+        let next = library.subscriptions.compactMap { item -> TimeInterval? in
+            guard item.source != nil, !item.official || signedIn else { return nil }
+            return SubscriptionRefreshPolicy.checkDelay(
+                now: now, lastRefresh: refreshDates[item.id.uuidString],
+                lastAttempt: lastAutoRefreshAttempt[item.id] ?? .distantPast, hours: hours
+            )
+        }.min()
+        return .seconds(next ?? 86400)
     }
 
     func autoRefresh() {
-        guard !locationChangesBlocked, library.source != nil, subscriptionRefreshDue else { return }
-        lastAutoRefreshAttempt = Date()
+        guard !locationChangesBlocked else { return }
+        let due = library.subscriptions.filter { $0.source != nil && (!$0.official || signedIn) && subscriptionRefreshDue($0) }.map(\.id)
+        guard !due.isEmpty else { return }
         busy = true
         Task {
             defer { busy = false }
-            do { try await self.reload() }
-            catch is CancellationError { return }
-            catch ApiError.stale { return }
-            catch { self.record("Автообновление: \(error.localizedDescription)") }
+            for id in due {
+                guard canImportProfiles, !Task.isCancelled, UIApplication.shared.applicationState == .active else { return }
+                lastAutoRefreshAttempt[id] = Date()
+                do { try await self.reload(id: id) }
+                catch is CancellationError { return }
+                catch ApiError.stale { return }
+                catch { self.record("Автообновление: \(self.userMessage(error))") }
+            }
         }
     }
 
@@ -1510,11 +1608,15 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         catch { warning = userMessage(error) }
     }
 
-    func reload() async throws {
-        if let url = library.source {
-            try await install(url.absoluteString, official: library.official, partnerHWID: library.partnerHWID == true)
-        } else if let jwt = Vault.token {
-            try await refresh(jwt)
+    func reload(id: UUID) async throws {
+        guard let item = library.subscriptions.first(where: { $0.id == id }) else { throw SubscriptionEditError.stale }
+        guard !item.official || signedIn else { throw ApiError.expired }
+        if let url = item.source {
+            try await install(SubscriptionInput(url.absoluteString), official: item.official,
+                              partnerHWID: item.partnerHWID == true, replacing: item.isCustom ? item.id : nil,
+                              generation: library.generation)
+        } else if item.official, let jwt = Vault.token {
+            try await refresh(jwt, restore: true)
         }
     }
 
@@ -1555,14 +1657,14 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
                 throw error
             }
             guard let renewed else {
-                clearSessionState(removeOfficialProfiles: false)
+                clearSessionState()
                 throw ApiError.expired
             }
             do {
                 root = try await ApiClient.shared.getProfile(token: renewed)
                 activeJWT = renewed
             } catch ApiError.expired {
-                clearSessionState(removeOfficialProfiles: false)
+                clearSessionState()
                 throw ApiError.expired
             }
         }
@@ -1603,14 +1705,16 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         try Task.checkCancellation()
         // Fetching account metadata must not reimport the same bundle on every launch.
         if canImportProfiles, Vault.token == activeJWT,
-           library.official || library.servers.isEmpty,
            restore || library.removedLocally != true,
            let link = subscription?["subscription_url"] as? String, link.hasPrefix("https://") {
             let enabled = UserDefaults.standard.object(forKey: "autoUpdate") as? Bool ?? true
-            let changed = library.source?.absoluteString != link
-            if restore || library.servers.isEmpty || subscriptionRefreshDue || (enabled && (changed || afterPayment)) {
-                lastAutoRefreshAttempt = Date()
-                try await install(link, official: true)
+            let accountItem = library.accountSubscription
+            let changed = accountItem?.source?.absoluteString != link
+            let alreadyImported = library.subscriptions.contains { $0.isCustom && $0.source?.absoluteString == link }
+            let due = accountItem.map { subscriptionRefreshDue($0) } ?? true
+            if restore || (!alreadyImported && (due || (enabled && (changed || afterPayment)))) {
+                if let id = accountItem?.id { lastAutoRefreshAttempt[id] = Date() }
+                try await install(SubscriptionInput(link), official: true)
             }
         }
         if let partialError { throw partialError }
@@ -1635,12 +1739,7 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         if devices != rows { devices = rows }
     }
 
-    private func clearSessionState(removeOfficialProfiles: Bool) {
-        if removeOfficialProfiles && library.official {
-            diagnosticSession?.stopRequested = true
-            manager?.connection.stopVPNTunnel()
-            try? commit(LibraryState())
-        }
+    private func clearSessionState() {
         try? Vault.save("jwt", nil)
         clearGoogle()
         email = ""
@@ -1658,15 +1757,24 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
         expiry = ""
     }
 
+    var logoutRemovesVPNProfile: Bool {
+        guard let accountID = library.accountSubscription?.id else { return false }
+        return configuredSubscriptionID == accountID
+    }
+
     func logout() async throws {
-        if library.official {
+        if library.accountSubscription != nil {
             guard vpnLoaded, restoreTask == nil, !vpnBusy, vpnIssue == nil else {
                 throw ApiError.networkError(String(localized: "Дождитесь завершения операции VPN."))
             }
-            try await purgeSystemVPNProfile(disconnectIfNeeded: true)
-            try commit(LibraryState())
+            if logoutRemovesVPNProfile {
+                try await purgeSystemVPNProfile(disconnectIfNeeded: true)
+            }
+            var next = library
+            next.removeAccount()
+            try commit(next)
         }
         try Vault.save("jwt", nil)
-        clearSessionState(removeOfficialProfiles: false)
+        clearSessionState()
     }
 }

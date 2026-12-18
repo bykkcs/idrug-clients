@@ -28,11 +28,13 @@ for name, patterns in {
     "Account.swift": ['"tab.support"', '"profile.settings"', "SettingsScreen(client: client)", "LinkedAccounts(client: client)"],
     "TunnelLogView.swift": [".task(id: refreshKey)", '"memory.app"', '"memory.app.timestamp"', '"memory.tunnel"'],
     "LinkedAccounts.swift": ["Привязать Telegram", "Привязать Google"],
-    "SubscriptionCard.swift": ["DisclosureGroup(isExpanded:", '"subscription.refresh"', '"subscription.notice"', "RemoveLibraryButton(client: client)"],
+    "SubscriptionCard.swift": ["DisclosureGroup(isExpanded:", '"subscription.refresh"', '"subscription.notice"', "if subscription.isCustom", "SubscriptionMenu(client:"],
+    "SubscriptionMenu.swift": ['"subscription.rename"', '"subscription.changeURL"', '"subscription.remove"', '.confirmationDialog('],
+    "Benefits.swift": ["getReferrals(", "Реферальная программа"],
     "SiteSettings.swift": ['"website.managed"', '"website.mode"', 'Text("Smart iDrug")', 'Text("Direct")'],
     "SubscriptionImporter.swift": ["LiveQRScannerSheet", ".fileImporter(", "UIPasteboard.general", "client.install(input,"],
-    "Locations.swift": ['"import.clipboard"', '"import.qr"', '"import.file"', "connectionHero(reader)", "LocationSection.catalogue(", '"locations.section.',
-                        "connectionButtonStyle(connected: connected)", '"vpn.search.stop"', 'if client.canStopSession { return "stop.fill" }', "dynamicTypeSize.isAccessibilitySize", '"import.add"', '"locations.menu"', "SubscriptionCard(client: client)", "ToolbarItem(placement: .topBarTrailing)", ".lineLimit(2, reservesSpace: true)"],
+    "Locations.swift": ['"import.clipboard"', '"import.qr"', '"import.file"', "connectionHero(reader)", "client.locationCatalogue(", "Другие подписки", 'section.accessibilityID',
+                        "connectionButtonStyle(connected: connected)", 'if client.canStopSession { return "stop.fill" }', "dynamicTypeSize.isAccessibilitySize", '"import.add"', '"locations.menu"', "SubscriptionCard(client: client,", "SubscriptionRefreshButton(client: client,", "ToolbarItem(placement: .topBarTrailing)", ".lineLimit(2, reservesSpace: true)"],
 }.items():
     for pattern in patterns:
         if pattern not in sources.get(name, ""):
@@ -40,9 +42,11 @@ for name, patterns in {
 
 for name, patterns in {
     "iDrugApp.swift": ["SectionTab.settings", "withSupport(", "GlobalSupportButton"],
-    "SubscriptionImporter.swift": ["ProfileTextInput", "NavigationStack", "import.submit"],
-    "Locations.swift": ["SubscriptionDetails(", "LocationFilter", 'Picker("Фильтр"', 'Text("Все")', 'Text("Smart")',
+    "SubscriptionImporter.swift": ["ProfileTextInput", "import.submit", "replacesList("],
+    "Locations.swift": ["SubscriptionDetails(", "LocationFilter", ".searchable(", "vpn.search.stop", 'Picker("Фильтр"', 'Text("Все")', 'Text("Smart")',
                         ".safeAreaInset(edge: .bottom", ".refreshable", "import.manual", 'Text("Выбрано ·', 'Label(connectedHere ?'],
+    "ApiClient.swift": ["/api/v1/family"],
+    "Account.swift": ["Семья и рефералы"],
     "SettingsScreen.swift": ["locationsGrid", "RemoveLibraryButton("],
 }.items():
     for pattern in patterns:
@@ -50,7 +54,7 @@ for name, patterns in {
             errors.append(f"{name}: duplicate or obsolete control: {pattern}")
 
 for marker in ('"tab.support"', '"profile.settings"', '"import.add"', '"locations.menu"',
-               '"import.clipboard"', '"import.qr"', '"import.file"', '"subscription.refresh"', 'client.reload()', '@AppStorage("locationsGrid")'):
+               '"import.clipboard"', '"import.qr"', '"import.file"', '"subscription.refresh"', 'client.reload(id:', '@AppStorage("locationsGrid")'):
     if sum(source.count(marker) for source in sources.values()) != 1:
         errors.append(f"Expected a single owner of {marker}")
 

@@ -55,6 +55,48 @@ final class ClientTests: XCTestCase {
         return hasReading
     }
 
+    @MainActor private func checkRoutesBeforeImport(_ app: XCUIApplication) {
+        let hadSelection = app.buttons["vpn.servers"].exists
+        app.tabBars.buttons["Маршруты"].tap()
+        defer { app.tabBars.buttons["VPN"].tap() }
+        let elements = app.descendants(matching: .any)
+        let dns = elements.matching(identifier: "routes.dns").firstMatch
+        let hasDNS = dns.waitForExistence(timeout: 10)
+        photo("RoutesBeforeImport")
+        guard hasDNS else {
+            XCTFail("Не найдена строка DNS на вкладке «Маршруты»")
+            return
+        }
+
+        // При повторном запуске в хранилище может остаться импортированный профиль.
+        let picker = elements.matching(identifier: "website.mode").firstMatch
+        let editable = hadSelection && picker.exists
+        let mode = editable ? picker : elements.matching(identifier: "website.managed").firstMatch
+        guard mode.waitForExistence(timeout: 5) else {
+            XCTFail("Не найдена строка режима сайтов")
+            return
+        }
+        let row = mode.frame
+        let next = dns.frame
+        XCTAssertFalse(row.isEmpty || next.isEmpty)
+        XCTAssertLessThan(row.minY, next.minY)
+        let limit = 3 * max(44, next.height)
+        XCTAssertLessThanOrEqual(row.height, limit)
+        if !editable {
+            // AX может вернуть только рамку текста. Начало пояснения учитывает и
+            // пустое место в ячейке, но не зависит от числа строк в самом пояснении.
+            let note = elements.matching(identifier: "website.managed.explanation").firstMatch
+            guard note.waitForExistence(timeout: 5) else {
+                XCTFail("Не найдено пояснение режима сайтов")
+                return
+            }
+            let bottom = note.frame.minY
+            XCTAssertGreaterThan(bottom, row.minY)
+            XCTAssertLessThan(bottom, next.minY)
+            XCTAssertLessThanOrEqual(bottom - row.minY, limit, "Под режимом сайтов слишком много пустого места")
+        }
+    }
+
     @MainActor func testTabs() {
         let app = XCUIApplication()
         let names = ["🇪🇺 🧠 Лучший для вас", "🇩🇪 Германия 🍏", "🇳🇱 Нидерланды", "🇫🇮 Финляндия"]
@@ -75,6 +117,8 @@ final class ClientTests: XCTestCase {
         XCTAssertTrue(app.navigationBars.buttons["import.add"].exists)
         photo("Empty")
 
+        checkRoutesBeforeImport(app)
+        XCTAssertTrue(add.waitForExistence(timeout: 10))
         add.tap()
         let paste = app.buttons["import.clipboard"]
         XCTAssertTrue(paste.waitForExistence(timeout: 10))
@@ -104,6 +148,7 @@ final class ClientTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(power.frame.width, 88)
             XCTAssertEqual(power.frame.midX, app.frame.midX, accuracy: 3)
         }
+        XCTAssertEqual(app.searchFields.count, 0)
         photo("Connection")
         XCTAssertTrue(servers.label.contains("🧠"))
         servers.tap()
@@ -119,6 +164,7 @@ final class ClientTests: XCTestCase {
         XCTAssertLessThan(smart.frame.minY, vless.frame.minY)
         let menu = app.buttons["locations.menu"]
         XCTAssertTrue(menu.waitForExistence(timeout: 10))
+        XCTAssertEqual(app.searchFields.count, 0)
         photo("Locations")
         menu.tap()
         let list = app.buttons["Список"]

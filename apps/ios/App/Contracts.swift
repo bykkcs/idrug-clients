@@ -185,6 +185,13 @@ enum SubscriptionNotice {
         return first + "\n\n" + second
     }
 
+    static func title(_ header: String?) -> String? {
+        guard let header, let value = decode(header), value.count <= 80,
+              value.utf8.count <= 512, !value.contains(where: \.isNewline),
+              !value.contains("://") else { return nil }
+        return value
+    }
+
     private static func decode(_ header: String) -> String? {
         // Bound each untrusted header before allocating a decoded copy. A bad
         // field must not hide a valid message from the other header.

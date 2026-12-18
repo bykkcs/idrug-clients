@@ -7,7 +7,7 @@
 | Smart-профили (`🧠`) и Direct (`🍏`) | Поддержка `idrug-full-profiles` v1, перехват DNS порт 53 (`idrug-dns-out`), route-only TLS/HTTP/QUIC sniffing, лимит `observatory >= 180s`, замер памяти PacketTunnel | Go тест памяти + XCTest |
 | WireGuard и AmneziaWG | Поддержка, защита от IPv6 blackhole для IPv4-туннелей, обновление сокета `BindUpdate` при смене Wi-Fi ↔ LTE | XCTest + нужен стенд |
 | Авторизация | Google Sign-In + Firebase Auth (с автообновлением токена при 401), браузерный вход через `ASWebAuthenticationSession` (`idrug://auth` и loopback) | XCTest контрактов |
-| Аккаунт и тариф | Статус подписки, управление устройствами, семейный доступ, промокоды и продление | Нужен тестовый аккаунт |
+| Аккаунт и тариф | Статус подписки, управление устройствами, реферальная программа, промокоды и продление | Нужен тестовый аккаунт |
 | Хранение и системный VPN | AES-GCM + LZFSE в `Application Support` (миграция из Keychain), запуск из Настроек iOS через `providerConfiguration`, `PrivacyInfo.xcprivacy` | Проверено архитектурно |
 | Поддержка | Чат в стиле Apple Сообщений с панелью ввода Liquid Glass, гостевая сессия и авторизованный режим | XCTest форматов ответа |
 | Маршруты сайтов | Правила профиля, прямые домены и принудительный VPN для Xray. Выбора приложений нет | Требуется проверка выходов на устройстве |

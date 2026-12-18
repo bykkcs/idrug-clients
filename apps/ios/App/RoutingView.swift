@@ -21,6 +21,7 @@ struct RoutingView: View {
                             .privacySensitive()
                     }
                 }
+                .accessibilityIdentifier("routes.dns")
             } footer: {
                 if client.vpnLoaded && !client.inactive {
                     Label("Изменения маршрутизации и DNS вступят в силу при следующем подключении.", systemImage: "info.circle.fill")

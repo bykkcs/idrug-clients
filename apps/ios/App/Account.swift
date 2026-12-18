@@ -91,7 +91,7 @@ extension Root {
         }
     }
 
-    // MARK: - Devices, Family & Referrals
+    // MARK: - Devices & Referrals
 
     private var accessAndDevicesSection: some View {
         Section("Доступ и бонусы") {
@@ -106,16 +106,16 @@ extension Root {
             }
 
             NavigationLink {
-                Benefits(client: client)
+                ReferralProgram()
             } label: {
-                SettingsLabel(title: "Семья и рефералы", symbol: "person.2.fill", color: .drugLeaf)
+                SettingsLabel(title: "Реферальная программа", symbol: "gift.fill", color: .drugLeaf)
             }
         }
     }
 
     private var signOutBlocked: Bool {
         client.busy || client.vpnBusy || client.loginActive ||
-            (client.library.official && (!client.canToggleVPN || client.vpnIssue != nil))
+            (client.library.accountSubscription != nil && (!client.canToggleVPN || client.vpnIssue != nil))
     }
 
     private var signOutSection: some View {
@@ -133,8 +133,10 @@ extension Root {
                 }
                 Button("Отмена", role: .cancel) {}
             } message: {
-                if client.library.official {
+                if client.logoutRemovesVPNProfile {
                     Text("VPN iDrug отключится. Локации аккаунта будут удалены с этого iPhone. Оплаченный срок сохранится.")
+                } else if client.library.accountSubscription != nil {
+                    Text("Локации аккаунта будут удалены. Ваши подписки и импортированные локации останутся на этом iPhone.")
                 } else {
                     Text("Импортированные локации останутся на этом iPhone.")
                 }

@@ -1,9 +1,53 @@
 import SwiftUI
 
+extension StoredSubscription {
+    var cardTitle: String {
+        if official { return String(localized: "Подписка iDrug") }
+        for value in [name, providerTitle] {
+            if let value, !value.isEmpty, !value.contains("://") { return value }
+        }
+        if let host = source?.host, !host.isEmpty { return host }
+        return String(localized: "Внешняя подписка")
+    }
+}
+
+/// Snapshot taken by the already observed VPN screen. Cards and menu actions
+/// do not subscribe to every change in Client or retain a routing archive.
+struct SubscriptionDisplay: Identifiable {
+    let id: UUID
+    let generation: UUID?
+    let cardTitle: String
+    let isCustom: Bool
+    let usage: Usage?
+    let subscriptionNotice: String?
+    let accountExpiry: String?
+    let refreshing: Bool
+    let blocked: Bool
+    let removalBlocked: Bool
+
+    @MainActor init(_ item: StoredSubscription, client: Client) {
+        id = item.id
+        generation = client.library.generation
+        cardTitle = item.cardTitle
+        isCustom = item.isCustom
+        usage = item.usage
+        subscriptionNotice = item.subscriptionNotice
+        accountExpiry = item.official && !client.expiry.isEmpty ? client.expiry : nil
+        refreshing = client.refreshingID == item.id
+        blocked = client.locationChangesBlocked || (item.official ? !client.signedIn : item.source == nil)
+        removalBlocked = client.locationRemovalBlocked
+    }
+
+    func identifier(_ action: String) -> String { "\(action).\(id.uuidString)" }
+}
+
 /// The provider's message stays in the encrypted library. Never display the
 /// subscription URL or interpret arbitrary header text as links or Markdown.
 struct SubscriptionCard: View {
-    @ObservedObject var client: Client
+    let client: Client
+    let subscription: SubscriptionDisplay
+    @Binding var importSource: SubscriptionImportSource?
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var subscriptionExpanded = false
 
     private func usageText(_ used: Int64, total: Int64?) -> String {
@@ -15,46 +59,60 @@ struct SubscriptionCard: View {
     }
 
     private var expirationText: String? {
-        if let date = client.library.usage?.until {
+        if let date = subscription.usage?.until {
             return date.formatted(.dateTime.day().month(.abbreviated).year())
         }
-        if client.library.official, !client.expiry.isEmpty { return subscriptionDate(client.expiry) }
+        if let expiry = subscription.accountExpiry { return subscriptionDate(expiry) }
         return nil
     }
 
     var body: some View {
         Section {
-            DisclosureGroup(isExpanded: $subscriptionExpanded) {
-                if let notice = client.library.subscriptionNotice {
+            if subscription.isCustom { customHeader }
+            if let notice = subscription.subscriptionNotice, !notice.isEmpty {
+                DisclosureGroup(isExpanded: $subscriptionExpanded) {
                     Text(verbatim: notice)
                         .font(.callout)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(nil)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .privacySensitive()
-                        .accessibilityIdentifier("subscription.notice")
+                        .accessibilityIdentifier(subscription.identifier("subscription.notice"))
+                } label: {
+                    subscriptionSummary
                 }
-                if client.library.source != nil { SubscriptionRefreshButton(client: client) }
-                RemoveLibraryButton(client: client)
-            } label: {
-                subscriptionSummary
+                .accessibilityIdentifier(subscription.identifier("subscription.details"))
+            } else {
+                subscriptionSummary.accessibilityIdentifier(subscription.identifier("subscription.details"))
             }
-            .accessibilityIdentifier("subscription.details")
-            .onChange(of: client.library.source) { _ in subscriptionExpanded = false }
-        } footer: {
-            if subscriptionExpanded && !client.inactive {
-                Text("Для изменения подписки отключите VPN.")
+        }
+        .onChange(of: subscription.id) { _ in subscriptionExpanded = false }
+    }
+
+    private var customHeader: some View {
+        let layout = typeSize < .xxLarge
+            ? AnyLayout(HStackLayout(spacing: 8))
+            : AnyLayout(VStackLayout(alignment: .trailing, spacing: 0))
+        return layout {
+            Text(verbatim: subscription.cardTitle)
+                .font(.headline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .privacySensitive()
+                .accessibilityAddTraits(.isHeader)
+            HStack(spacing: 4) {
+                SubscriptionRefreshButton(client: client, subscription: subscription)
+                SubscriptionMenu(client: client, subscription: subscription, importSource: $importSource)
             }
+            .disabled(importSource != nil)
         }
     }
 
     private var subscriptionSummary: some View {
-        let usage = client.library.usage
+        let usage = subscription.usage
         let expires = expirationText
         return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(client.library.usesIDrugRules ? String(localized: "Подписка iDrug") : String(localized: "Внешняя подписка"))
+            if !subscription.isCustom {
+                Text(verbatim: subscription.cardTitle)
                     .font(.body.weight(.medium))
-                if client.busy && !subscriptionExpanded { ProgressView() }
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
@@ -90,21 +148,32 @@ struct SubscriptionCard: View {
     }
 }
 
-private struct SubscriptionRefreshButton: View {
-    @ObservedObject var client: Client
+struct SubscriptionRefreshButton: View {
+    let client: Client
+    let subscription: SubscriptionDisplay
 
     var body: some View {
+        let refreshing = subscription.refreshing
         Button {
-            client.run { try await client.reload() }
+            guard !client.locationChangesBlocked else { return }
+            client.run { try await client.reload(id: subscription.id) }
         } label: {
-            if client.busy {
-                ProgressView("Обновление…")
-            } else {
-                Label("Обновить", systemImage: "arrow.clockwise")
+            Group {
+                if refreshing {
+                    ProgressView()
+                } else {
+                    Image(systemName: "arrow.clockwise").font(.title3)
+                }
             }
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .disabled(client.locationChangesBlocked || client.library.source == nil)
-        .accessibilityIdentifier("subscription.refresh")
+        .buttonStyle(.borderless)
+        .tint(.drugLeaf)
+        .disabled(refreshing || subscription.blocked)
+        .accessibilityLabel(refreshing ? Text("Обновление…") : Text("Обновить подписку"))
+        .accessibilityValue(Text(verbatim: subscription.cardTitle))
+        .accessibilityIdentifier(subscription.identifier("subscription.refresh"))
     }
 }
 

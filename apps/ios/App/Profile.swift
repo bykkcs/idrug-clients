@@ -65,12 +65,22 @@ struct LibraryChoices: Codable, Equatable {
     let generation: UUID
     let selected: String
     let favorites: Set<String>
+    let subscriptionNames: [UUID: String]?
+    let subscriptionUsage: [UUID: Usage]?
 
     init?(_ state: LibraryState) {
         guard let generation = state.generation else { return nil }
         self.generation = generation
         selected = state.selected
         favorites = Set(state.servers.lazy.filter(\.favorite).map(\.id))
+        var names = [UUID: String]()
+        var usage = [UUID: Usage]()
+        for item in state.subscriptions {
+            if item.isCustom { names[item.id] = item.name }
+            usage[item.id] = item.usage
+        }
+        subscriptionNames = names.isEmpty ? nil : names
+        subscriptionUsage = usage.isEmpty ? nil : usage
     }
 
     func apply(to state: inout LibraryState) {
@@ -78,10 +88,41 @@ struct LibraryChoices: Codable, Equatable {
         let ids = Set(state.servers.lazy.map(\.id))
         guard (selected == state.selected || ids.contains(selected)), favorites.isSubset(of: ids) else { return }
         state.selected = selected
+        for index in state.subscriptions.indices {
+            let item = state.subscriptions[index]
+            if item.isCustom, let name = subscriptionNames?[item.id] { state.subscriptions[index].name = name }
+            if let usage = subscriptionUsage?[item.id] { state.subscriptions[index].usage = usage }
+        }
         for index in state.servers.indices {
             state.servers[index].favorite = favorites.contains(state.servers[index].id)
         }
     }
+}
+
+/// Ownership is determined by how a link was added. A manually imported
+/// iDrug URL still has provider routing but belongs to the user.
+struct StoredSubscription: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    let official: Bool
+    var source: URL?
+    var partnerHWID: Bool?
+    var usage: Usage?
+    var subscriptionNotice: String?
+    var name: String?
+    var providerTitle: String?
+    var resourceArchive: ResourceArchive?
+
+    mutating func redactSource() {
+        guard let source, let text = subscriptionNotice, text.contains(source.absoluteString) else { return }
+        subscriptionNotice = text.replacingOccurrences(of: source.absoluteString, with: "…")
+    }
+
+    var isCustom: Bool { !official && source != nil }
+    var usesIDrugRules: Bool { official || source.map(SubscriptionIdentity.trusted) == true }
+}
+
+enum SubscriptionEditError: Error {
+    case duplicate, invalid, stale
 }
 
 struct LibraryState: Codable, Equatable {
@@ -90,48 +131,173 @@ struct LibraryState: Codable, Equatable {
         let count: Int
     }
 
-    // Full library commits replace generation. A count also covers legacy
-    // libraries that did not have a generation before their first change.
     var revision: Revision { Revision(generation: generation, count: servers.count) }
     var generation: UUID?
     var servers = [Server]()
     var selected = ""
-    var source: URL?
-    var official = false
-    var partnerHWID: Bool?
-    var usage: Usage?
-    var subscriptionNotice: String?
-
-    // Links and account subscriptions are refreshed as one provider-owned list.
-    var isSubscription: Bool { source != nil || official }
-    var usesIDrugRules: Bool { official || source.map(SubscriptionIdentity.trusted) == true }
-
-    // One encrypted library has one subscription URL and one routing archive.
-    // Never mix remote locations with individually editable manual entries.
-    func replacesList(with url: URL?, account: Bool = false) -> Bool {
-        !servers.isEmpty && (isSubscription || url != nil || account)
-    }
+    var subscriptions = [StoredSubscription]()
     var removedLocally: Bool?
-    var resourceArchive: ResourceArchive?
+    private var manualArchives = [UUID: ResourceArchive]()
 
-    init(
-        servers: [Server] = [],
-        selected: String = "",
-        source: URL? = nil,
-        official: Bool = false,
-        partnerHWID: Bool? = nil,
-        usage: Usage? = nil,
-        removedLocally: Bool? = nil,
-        resourceArchive: ResourceArchive? = nil
-    ) {
+    var accountSubscription: StoredSubscription? { subscriptions.first(where: \.official) }
+    var manualServers: [Server] { servers.filter { $0.subscriptionID == nil } }
+    var selectedSubscription: StoredSubscription? {
+        guard let id = servers.first(where: { $0.id == selected })?.subscriptionID else { return nil }
+        return subscriptions.first { $0.id == id }
+    }
+    var usesIDrugRules: Bool { selectedSubscription?.usesIDrugRules == true }
+    var resourceArchive: ResourceArchive? {
+        if let subscription = selectedSubscription { return subscription.resourceArchive }
+        guard let id = servers.first(where: { $0.id == selected })?.manualArchiveID else { return nil }
+        return manualArchives[id]
+    }
+    var archiveBytes: Int {
+        let local = manualArchives.values.reduce(0) { $0 + $1.bytes.count }
+        return subscriptions.reduce(local) { $0 + ($1.resourceArchive?.bytes.count ?? 0) }
+    }
+
+    var payloadBytes: Int { servers.reduce(archiveBytes) { $0 + $1.configSize } }
+
+    private mutating func trimManualArchives() {
+        guard !manualArchives.isEmpty else { return }
+        let used = Set(servers.compactMap(\.manualArchiveID))
+        manualArchives = manualArchives.filter { used.contains($0.key) }
+    }
+
+    init(servers: [Server] = [], selected: String = "") {
         self.servers = servers
         self.selected = selected
-        self.source = source
-        self.official = official
-        self.partnerHWID = partnerHWID
-        self.usage = usage
-        self.removedLocally = removedLocally
-        self.resourceArchive = resourceArchive
+    }
+
+    // A provider can report new byte counters even when the entire
+    // configuration is identical. In that case only the small overlay changes.
+    func onlyUsageChanged(from old: LibraryState, id: UUID) -> Bool {
+        guard generation != nil, let index = subscriptions.firstIndex(where: { $0.id == id }),
+              let previous = old.subscriptions.first(where: { $0.id == id }),
+              let usage = subscriptions[index].usage, usage != previous.usage else { return false }
+        var comparison = self
+        comparison.subscriptions[index].usage = previous.usage
+        return comparison == old
+    }
+
+    func custom(_ id: UUID, generation expected: UUID?) throws -> StoredSubscription {
+        guard expected == generation, let item = subscriptions.first(where: { $0.id == id }), item.isCustom
+        else { throw SubscriptionEditError.stale }
+        return item
+    }
+
+    mutating func rename(_ id: UUID, to raw: String, generation expected: UUID?) throws {
+        _ = try custom(id, generation: expected)
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.utf8.count <= 512, name.count <= 80, !name.contains("://"),
+              !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              let index = subscriptions.firstIndex(where: { $0.id == id }) else {
+            throw SubscriptionEditError.invalid
+        }
+        subscriptions[index].name = name
+    }
+
+    mutating func removeCustom(_ id: UUID, generation expected: UUID?) throws {
+        _ = try custom(id, generation: expected)
+        dropSubscription(id)
+    }
+
+    mutating func removeAccount() {
+        if let id = accountSubscription?.id { dropSubscription(id) }
+    }
+
+    private mutating func dropSubscription(_ id: UUID) {
+        subscriptions.removeAll { $0.id == id }
+        servers.removeAll { $0.subscriptionID == id }
+        ensureSelection()
+    }
+
+    mutating func removeManual(_ ids: Set<String>) {
+        servers.removeAll { $0.subscriptionID == nil && ids.contains($0.id) }
+        trimManualArchives()
+        ensureSelection()
+    }
+
+    private mutating func ensureSelection() {
+        guard !servers.contains(where: { $0.id == selected }) else { return }
+        let preferred = accountSubscription?.id
+        selected = servers.first { $0.subscriptionID == preferred && $0.locationKind.inSmartSection }?.id
+            ?? servers.first { $0.subscriptionID == preferred }?.id
+            ?? servers.first(where: \.locationKind.inSmartSection)?.id ?? servers.first?.id ?? ""
+    }
+
+    /// Keep a single copy of each payload. Scope IDs by list so identical
+    /// credentials from two providers never share a favorite or a policy.
+    mutating func install(_ incoming: [Server], archive: ResourceArchive?, subscription: StoredSubscription?) throws {
+        guard !incoming.isEmpty else { throw SubscriptionEditError.invalid }
+        var entries = incoming
+        if let item = subscription {
+            guard item.source != nil, !subscriptions.contains(where: {
+                $0.id != item.id && ($0.official && item.official || $0.source == item.source)
+            }) else { throw SubscriptionEditError.duplicate }
+            if let existing = subscriptions.first(where: { $0.id == item.id }), existing.official != item.official {
+                throw SubscriptionEditError.stale
+            }
+            let start = servers.firstIndex { $0.subscriptionID == item.id }
+            var previous = servers.filter { $0.subscriptionID == item.id }
+            var oldSelection = selected
+            // A library from build 16 may still use the original unscoped IDs.
+            for index in previous.indices {
+                let wasSelected = previous[index].id == selected
+                previous[index].scope(to: item.id)
+                if wasSelected { oldSelection = previous[index].id }
+            }
+            for index in entries.indices { entries[index].scope(to: item.id) }
+            let previousState = LibraryState(servers: previous, selected: oldSelection)
+            let moves = previousState.rotatedChoices(in: entries, ids: Set(entries.lazy.map(\.id)))
+            let favorites = Set(previous.lazy.filter(\.favorite).map { moves[$0.id] ?? $0.id })
+            for index in entries.indices { entries[index].favorite = favorites.contains(entries[index].id) }
+            if previous.contains(where: { $0.id == oldSelection }) {
+                selected = moves[oldSelection] ?? oldSelection
+            }
+            var stored = item
+            stored.resourceArchive = archive
+            stored.redactSource()
+            if let index = subscriptions.firstIndex(where: { $0.id == item.id }) {
+                subscriptions[index] = stored
+            } else if item.official {
+                subscriptions.insert(stored, at: 0)
+            } else {
+                subscriptions.append(stored)
+            }
+            if let start {
+                // A refresh of A must not move A behind B and force a full vault rewrite.
+                let range = start..<(start + previous.count)
+                if servers[range].allSatisfy({ $0.subscriptionID == item.id }) {
+                    if !servers[range].elementsEqual(entries) { servers.replaceSubrange(range, with: entries) }
+                } else {
+                    servers.removeAll { $0.subscriptionID == item.id }
+                    servers.insert(contentsOf: entries, at: start)
+                }
+            } else {
+                servers.append(contentsOf: entries)
+            }
+            if item.official { removedLocally = nil }
+        } else {
+            let archiveID = archive.map { archive in
+                manualArchives.first { $0.value == archive }?.key ?? UUID()
+            }
+            if let archiveID { manualArchives[archiveID] = archive }
+            let old = Set(servers.lazy.filter { $0.subscriptionID == nil }.map(\.id))
+            for index in entries.indices {
+                entries[index].manualArchiveID = archiveID
+                if !old.contains(entries[index].id) { entries[index].scopeAsManual() }
+            }
+            let ids = Set(entries.lazy.map(\.id))
+            let favorites = Set(servers.lazy.filter { $0.subscriptionID == nil && $0.favorite }.map(\.id))
+            for index in entries.indices { entries[index].favorite = favorites.contains(entries[index].id) }
+            servers.removeAll { $0.subscriptionID == nil && ids.contains($0.id) }
+            servers.append(contentsOf: entries)
+            trimManualArchives()
+        }
+        if !servers.contains(where: { $0.id == selected }) {
+            selected = entries.first(where: \.locationKind.inSmartSection)?.id ?? entries[0].id
+        }
     }
 
     // Credentials may rotate. A label can only carry preferences across IDs if
@@ -170,7 +336,7 @@ struct LibraryState: Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case generation, servers, selected, source, official, partnerHWID, usage, subscriptionNotice, removedLocally, resourceArchive
+        case generation, servers, selected, subscriptions, removedLocally, manualArchives
     }
 
     init(from decoder: Decoder) throws {
@@ -178,20 +344,45 @@ struct LibraryState: Codable, Equatable {
         generation = try c.decodeIfPresent(UUID.self, forKey: .generation)
         servers = try c.decodeIfPresent([Server].self, forKey: .servers) ?? []
         selected = try c.decodeIfPresent(String.self, forKey: .selected) ?? ""
-        source = try c.decodeIfPresent(URL.self, forKey: .source)
-        official = try c.decodeIfPresent(Bool.self, forKey: .official) ?? false
-        partnerHWID = try c.decodeIfPresent(Bool.self, forKey: .partnerHWID)
-        usage = try c.decodeIfPresent(Usage.self, forKey: .usage)
-        subscriptionNotice = try c.decodeIfPresent(String.self, forKey: .subscriptionNotice)
         removedLocally = try c.decodeIfPresent(Bool.self, forKey: .removedLocally)
-        resourceArchive = try c.decodeIfPresent(ResourceArchive.self, forKey: .resourceArchive)
-        if resourceArchive == nil {
-            // Previous releases stored nested arrays in the encrypted library.
-            enum Legacy: CodingKey { case resources }
-            let old = try decoder.container(keyedBy: Legacy.self)
-            if let table = try old.decodeIfPresent(ResourceTable.self, forKey: .resources) {
-                resourceArchive = try ResourceArchive(table)
+        if c.contains(.subscriptions) {
+            subscriptions = try c.decode([StoredSubscription].self, forKey: .subscriptions)
+            manualArchives = try c.decodeIfPresent([UUID: ResourceArchive].self, forKey: .manualArchives) ?? [:]
+            let ids = Set(subscriptions.map(\.id))
+            guard ids.count == subscriptions.count, subscriptions.filter(\.official).count <= 1,
+                  servers.allSatisfy({ $0.subscriptionID.map(ids.contains) ?? true }) else {
+                throw SubscriptionEditError.invalid
             }
+            return
+        }
+
+        // Preserve the saved server IDs until the first refresh so the old
+        // choices file and an already-running VPN fingerprint remain valid.
+        enum Legacy: CodingKey {
+            case official, source, partnerHWID, usage, subscriptionNotice, resourceArchive, resources
+        }
+        let old = try decoder.container(keyedBy: Legacy.self)
+        var archive = try old.decodeIfPresent(ResourceArchive.self, forKey: .resourceArchive)
+        if archive == nil, let table = try old.decodeIfPresent(ResourceTable.self, forKey: .resources) {
+            archive = try ResourceArchive(table)
+        }
+        let source = try old.decodeIfPresent(URL.self, forKey: .source)
+        let official = try old.decodeIfPresent(Bool.self, forKey: .official) ?? false
+        if official || source != nil {
+            var item = StoredSubscription(
+                id: generation ?? UUID(), official: official, source: source,
+                partnerHWID: try old.decodeIfPresent(Bool.self, forKey: .partnerHWID),
+                usage: try old.decodeIfPresent(Usage.self, forKey: .usage),
+                subscriptionNotice: try old.decodeIfPresent(String.self, forKey: .subscriptionNotice),
+                resourceArchive: archive
+            )
+            item.redactSource()
+            subscriptions = [item]
+            for index in servers.indices { servers[index].subscriptionID = item.id }
+        } else if let archive {
+            let id = UUID()
+            manualArchives[id] = archive
+            for index in servers.indices { servers[index].manualArchiveID = id }
         }
     }
 }
@@ -225,9 +416,92 @@ enum LocationKind: String, Codable, Sendable {
     }
 }
 
+extension Server {
+    private static let flags: [(String, String)] = [
+        ("Европа", "🇪🇺"), ("Германия", "🇩🇪"), ("Берлин", "🇩🇪"), ("Франкфурт", "🇩🇪"),
+        ("Germany", "🇩🇪"), ("Berlin", "🇩🇪"), ("Frankfurt", "🇩🇪"), ("Amsterdam", "🇳🇱"), ("Нидерланды", "🇳🇱"), ("Амстердам", "🇳🇱"), ("Netherlands", "🇳🇱"),
+        ("Финляндия", "🇫🇮"), ("Хельсинки", "🇫🇮"), ("Finland", "🇫🇮"), ("Helsinki", "🇫🇮"),
+        ("Швейцария", "🇨🇭"), ("Цюрих", "🇨🇭"), ("Switzerland", "🇨🇭"),
+        ("Норвегия", "🇳🇴"), ("Осло", "🇳🇴"), ("Norway", "🇳🇴"),
+        ("Великобритания", "🇬🇧"), ("Лондон", "🇬🇧"), ("United Kingdom", "🇬🇧"), ("London", "🇬🇧"),
+        ("Болгария", "🇧🇬"), ("София", "🇧🇬"), ("Bulgaria", "🇧🇬"),
+        ("Польша", "🇵🇱"), ("Варшава", "🇵🇱"), ("Poland", "🇵🇱"),
+        ("Чехия", "🇨🇿"), ("Прага", "🇨🇿"), ("Czech", "🇨🇿"),
+        ("Испания", "🇪🇸"), ("Мадрид", "🇪🇸"), ("Spain", "🇪🇸"),
+        ("Франция", "🇫🇷"), ("Париж", "🇫🇷"), ("France", "🇫🇷"), ("Paris", "🇫🇷"),
+        ("Швеция", "🇸🇪"), ("Стокгольм", "🇸🇪"), ("Sweden", "🇸🇪"),
+        ("Австрия", "🇦🇹"), ("Вена", "🇦🇹"), ("Austria", "🇦🇹"),
+        ("Италия", "🇮🇹"), ("Милан", "🇮🇹"), ("Italy", "🇮🇹"),
+        ("Латвия", "🇱🇻"), ("Эстония", "🇪🇪"),
+        ("Россия", "🇷🇺"), ("Москва", "🇷🇺"), ("Russia", "🇷🇺"), ("Moscow", "🇷🇺"),
+        ("Турция", "🇹🇷"), ("Стамбул", "🇹🇷"), ("Turkey", "🇹🇷"),
+        ("США", "🇺🇸"), ("USA", "🇺🇸"), ("Канада", "🇨🇦"),
+        ("Япония", "🇯🇵"), ("Сингапур", "🇸🇬"), ("Казахстан", "🇰🇿")
+    ].map { ($0.0.lowercased(), $0.1) }
+
+    var displayName: ServerDisplayName {
+        ServerDisplayName(name) {
+            let lower = name.lowercased()
+            return Self.flags.first { lower.contains($0.0) }?.1 ?? (locationKind == .auto ? "🔀" : locationKind == .smart ? "🧠" : "🌐")
+        }
+    }
+
+    var title: String { displayName.title }
+
+    var protocolSummary: String {
+        if let transport { return "\(family) · \(transport)" }
+        return family
+    }
+}
+
+/// The UI needs no credentials, routing tables or packed configuration bytes.
+struct LocationRow: Identifiable {
+    let id: String
+    let subscriptionID: UUID?
+    let favorite: Bool
+    let wire: Bool
+    let family: String
+    let protocolSummary: String
+    let displayName: ServerDisplayName
+
+    init(_ server: Server) {
+        id = server.id
+        subscriptionID = server.subscriptionID
+        favorite = server.favorite
+        wire = server.wire
+        family = server.family
+        protocolSummary = server.protocolSummary
+        displayName = server.displayName
+    }
+}
+
+struct LocationCatalogue {
+    struct Group {
+        let sections: [LocationSection]
+        let expired: Bool
+    }
+    let favoritesOnly: Bool
+    let hasFavorites: Bool
+    let canMeasure: Bool
+    let groups: [UUID?: Group]
+
+    init(_ servers: [Server], favoritesOnly: Bool) {
+        self.favoritesOnly = favoritesOnly
+        hasFavorites = servers.contains(where: \.favorite)
+        canMeasure = servers.contains { !$0.wire && (!favoritesOnly || $0.favorite) }
+        groups = Dictionary(grouping: servers, by: \.subscriptionID).mapValues { list in
+            Group(sections: LocationSection.catalogue(list, favoritesOnly: favoritesOnly), expired: list.isExpiryNotice)
+        }
+    }
+}
+
 struct LocationSection: Identifiable {
     let id: String
-    var servers: [Server]
+    var servers: [LocationRow]
+    var accessibilityID: String {
+        if let source = servers.first?.subscriptionID { return "locations.section.\(id).\(source.uuidString)" }
+        return "locations.section.\(id)"
+    }
     var smart: Bool { id == "Smart" }
 
     private var order: Int {
@@ -252,8 +526,7 @@ struct LocationSection: Identifiable {
         }
     }
 
-    static func catalogue(_ servers: [Server], favoritesOnly: Bool = false, query: String = "") -> [Self] {
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func catalogue(_ servers: [Server], favoritesOnly: Bool = false) -> [Self] {
         var groups = [Self]()
         var positions = [String: Int]()
         for server in servers where !favoritesOnly || server.favorite {
@@ -263,13 +536,8 @@ struct LocationSection: Identifiable {
                 groups.append(Self(id: key, servers: []))
             }
             guard let index = positions[key] else { continue }
-            guard term.isEmpty || server.name.localizedStandardContains(term)
-                    || groups[index].title.localizedStandardContains(term)
-                    || server.family.localizedStandardContains(term)
-                    || server.transport?.localizedStandardContains(term) == true else { continue }
-            groups[index].servers.append(server)
+            groups[index].servers.append(LocationRow(server))
         }
-        groups.removeAll { $0.servers.isEmpty }
         // Stable sort preserves subscription order within a protocol or an equal priority.
         groups.sort { $0.order < $1.order }
         return groups
@@ -323,7 +591,20 @@ private struct StoredConfiguration: Codable, Equatable, Sendable {
 }
 
 struct Server: Identifiable, Codable, Sendable, Equatable {
-    let id: String
+    private(set) var id: String
+    fileprivate(set) var subscriptionID: UUID?
+    fileprivate(set) var manualArchiveID: UUID?
+
+    fileprivate mutating func scope(to group: UUID) {
+        let prefix = group.uuidString + "/"
+        if !id.hasPrefix(prefix) { id = prefix + id }
+        subscriptionID = group
+    }
+
+    fileprivate mutating func scopeAsManual() {
+        if !id.hasPrefix("local/") { id = "local/" + id }
+    }
+
     let name: String
     let kind: String
     private let storedConfig: StoredConfiguration
@@ -364,13 +645,15 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, favorite, isSmart, locationKind, supportsLocalSmart
+        case id, subscriptionID, manualArchiveID, name, kind, favorite, isSmart, locationKind, supportsLocalSmart
         case storedConfig = "config"
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
+        subscriptionID = try c.decodeIfPresent(UUID.self, forKey: .subscriptionID)
+        manualArchiveID = try c.decodeIfPresent(UUID.self, forKey: .manualArchiveID)
         name = try c.decode(String.self, forKey: .name)
         kind = try c.decode(String.self, forKey: .kind)
         storedConfig = try c.decode(StoredConfiguration.self, forKey: .storedConfig)

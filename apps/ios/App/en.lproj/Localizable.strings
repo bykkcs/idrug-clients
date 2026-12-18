@@ -51,7 +51,6 @@
 "Внешняя подписка" = "External subscription";
 "Войдите в аккаунт повторно." = "Sign in again.";
 "Войдите или добавьте подписку по ссылке, из файла или QR-кода. При первом подключении iOS запросит разрешение на создание профиля VPN." = "Sign in or add a subscription using a link, file or QR code. On your first connection, iOS will ask for permission to add a VPN configuration.";
-"Войдите, чтобы синхронизировать Smart-подписку, устройства, семью и бонусы." = "Sign in to sync your Smart subscription, devices, family access, and rewards.";
 "Войти в аккаунт" = "Sign In";
 "Войти через Google" = "Sign in with Google";
 "Восстановить профиль" = "Restore Profile";
@@ -80,9 +79,6 @@
 "Выйти" = "Sign out";
 "Выйти из аккаунта" = "Sign out";
 "Выйти из аккаунта?" = "Sign out of your account?";
-"Выйти из группы" = "Leave group";
-"Выйти из семейного доступа?" = "Leave the family group?";
-"Выйти из семейной группы" = "Leave family group";
 "ГБ" = "GB";
 "Гостевая сессия истекла. Нажмите «Обновить»." = "Your guest session expired. Tap Refresh.";
 "Госуслуги и сервисы → Напрямую" = "Government services → Direct";
@@ -138,9 +134,6 @@
 "Импортированные локации останутся на этом iPhone." = "Imported locations will stay on this iPhone.";
 "Индикация статуса" = "Connection status";
 "Интервал" = "Interval";
-"Исключить" = "Remove";
-"Исключить «%@»?" = "Remove “%@”?";
-"Исключить из семьи" = "Remove from family";
 "Используется защищённый HWID iDrug" = "Using a protected iDrug HWID";
 "Используется отдельный HWID для домена iDrug" = "Using a separate HWID for the iDrug domain";
 "Используются Smart-правила выбранного профиля и ваши пользовательские домены с приоритетом." = "The selected profile’s Smart rules apply. Your custom domains take priority.";
@@ -179,7 +172,6 @@
 "Не удалось выполнить запрос. Проверьте подключение и повторите попытку." = "Request failed. Check your connection and try again.";
 "Не удалось выполнить операцию. Повторите попытку." = "Couldn’t complete the operation. Please try again.";
 "Не удалось загрузить изображение." = "Couldn’t load the image.";
-"Не удалось загрузить семейный доступ." = "Couldn’t load family access.";
 "Не удалось загрузить чат. Нажмите «Обновить»." = "Couldn’t load the chat. Tap Refresh.";
 "Не удалось обновить данные о приглашениях." = "Couldn’t refresh invitation details.";
 "Не удалось открыть окно Google. Повторите вход." = "Could not open the Google sign-in window. Try again.";
@@ -208,7 +200,6 @@
 "Нет доступа к конфигурации VPN. Проверьте разрешения приложения и Packet Tunnel в профилях подписи." = "VPN configuration is unavailable. Check the app and Packet Tunnel entitlements in the provisioning profiles.";
 "Нет ответа TCP" = "No TCP response";
 "Нет пользовательских доменов" = "No custom domains";
-"Нет совпадений" = "No matches";
 "Новый домен" = "New domain";
 "О приложении" = "About";
 "ОК" = "OK";
@@ -293,12 +284,10 @@
 "Поле изменилось. Выберите фото ещё раз, чтобы заменить текст." = "The text has changed. Choose the photo again to replace it.";
 "Политика конфиденциальности" = "Privacy policy";
 "Получаем данные…" = "Loading data…";
-"Получаем список участников…" = "Loading family members…";
 "Получаем тарифы…" = "Loading plans…";
 "Получаем устройства…" = "Loading devices…";
 "Получатель HWID" = "HWID recipient";
 "Получено %@" = "Received %@";
-"Попробуйте другое название или снимите фильтр." = "Try another name or remove the filter.";
 "После подключения на 10 секунд показывает подтверждение на экране блокировки и в Dynamic Island." = "After you connect, a confirmation appears for 10 seconds on the Lock Screen and in the Dynamic Island.";
 "Последний обрыв" = "Last disconnection";
 "Почта" = "Email";
@@ -349,7 +338,6 @@
 "Российские банки → Напрямую" = "Russian banks → Direct";
 "Сайт" = "Website";
 "Сайты" = "Websites";
-"Сбросить поиск" = "Clear Search";
 "Сбросить черновик?" = "Discard draft?";
 "Светлое" = "Light";
 "Сводка для поддержки" = "Summary for support";
@@ -357,9 +345,6 @@
 "Сеанс VPN изменился. Проверьте подключение и повторите попытку." = "The VPN session has changed. Check the connection and try again.";
 "Сейчас вместе с VPN ≈ %@" = "App and VPN now ≈ %@";
 "Секретные ключи, UUID и пароли скрыты из предпросмотра для безопасности." = "Private keys, UUIDs and passwords are hidden in this preview.";
-"Семейный доступ" = "Family access";
-"Семейный доступ сейчас недоступен для текущего тарифа." = "Family access is unavailable on your current plan.";
-"Семья и рефералы" = "Family and referrals";
 "Сервер вернул некорректный ответ" = "Invalid server response";
 "Сервер вернул ошибку HTTP %@." = "The server returned HTTP error %@.";
 "Сервер не принял HWID. Для внешней подписки включите передачу HWID при импорте и обновите её." = "The server rejected the HWID. For an external subscription, enable HWID sharing during import and refresh it.";
@@ -374,7 +359,6 @@
 "Скидка" = "Discount";
 "Скопировано" = "Copied";
 "Скопировано на 2 минуты" = "Copied for 2 minutes";
-"Скопировать приглашение" = "Copy invitation";
 "Скопировать реферальную ссылку" = "Copy referral link";
 "Скопировать сводку" = "Copy summary";
 "Скрывайте события перед записью экрана. В сводку попадают только технические показатели." = "Hide events before recording your screen. The summary includes only technical metrics.";
@@ -386,7 +370,6 @@
 "Снять выбор" = "Deselect all";
 "Событий пока нет" = "No events yet";
 "Соединение прервано. Проверьте сеть и повторите попытку." = "Connection lost. Check your network and try again.";
-"Создать семейное приглашение" = "Create family invitation";
 "Сообщение" = "Message";
 "Сообщение отправлено. Обновите чат, чтобы увидеть его." = "Message sent. Refresh the chat to see it.";
 "Сообщение…" = "Message…";
@@ -395,11 +378,9 @@
 "Список" = "List";
 "Способы входа" = "Sign-in methods";
 "Ссылка подписки, URI или JSON" = "Subscription link, URI or JSON";
-"Ссылка, локации и избранное будут удалены с этого iPhone. Аккаунт и оплаченный срок сохранятся." = "The link, locations and favorites will be removed from this iPhone. Your account and paid access will remain.";
 "Статус VPN недоступен" = "VPN status unavailable";
 "Статус подписки не подтверждён" = "Subscription status unconfirmed";
 "Статус уточняется" = "Checking status…";
-"Страна, город или протокол" = "Country, city or protocol";
 "Строгий туннель (Kill Switch)" = "Strict tunnel (Kill Switch)";
 "ТБ" = "TB";
 "Тариф" = "Plan";
@@ -415,8 +396,6 @@
 "Удалить «%@»?" = "Delete “%@”?";
 "Удалить выбранные (%@)" = "Delete selected (%@)";
 "Удалить локацию" = "Delete Location";
-"Удалить подписку и все локации" = "Delete Subscription and All Locations";
-"Удалить подписку и локации?" = "Delete subscription and locations?";
 "Удалить с iPhone" = "Delete from iPhone";
 "Удалить с iPhone?" = "Delete from iPhone?";
 "Укажите IPv4 или IPv6 адрес. Некорректный ввод не перезапишет рабочий DNS." = "Enter an IPv4 or IPv6 address. Invalid entries won’t replace your current DNS server.";
@@ -428,8 +407,6 @@
 "Устройства" = "Devices";
 "Устройство" = "Device";
 "Устройство освободит место в лимите вашей подписки." = "This will free up a device slot on your subscription.";
-"Участник" = "Member";
-"Участники семейного доступа пока не добавлены." = "No family members have been added yet.";
 "Файл или вручную" = "File or Manual Entry";
 "Формат редактора" = "Editor mode";
 "Цель для VPN — пик ниже 40 МБ с запасом 10 МБ. Пики приложения и VPN считаются отдельно с запуска каждого процесса." = "The VPN target is a peak below 40 MB with 10 MB of headroom. App and VPN peaks are tracked separately from the start of each process.";
@@ -471,7 +448,6 @@
 "Добавить с отдельным HWID" = "Add with a Separate HWID";
 "Скопируйте ссылку или конфигурацию и разрешите вставку." = "Copy a link or configuration and allow pasting.";
 "Сервер %@" = "Server %@";
-"Текущий список локаций будет заменён." = "This will replace the current list of locations.";
 "После импорта прежняя подписка перестанет обновляться." = "After import, the previous subscription will no longer receive updates.";
 "Импортировать конфигурацию из QR-кода?" = "Import the configuration from this QR code?";
 "Импорт сейчас недоступен. Повторите попытку." = "Import is unavailable right now. Please try again.";
@@ -505,3 +481,16 @@
 "Это последняя локация. Профиль VPN также будет удалён с iPhone." = "This is the last location. The VPN profile will also be removed from this iPhone.";
 "Локация будет удалена с iPhone." = "The location will be removed from this iPhone.";
 "Все импортированные локации будут удалены с этого iPhone. Аккаунт сохранится." = "All imported locations will be removed from this iPhone. Your account will be kept.";
+"Переименовать" = "Rename";
+"Изменить URL" = "Change URL";
+"Удалить подписку" = "Delete Subscription";
+"Введите от 1 до 80 символов." = "Enter 1 to 80 characters.";
+"Новая HTTPS-ссылка" = "New HTTPS URL";
+"Введите ссылку, начинающуюся с https://" = "Enter a URL starting with https://";
+"Локации этой подписки изменятся только после успешной загрузки." = "Locations in this subscription will change only after a successful download.";
+"Эта ссылка уже добавлена." = "This URL is already in your subscriptions.";
+"Список изменился. Повторите действие." = "The list changed. Please try again.";
+"Проверьте название или ссылку подписки." = "Check the subscription name or URL.";
+"Другие подписки" = "Other subscriptions";
+"Локации аккаунта будут удалены. Ваши подписки и импортированные локации останутся на этом iPhone." = "Account locations will be removed. Your custom subscriptions and imported locations will stay on this iPhone.";
+"С этого iPhone будут удалены только эта подписка и её локации. Остальные списки сохранятся." = "Only this subscription and its locations will be removed from this iPhone. Other lists will be kept.";

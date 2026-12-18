@@ -117,7 +117,7 @@ struct Root: View {
 
     private var subscriptionInterval: Int? {
         guard phase == .active, autoUpdate, !importing, client.vpnLoaded, client.inactive,
-              client.library.source != nil else { return nil }
+              client.library.subscriptions.contains(where: { $0.source != nil }) else { return nil }
         return refreshHours
     }
 
@@ -159,10 +159,14 @@ struct Root: View {
         .tint(Color.drugLeaf)
         .adaptiveSelectionHaptic(trigger: tab)
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            client.releasePresentationCache()
             Server.releaseBundledGeo()
         }
         .onChange(of: phase) { next in
-            if next == .background { Server.releaseBundledGeo() }
+            if next == .background {
+                client.releasePresentationCache()
+                Server.releaseBundledGeo()
+            }
         }
         .onChange(of: liveVPN) { _ in client.updateLiveStatus(force: true) }
         .task(id: phase == .active && !importing && client.shouldRefreshGeo, priority: .utility) {

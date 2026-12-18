@@ -22,9 +22,10 @@ struct SiteSettings: View {
     var body: some View {
         Section {
             if mode == .profile {
-                LabeledContent("Режим сайтов") {
-                    Label("Правила подписки", systemImage: "lock.fill")
-                        .fixedSize(horizontal: false, vertical: true)
+                LabeledContent {
+                    Text("Правила подписки")
+                } label: {
+                    Label("Режим сайтов", systemImage: "lock.fill")
                 }
                 .accessibilityIdentifier("website.managed")
             } else {
@@ -42,13 +43,8 @@ struct SiteSettings: View {
         } footer: {
             switch mode {
             case .profile:
-                if client.current == nil {
-                    Text("Выберите локацию на вкладке VPN.")
-                } else if client.current?.wire == true {
-                    Text("Для WireGuard и AmneziaWG маршруты определяет конфигурация туннеля.")
-                } else {
-                    Text("Для этой локации используются правила провайдера. Режим нельзя изменить.")
-                }
+                managedExplanation
+                    .accessibilityIdentifier("website.managed.explanation")
             case .smart:
                 Text("Smart iDrug выбирает маршрут по домену и IP. Часть сайтов открывается напрямую. Незнакомые адреса идут через VPN.")
             case .direct:
@@ -62,5 +58,13 @@ struct SiteSettings: View {
             guard !Task.isCancelled, eligible, legacyCandidate?.id == server.id else { return }
             eligibleLegacyID = server.id
         }
+    }
+
+    private var managedExplanation: Text {
+        guard let server = client.current else { return Text("Выберите локацию на вкладке VPN.") }
+        if server.wire {
+            return Text("Для WireGuard и AmneziaWG маршруты определяет конфигурация туннеля.")
+        }
+        return Text("Для этой локации используются правила провайдера. Режим нельзя изменить.")
     }
 }

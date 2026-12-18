@@ -194,7 +194,7 @@ public final class ApiClient {
         return request
     }
 
-    func fetchSubscriptionBytes(url: URL, partnerHWID: Bool) async throws -> (Data, Usage?, String?) {
+    func fetchSubscriptionBytes(url: URL, partnerHWID: Bool) async throws -> (Data, Usage?, String?, String?) {
         let request = try subscriptionRequest(url: url, partnerHWID: partnerHWID)
         let data: Data
         let response: URLResponse
@@ -216,7 +216,8 @@ public final class ApiClient {
             announce: http.value(forHTTPHeaderField: "announce"),
             description: http.value(forHTTPHeaderField: "profile-description")
         )
-        return (data, usage, notice)
+        let title = SubscriptionNotice.title(http.value(forHTTPHeaderField: "profile-title"))
+        return (data, usage, notice, title)
     }
 
     public func request(
@@ -334,29 +335,6 @@ public final class ApiClient {
             throw ApiError.invalidInput
         }
         _ = try await request(path: "/api/v1/me/devices/\(id)", method: "DELETE", token: token)
-    }
-
-    public func getFamily(token: String) async throws -> [String: Any] {
-        let data = try await request(path: "/api/v1/family", token: token)
-        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-    }
-
-    public func inviteFamily(token: String) async throws -> [String: Any] {
-        let body = try JSONSerialization.data(withJSONObject: [:])
-        let data = try await request(path: "/api/v1/family/invites", method: "POST", body: body, token: token)
-        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-    }
-
-    public func removeFamily(id: String, token: String) async throws {
-        guard !id.isEmpty, id.allSatisfy({ $0.isLetter || $0.isNumber || "-_".contains($0) }) else {
-            throw ApiError.invalidInput
-        }
-        _ = try await request(path: "/api/v1/family/members/\(id)", method: "DELETE", token: token)
-    }
-
-    public func leaveFamily(token: String) async throws {
-        let body = try JSONSerialization.data(withJSONObject: [:])
-        _ = try await request(path: "/api/v1/family/leave", method: "POST", body: body, token: token)
     }
 
     public func getReferrals(token: String) async throws -> [String: Any] {

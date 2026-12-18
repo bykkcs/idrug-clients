@@ -7,29 +7,280 @@ import Crypto
 #endif
 
 final class ParserTests: XCTestCase {
-    func testSubscriptionOwnershipAndRefreshCannotExposeProviderRows() throws {
-        let local = Server(id: "old", name: "One", kind: "Test", config: Data())
-        let url = try XCTUnwrap(URL(string: "https://example.org/list"))
-        var library = LibraryState(servers: [local])
-        XCTAssertFalse(library.isSubscription)
-        XCTAssertFalse(library.replacesList(with: nil))
-        XCTAssertTrue(library.replacesList(with: url))
-        library.source = url
-        library.subscriptionNotice = "План\nДоступен до конца месяца"
-        library.usage = Usage("upload=500; download=600; total=10000; expire=1924992000")
-        let restored = try JSONDecoder().decode(LibraryState.self, from: JSONEncoder().encode(library))
-        XCTAssertEqual(restored, library)
-        XCTAssertTrue(restored.isSubscription)
-        XCTAssertFalse(restored.usesIDrugRules)
-        XCTAssertTrue(restored.replacesList(with: nil))
-        XCTAssertTrue(restored.replacesList(with: url))
-        library.source = URL(string: "https://sub.idrug.pw/path")
-        XCTAssertTrue(library.usesIDrugRules)
-        library.source = URL(string: "https://idrug.pw.example.org/path")
-        XCTAssertFalse(library.usesIDrugRules)
-        library.official = true
-        XCTAssertTrue(library.usesIDrugRules)
-        XCTAssertNil(try JSONDecoder().decode(LibraryState.self, from: Data("{}".utf8)).subscriptionNotice)
+    private func fixtureLocation(_ id: String = "same", name: String = "Berlin") -> Server {
+        Server(id: id, name: name, kind: "VLESS", config: Data(id.utf8), supportsLocalSmart: true)
+    }
+
+    private func subscription(_ url: String, official: Bool = false) throws -> StoredSubscription {
+        StoredSubscription(id: UUID(), official: official, source: try XCTUnwrap(URL(string: url)))
+    }
+
+    func testSelectedSourceOwnsRulesAndArchiveAcrossRestart() throws {
+        let local = try XCTUnwrap(ResourceArchive(["domain": ["manual": ["domain:m.test"]]]))
+        let provider = try XCTUnwrap(ResourceArchive(["domain": ["account": ["domain:a.test"]]]))
+        let custom = try XCTUnwrap(ResourceArchive(["domain": ["custom": ["domain:c.test"]]]))
+        let account = try subscription("https://example.org/account", official: true)
+        let imported = try subscription("https://sub.idrug.pw/path")
+        var other = try subscription("https://idrug.pw.example.org/path")
+        other.subscriptionNotice = "План\nДоступен до конца месяца"
+        other.usage = Usage("upload=500; download=600; total=10000; expire=1924992000")
+        other.partnerHWID = true
+
+        var state = LibraryState()
+        try state.install([fixtureLocation()], archive: local, subscription: nil)
+        let manualID = state.selected
+        try state.install([fixtureLocation()], archive: custom, subscription: other)
+        try state.install([fixtureLocation()], archive: nil, subscription: imported)
+        try state.install([fixtureLocation()], archive: provider, subscription: account)
+        XCTAssertEqual(state.subscriptions.map(\.id), [account.id, other.id, imported.id])
+        XCTAssertEqual(state.selected, manualID)
+        XCTAssertEqual(Set(state.servers.map(\.id)).count, 4)
+        XCTAssertEqual(state.archiveBytes, local.bytes.count + provider.bytes.count + custom.bytes.count)
+        XCTAssertTrue(imported.isCustom)
+        XCTAssertFalse(account.isCustom)
+
+        var restored = try JSONDecoder().decode(LibraryState.self, from: JSONEncoder().encode(state))
+        XCTAssertEqual(restored, state)
+        func check(_ id: UUID?, archive: ResourceArchive?, managed: Bool) throws {
+            let server = try XCTUnwrap(restored.servers.first { $0.subscriptionID == id })
+            restored.selected = server.id
+            XCTAssertEqual(restored.selectedSubscription?.id, id)
+            XCTAssertEqual(restored.usesIDrugRules, managed)
+            XCTAssertEqual(restored.resourceArchive, archive)
+            XCTAssertEqual(SitePolicy().resolved(for: server, managed: restored.usesIDrugRules).smart, !managed)
+            XCTAssertEqual(SitePolicy(global: true).resolved(for: server, managed: restored.usesIDrugRules).global, !managed)
+        }
+        try check(nil, archive: local, managed: false)
+        try check(account.id, archive: provider, managed: true)
+        try check(other.id, archive: custom, managed: false)
+        try check(imported.id, archive: nil, managed: true)
+    }
+
+    func testRefreshTransfersSelectionAndFavoritesOnlyWithinOneSource() throws {
+        let account = try subscription("https://idrug.pw/account", official: true)
+        let other = try subscription("https://example.org/list")
+        var state = LibraryState()
+        try state.install([fixtureLocation()], archive: nil, subscription: other)
+        state.servers[0].favorite = true
+        let previous = state.selected
+        try state.install([fixtureLocation()], archive: nil, subscription: account)
+        try state.install([fixtureLocation()], archive: nil, subscription: nil)
+        try state.install([fixtureLocation()], archive: nil, subscription: nil)
+        XCTAssertEqual(state.manualServers.count, 1)
+        XCTAssertEqual(state.selected, previous)
+        let untouched = state.servers.filter { $0.subscriptionID != other.id }
+
+        try state.install([fixtureLocation("new", name: "Paris"), fixtureLocation("rotated")],
+                          archive: nil, subscription: other)
+        XCTAssertNotEqual(state.selected, previous)
+        let current = try XCTUnwrap(state.servers.first { $0.id == state.selected })
+        XCTAssertEqual(current.subscriptionID, other.id)
+        XCTAssertEqual(current.name, "Berlin")
+        XCTAssertEqual(state.servers.filter(\.favorite), [current])
+        XCTAssertEqual(state.servers.filter { $0.subscriptionID != other.id }, untouched)
+        try state.install([fixtureLocation("rotated")], archive: nil, subscription: account)
+        XCTAssertEqual(state.selected, current.id)
+        XCTAssertEqual(state.servers.filter(\.favorite), [current])
+        state.removeAccount()
+        XCTAssertNil(state.accountSubscription)
+        XCTAssertEqual(state.selected, current.id)
+        XCTAssertEqual(state.manualServers.count, 1)
+        XCTAssertEqual(state.servers.count, 3)
+    }
+
+    func testCustomActionsRejectProtectedDuplicateAndStaleListsWithoutMutation() throws {
+        let account = try subscription("https://idrug.pw/account", official: true)
+        let other = try subscription("https://example.org/list")
+        let generation = UUID()
+        var state = LibraryState()
+        try state.install([fixtureLocation()], archive: nil, subscription: account)
+        try state.install([fixtureLocation()], archive: nil, subscription: other)
+        state.generation = generation
+        let before = state
+        XCTAssertThrowsError(try state.removeCustom(account.id, generation: generation))
+        XCTAssertThrowsError(try state.rename(account.id, to: "A", generation: generation))
+        XCTAssertThrowsError(try state.removeCustom(other.id, generation: UUID()))
+        XCTAssertThrowsError(try state.rename(other.id, to: "Old", generation: nil))
+        for value in ["  ", "x\ny", String(repeating: "а", count: 81)] {
+            XCTAssertThrowsError(try state.rename(other.id, to: value, generation: generation))
+        }
+        for item in [
+            StoredSubscription(id: UUID(), official: false, source: other.source),
+            StoredSubscription(id: other.id, official: false, source: account.source),
+            StoredSubscription(id: account.id, official: false, source: account.source),
+            try subscription("https://idrug.pw/another", official: true)
+        ] {
+            XCTAssertThrowsError(try state.install([fixtureLocation("replacement")], archive: nil, subscription: item))
+        }
+        XCTAssertThrowsError(try state.install([], archive: nil, subscription: other))
+        state.removeManual(Set(state.servers.map(\.id)))
+        XCTAssertEqual(state, before)
+    }
+
+    func testRenameURLChangeAndDeleteAffectOnlyOneCustomList() throws {
+        let account = try subscription("https://idrug.pw/account", official: true)
+        let first = try subscription("https://example.org/list")
+        let second = try subscription("https://example.org/another")
+        var state = LibraryState()
+        try state.install([fixtureLocation()], archive: nil, subscription: first)
+        try state.install([fixtureLocation()], archive: nil, subscription: second)
+        try state.install([fixtureLocation()], archive: nil, subscription: account)
+        try state.install([fixtureLocation()], archive: nil, subscription: nil)
+        let untouched = state.servers.filter { $0.subscriptionID != first.id }
+        let generation = UUID()
+        state.generation = generation
+        try state.rename(first.id, to: "  Работа  ", generation: generation)
+        var changed = try state.custom(first.id, generation: generation)
+        changed.source = try XCTUnwrap(URL(string: "https://sub.idrug.pw/new"))
+        try state.install([fixtureLocation("new")], archive: nil, subscription: changed)
+        XCTAssertEqual(state.selectedSubscription?.name, "Работа")
+        XCTAssertEqual(state.selectedSubscription?.source, changed.source)
+        XCTAssertTrue(state.usesIDrugRules)
+        XCTAssertEqual(state.subscriptions.map(\.id), [account.id, first.id, second.id])
+        try state.removeCustom(first.id, generation: generation)
+        XCTAssertEqual(state.servers, untouched)
+        XCTAssertEqual(state.selectedSubscription?.id, account.id)
+        XCTAssertEqual(state.subscriptions, [account, second])
+        XCTAssertThrowsError(try state.removeCustom(first.id, generation: generation))
+        let manualID = try XCTUnwrap(state.manualServers.first?.id)
+        state.removeManual([manualID, state.selected])
+        XCTAssertTrue(state.manualServers.isEmpty)
+        XCTAssertEqual(state.servers.count, 2)
+        XCTAssertEqual(state.selectedSubscription?.id, account.id)
+    }
+
+    func testUnchangedRefreshKeepsOrderAndDoesNotTriggerVaultRewrite() throws {
+        let own = try subscription("https://idrug.pw/current", official: true)
+        let other = try subscription("https://example.org/new")
+        var state = LibraryState()
+        try state.install([fixtureLocation()], archive: nil, subscription: own)
+        try state.install([fixtureLocation()], archive: nil, subscription: other)
+        state.generation = UUID()
+        state.servers[1].favorite = true
+        let saved = state
+        for list in [own, other] {
+            try state.install([fixtureLocation()], archive: nil, subscription: list)
+            XCTAssertEqual(state, saved)
+        }
+    }
+
+    func testUsageOnlyChangesUseSmallOverlayButChangedPayloadMustCommit() throws {
+        var subscription = try subscription("https://example.org/plan")
+        subscription.subscriptionNotice = "Notice https://example.org/plan"
+        var initial = LibraryState()
+        try initial.install([fixtureLocation()], archive: nil, subscription: subscription)
+        XCTAssertEqual(initial.subscriptions.first?.subscriptionNotice, "Notice …")
+        initial.generation = UUID()
+        var next = initial
+        subscription.usage = Usage("upload=17; download=22; total=100")
+        try next.install([fixtureLocation()], archive: nil, subscription: subscription)
+        XCTAssertTrue(next.onlyUsageChanged(from: initial, id: subscription.id))
+        let encoded = try JSONEncoder().encode(XCTUnwrap(LibraryChoices(next)))
+        XCTAssertLessThan(encoded.count, 512)
+        var restored = initial
+        try JSONDecoder().decode(LibraryChoices.self, from: encoded).apply(to: &restored)
+        XCTAssertEqual(restored, next)
+        try next.install([fixtureLocation("new")], archive: nil, subscription: subscription)
+        XCTAssertFalse(next.onlyUsageChanged(from: initial, id: subscription.id))
+    }
+
+    func testRenameOverlaySurvivesRelaunchWithoutConfigurationOrURL() throws {
+        let list = try subscription("https://example.org/secret")
+        var state = LibraryState()
+        let server = Server(id: "A", name: "One", kind: "Test", config: Data(repeating: 3, count: 65536))
+        try state.install([server], archive: nil, subscription: list)
+        state.generation = UUID()
+        let original = state
+        try state.rename(list.id, to: "В пути", generation: state.generation)
+        let data = try JSONEncoder().encode(XCTUnwrap(LibraryChoices(state)))
+        XCTAssertLessThan(data.count, 512)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("secret"))
+        var loaded = original
+        try JSONDecoder().decode(LibraryChoices.self, from: data).apply(to: &loaded)
+        XCTAssertEqual(loaded, state)
+        loaded.generation = UUID()
+        loaded.subscriptions[0].name = "Другое"
+        try JSONDecoder().decode(LibraryChoices.self, from: data).apply(to: &loaded)
+        XCTAssertEqual(loaded.subscriptions.first?.name, "Другое")
+    }
+
+    func testManualArchivesAreIndependentOfOtherImports() throws {
+        let one = try XCTUnwrap(ResourceArchive(["domain": ["one": ["domain:a.test"]]]))
+        let two = try XCTUnwrap(ResourceArchive(["domain": ["two": ["domain:b.test"]]]))
+        var state = LibraryState()
+        try state.install([fixtureLocation("a")], archive: one, subscription: nil)
+        try state.install([fixtureLocation("b")], archive: two, subscription: nil)
+        try state.install([fixtureLocation("c")], archive: nil, subscription: nil)
+        state = try JSONDecoder().decode(LibraryState.self, from: JSONEncoder().encode(state))
+        XCTAssertEqual(state.resourceArchive, one)
+        state.selected = state.servers[1].id
+        XCTAssertEqual(state.resourceArchive, two)
+        state.selected = state.servers[2].id
+        XCTAssertNil(state.resourceArchive)
+        state.removeManual([state.servers[0].id])
+        XCTAssertEqual(state.archiveBytes, two.bytes.count)
+    }
+
+    func testLightweightCatalogueSeparatesSourcesAndFiltersFavorites() throws {
+        let a = try subscription("https://example.org/a")
+        let b = try subscription("https://example.org/b")
+        var state = LibraryState()
+        try state.install([fixtureLocation()], archive: nil, subscription: a)
+        try state.install([fixtureLocation()], archive: nil, subscription: b)
+        state.servers[1].favorite = true
+        let index = LocationCatalogue(state.servers, favoritesOnly: false)
+        XCTAssertEqual(index.groups.count, 2)
+        XCTAssertNotEqual(index.groups[a.id]?.sections.first?.accessibilityID, index.groups[b.id]?.sections.first?.accessibilityID)
+        let row = try XCTUnwrap(index.groups[b.id]?.sections.first?.servers.first)
+        XCTAssertEqual(row.displayName.icon, "🇩🇪")
+        XCTAssertTrue(row.favorite)
+        XCTAssertFalse(Mirror(reflecting: row).children.contains { $0.value is Server || $0.value is Data })
+        let starred = LocationCatalogue(state.servers, favoritesOnly: true)
+        XCTAssertTrue(starred.groups[a.id]?.sections.isEmpty == true)
+        XCTAssertEqual(starred.groups[b.id]?.sections.first?.servers.first?.id, row.id)
+    }
+
+    func testProviderTitleAcceptsPlainAndEncodedWithoutURL() {
+        let title = "IDRUG 4.0"
+        XCTAssertEqual(SubscriptionNotice.title(title), title)
+        XCTAssertEqual(SubscriptionNotice.title("base64:" + Data(title.utf8).base64EncodedString()), title)
+        XCTAssertNil(SubscriptionNotice.title("https://example.org/token"))
+        XCTAssertNil(SubscriptionNotice.title("a\nb"))
+        XCTAssertNil(SubscriptionNotice.title(String(repeating: "x", count: 81)))
+    }
+
+    func testLegacySubscriptionKeepsRawIDsForChoicesThenScopesOnRefresh() throws {
+        let generation = UUID()
+        let old = try JSONSerialization.data(withJSONObject: [
+            "generation": generation.uuidString, "selected": "a",
+            "source": "https://example.org/list", "partnerHWID": true, "subscriptionNotice": "Notice",
+            "servers": [
+                ["id": "a", "kind": "VLESS", "name": "Paris", "config": "AQ=="],
+                ["id": "b", "kind": "VLESS", "name": "Berlin", "config": "Ag=="]
+            ]
+        ] as ObjectMap)
+        let overlay = try JSONSerialization.data(withJSONObject: [
+            "generation": generation.uuidString, "selected": "b", "favorites": ["b"]
+        ] as ObjectMap)
+        var state = try JSONDecoder().decode(LibraryState.self, from: old)
+        let item = try XCTUnwrap(state.subscriptions.first)
+        XCTAssertTrue(item.isCustom)
+        XCTAssertEqual(item.partnerHWID, true)
+        XCTAssertEqual(item.subscriptionNotice, "Notice")
+        XCTAssertTrue(state.manualServers.isEmpty)
+        try JSONDecoder().decode(LibraryChoices.self, from: overlay).apply(to: &state)
+        XCTAssertEqual(state.selected, "b")
+        XCTAssertEqual(state.servers.filter(\.favorite).map(\.id), ["b"])
+        try state.install([fixtureLocation("b")], archive: nil, subscription: nil)
+        XCTAssertEqual(state.selected, "b")
+        XCTAssertNotEqual(state.manualServers.first?.id, "b")
+        try state.install([fixtureLocation("a", name: "Paris"), fixtureLocation("b")], archive: nil, subscription: item)
+        XCTAssertNotEqual(state.selected, "b")
+        XCTAssertEqual(state.selectedSubscription?.id, item.id)
+        XCTAssertEqual(state.servers.filter(\.favorite).map(\.id), [state.selected])
+        XCTAssertEqual(state.servers.first(where: { $0.id == state.selected })?.name, "Berlin")
+        XCTAssertEqual(try JSONDecoder().decode(LibraryState.self, from: JSONEncoder().encode(state)), state)
+        XCTAssertTrue(try JSONDecoder().decode(LibraryState.self, from: Data("{}".utf8)).subscriptions.isEmpty)
     }
 
     func testMappedGeoKeysAreBoundToCompleteFileAndCacheMissChecksIntegrity() throws {
@@ -98,7 +349,6 @@ final class ParserTests: XCTestCase {
         let unknown = Data(#"{"id":"new","name":"🧠 Berlin","kind":"VLESS","config":"AQ==","locationKind":"unseen"}"#.utf8)
         XCTAssertEqual(try JSONDecoder().decode(Server.self, from: unknown).locationKind, .standard)
         XCTAssertNil(restored.transport)
-        XCTAssertTrue(LocationSection.catalogue([restored], query: "Smart").isEmpty)
     }
 
     func testCatalogueSeparatesGroupsAndKeepsSourceOrder() {
@@ -118,9 +368,6 @@ final class ParserTests: XCTestCase {
         XCTAssertEqual(all.map(\.title), ["Smart", "VLESS", "Trojan", "Shadowsocks"])
         XCTAssertEqual(all.map { $0.servers.map(\.id) }, [["2","4","6"], ["1","7"], ["5"], ["3"]])
         XCTAssertEqual(LocationSection.catalogue(servers, favoritesOnly: true).map { $0.servers.map(\.id) }, [["4"],["1"]])
-        XCTAssertEqual(LocationSection.catalogue(servers, query: "Berlin").map { $0.servers.map(\.id) }, [["2","4"],["1"]])
-        XCTAssertEqual(LocationSection.catalogue(servers, query: "XHTTP").map { $0.servers.map(\.id) }, [["4"],["7"]])
-        XCTAssertTrue(LocationSection.catalogue(servers, query: "nonsense").isEmpty)
     }
 
     func testStoredConfigurationKeepsOriginalLibraryFormatAndByteBudget() throws {
@@ -216,13 +463,13 @@ final class ParserTests: XCTestCase {
         let library = try decoder.decode(LibraryState.self, from: old)
         let encoded = try JSONEncoder().encode(library)
         let restored = try decoder.decode(LibraryState.self, from: encoded)
-        XCTAssertEqual(try restored.resourceArchive?.table(), table)
-        XCTAssertTrue(restored.official)
+        XCTAssertEqual(try restored.accountSubscription?.resourceArchive?.table(), table)
+        XCTAssertEqual(restored.accountSubscription?.official, true)
         XCTAssertEqual(restored.selected, "keep")
         XCTAssertNil(try decoder.decode(LibraryState.self, from: Data("{}".utf8)).resourceArchive)
         XCTAssertNil(try ResourceArchive([:]))
         #if os(iOS)
-        XCTAssertLessThan(try XCTUnwrap(restored.resourceArchive).bytes.count, old.count)
+        XCTAssertLessThan(try XCTUnwrap(restored.accountSubscription?.resourceArchive).bytes.count, old.count)
         #endif
     }
 

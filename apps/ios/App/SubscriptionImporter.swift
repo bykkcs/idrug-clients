@@ -20,6 +20,7 @@ private func readProfileFile(_ url: URL) async throws -> String {
 
 enum SubscriptionImportSource: Equatable {
     case clipboard, qr, closingQR, file, reading(URL), confirming, installing
+    case changeURL(UUID, UUID?)
 
     var isWorking: Bool {
         switch self {
@@ -46,8 +47,24 @@ struct SubscriptionImporter: ViewModifier {
         })
     }
 
+    private var editingURL: Binding<Bool> {
+        Binding(get: {
+            if case .changeURL = source { return true }
+            return false
+        }, set: { presented in
+            if !presented, case .changeURL = source { source = nil }
+        })
+    }
+
     func body(content: Content) -> some View {
         content
+            .sheet(isPresented: editingURL) {
+                if case let .changeURL(id, generation) = source {
+                    SubscriptionURLSheet(client: client, id: id, generation: generation, hwid: hwid) { input, consent in
+                        install(input, shareHWID: consent, replacing: id, generation: generation)
+                    }
+                }
+            }
             .sheet(isPresented: showing(.qr), onDismiss: finishScan) {
                 LiveQRScannerSheet { code in
                     guard source == .qr, scanned == nil else { return }
@@ -128,7 +145,7 @@ struct SubscriptionImporter: ViewModifier {
     private func receive(_ value: String, fromQR: Bool = false) {
         do {
             let input = try SubscriptionInput(value)
-            if fromQR || input.external || client.library.replacesList(with: input.url) {
+            if fromQR || input.external {
                 review = input
                 source = .confirming
             } else {
@@ -153,14 +170,11 @@ struct SubscriptionImporter: ViewModifier {
                                        : String(localized: "Используется защищённый HWID iDrug"))
             }
         }
-        if client.library.replacesList(with: input.url) {
-            lines.append(String(localized: "Текущий список локаций будет заменён."))
-        }
         if lines.isEmpty { return String(localized: "Импортировать конфигурацию из QR-кода?") }
         return lines.joined(separator: "\n\n")
     }
 
-    private func install(_ input: SubscriptionInput, shareHWID: Bool = false) {
+    private func install(_ input: SubscriptionInput, shareHWID: Bool = false, replacing id: UUID? = nil, generation: UUID? = nil) {
         review = nil
         guard !client.busy, !client.loginActive else {
             source = nil
@@ -171,7 +185,76 @@ struct SubscriptionImporter: ViewModifier {
         source = .installing
         client.run {
             defer { source = nil }
-            try await client.install(input, partnerHWID: allowed)
+            try await client.install(input, partnerHWID: allowed, replacing: id, generation: generation)
+        }
+    }
+}
+
+/// Never prefill a subscription URL containing a token. Consent for a
+/// third-party HWID is specific to the new host, not inherited from the list.
+private struct SubscriptionURLSheet: View {
+    @ObservedObject var client: Client
+    let id: UUID
+    let generation: UUID?
+    let hwid: Int
+    let save: (SubscriptionInput, Bool) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = ""
+    @State private var shareHWID = false
+
+    private var input: SubscriptionInput? {
+        guard draft.utf8.count <= 8192, let value = try? SubscriptionInput(draft), value.url != nil else { return nil }
+        return value
+    }
+
+    var body: some View {
+        let value = input
+        let validList = (try? client.library.custom(id, generation: generation)) != nil
+        let duplicate = value?.url.map { url in
+            client.library.subscriptions.contains { $0.id != id && $0.source == url }
+        } ?? false
+        return NavigationStack {
+            Form {
+                Section {
+                    SecureField("Новая HTTPS-ссылка", text: $draft)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .privacySensitive()
+                        .accessibilityIdentifier("subscription.url")
+                    if let origin = value?.origin {
+                        Text("Сервер \(origin)")
+                        if value?.external == true && hwid != 0 {
+                            Toggle("Передавать HWID этому серверу", isOn: $shareHWID)
+                        }
+                    }
+                } footer: {
+                    if !validList {
+                        Text("Список изменился. Повторите действие.")
+                    } else if duplicate {
+                        Text("Эта ссылка уже добавлена.")
+                    } else if !draft.isEmpty && value == nil {
+                        Text("Введите ссылку, начинающуюся с https://")
+                    } else {
+                        Text("Локации этой подписки изменятся только после успешной загрузки.")
+                    }
+                }
+            }
+            .navigationTitle("Изменить URL")
+            .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: value?.origin) { _ in shareHWID = false }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Сохранить") {
+                        guard let value, validList, !duplicate, !client.locationChangesBlocked else { return }
+                        save(value, shareHWID)
+                    }
+                    .disabled(value == nil || !validList || duplicate || client.locationChangesBlocked)
+                }
+            }
         }
     }
 }

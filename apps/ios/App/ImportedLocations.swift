@@ -3,18 +3,16 @@ import SwiftUI
 /// Only independently imported locations expose inspection and batch removal.
 struct ImportedLocations: View {
     @ObservedObject var client: Client
-    @Environment(\.dismiss) private var dismiss
     @State private var selected = Set<String>()
     @State private var confirming = false
 
-    private var blocked: Bool {
-        client.locationRemovalBlocked || client.library.isSubscription
-    }
+    private var blocked: Bool { client.locationRemovalBlocked }
 
     var body: some View {
+        let manual = client.library.manualServers
         List {
             Section {
-                ForEach(client.library.servers) { server in
+                ForEach(manual) { server in
                     Button {
                         if !selected.insert(server.id).inserted { selected.remove(server.id) }
                     } label: {
@@ -30,7 +28,7 @@ struct ImportedLocations: View {
                     .accessibilityAddTraits(selected.contains(server.id) ? .isSelected : [])
                 }
             } footer: {
-                if let issue = client.vpnIssue {
+                if blocked, let issue = client.vpnIssue {
                     Text(issue)
                 } else if !client.inactive {
                     Text("Для удаления отключите VPN.")
@@ -44,21 +42,14 @@ struct ImportedLocations: View {
                 Button("Удалить", role: .destructive) {
                     guard !blocked, !selected.isEmpty else { return }
                     let ids = selected
-                    if Set(client.library.servers.map(\.id)) == ids {
-                        client.run {
-                            try await client.removeAllLocations()
-                            dismiss()
-                        }
-                    } else {
-                        client.edit { lib in
-                            lib.servers.removeAll { ids.contains($0.id) }
-                            if ids.contains(lib.selected) { lib.selected = lib.servers.first?.id ?? "" }
-                        }
+                    let generation = client.library.generation
+                    client.run {
+                        try await client.removeManualLocations(ids, generation: generation)
                     }
                 }
                 Button("Отмена", role: .cancel) {}
             } message: {
-                if selected.count == client.library.servers.count {
+                if selected.count == manual.count {
                     Text("Все импортированные локации будут удалены с этого iPhone. Аккаунт сохранится.")
                 } else {
                     Text("Будут удалены только выбранные локации. Остальные останутся на устройстве.")
@@ -68,18 +59,13 @@ struct ImportedLocations: View {
         .navigationTitle("Импортированные")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if !client.library.servers.isEmpty {
-                Button(selected.count == client.library.servers.count ? String(localized: "Снять выбор") : String(localized: "Выбрать все")) {
-                    selected = selected.count == client.library.servers.count ? [] : Set(client.library.servers.map(\.id))
+            if !manual.isEmpty {
+                Button(selected.count == manual.count ? String(localized: "Снять выбор") : String(localized: "Выбрать все")) {
+                    selected = selected.count == manual.count ? [] : Set(manual.map(\.id))
                 }
             }
         }
         .onChange(of: blocked) { if $0 { confirming = false } }
-        .onChange(of: client.library.source) { _ in
-            if client.library.isSubscription { dismiss() }
-            selected.removeAll()
-            confirming = false
-        }
         .onChange(of: client.library.revision) { _ in
             selected.removeAll()
             confirming = false
@@ -91,10 +77,11 @@ struct ServerRemoval: ViewModifier {
     let client: Client
     let id: String
     let title: String
+    let manual: Bool
     @Binding var deletionID: String?
 
     @ViewBuilder func body(content: Content) -> some View {
-        if client.library.isSubscription {
+        if !manual {
             content
         } else {
             manualLocation(content)
@@ -111,15 +98,9 @@ struct ServerRemoval: ViewModifier {
             titleVisibility: .visible
         ) {
             Button("Удалить", role: .destructive) {
-                guard !client.library.isSubscription, !client.locationRemovalBlocked, client.library.servers.contains(where: { $0.id == id }) else { return }
-                if client.library.servers.count == 1 {
-                    client.run { try await client.removeAllLocations() }
-                } else {
-                    client.edit { lib in
-                        lib.servers.removeAll { $0.id == id }
-                        if lib.selected == id { lib.selected = lib.servers.first?.id ?? "" }
-                    }
-                }
+                guard !client.locationRemovalBlocked else { return }
+                let generation = client.library.generation
+                client.run { try await client.removeManualLocations([id], generation: generation) }
             }
             Button("Отмена", role: .cancel) {}
         } message: {

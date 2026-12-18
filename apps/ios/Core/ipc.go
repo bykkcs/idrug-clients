@@ -77,6 +77,8 @@ type ipcStatsPayload struct {
 	Heap       uint64 `json:"heap"`
 	Inuse      uint64 `json:"inuse"`
 	Goroutines int    `json:"goroutines"`
+	TCP        int    `json:"tcp"`
+	UDP        int    `json:"udp"`
 	Verbose    bool   `json:"verbose"`
 }
 
@@ -125,9 +127,11 @@ func recordMemoryHeartbeat(force bool) {
 	cur, high, peak := readProcessMemory()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	appendDiag(fmt.Sprintf("mem phys=%.1fM peak=%.1fM high=%.1fM heap=%.1fM inuse=%.1fM g=%d",
+	tcpN, udpN := tun.FlowCounts()
+	dw := darkWakeCount.Load()
+	appendDiag(fmt.Sprintf("mem phys=%.1fM peak=%.1fM high=%.1fM heap=%.1fM inuse=%.1fM g=%d tcp=%d udp=%d dw=%d",
 		float64(cur)/1e6, float64(peak)/1e6, float64(high)/1e6,
-		float64(ms.HeapAlloc)/1048576, float64(ms.HeapInuse)/1048576, runtime.NumGoroutine()))
+		float64(ms.HeapAlloc)/1048576, float64(ms.HeapInuse)/1048576, runtime.NumGoroutine(), tcpN, udpN, dw))
 }
 
 func startIPCServers() {
@@ -259,6 +263,7 @@ func serveIPCConn(conn net.Conn) {
 		cur, high, peak := readProcessMemory()
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
+		tcpN, udpN := tun.FlowCounts()
 		payload := ipcStatsPayload{
 			Sent:       ipcSent.Load(),
 			Received:   ipcRecv.Load(),
@@ -268,6 +273,8 @@ func serveIPCConn(conn net.Conn) {
 			Heap:       ms.HeapAlloc,
 			Inuse:      ms.HeapInuse,
 			Goroutines: runtime.NumGoroutine(),
+			TCP:        tcpN,
+			UDP:        udpN,
 			Verbose:    isCoreVerbose(),
 		}
 		body, _ := json.Marshal(payload)

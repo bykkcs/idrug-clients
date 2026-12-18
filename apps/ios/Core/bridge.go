@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/xtls/xray-core/common/idrugpath"
@@ -67,11 +68,22 @@ var (
 	netAvailable atomic.Bool
 	devSleeping  atomic.Bool
 	startGen     atomic.Uint64
+
+	sleepMu         sync.Mutex
+	sleepSeq        uint64
+	sleepTimer      *time.Timer
+	sleepStartedAt  time.Time
+	lastSleepRetire time.Time
+	lastEmergency   time.Time
+	darkWakeCount   atomic.Uint64
 )
 
 const (
-	normalGoBudget   = 9 << 20
-	pressureGoBudget = 6 << 20
+	normalGoBudget      = 9 << 20
+	pressureGoBudget    = 6 << 20
+	sleepGracePeriod    = 20 * time.Second
+	sleepRetireCooldown = 2 * time.Minute
+	emergencyCooldown   = 15 * time.Second
 )
 
 func init() {
@@ -84,14 +96,52 @@ func init() {
 //export DrugMemoryPressure
 func DrugMemoryPressure(active C.int) {
 	if active == 0 {
+		tun.SetMobilePressure(false)
 		debug.SetMemoryLimit(normalGoBudget)
 		appendDiag("pressure off (budget=9MiB)")
 		return
 	}
 	// The Go target is soft and excludes Swift, packetFlow and Mach dirty pages.
+	tun.SetMobilePressure(true)
 	debug.SetMemoryLimit(pressureGoBudget)
+	if active >= 2 {
+		sleepMu.Lock()
+		canRetire := time.Since(lastEmergency) >= emergencyCooldown
+		if canRetire {
+			lastEmergency = time.Now()
+		}
+		sleepMu.Unlock()
+		if canRetire {
+			mu.Lock()
+			hasXray := instance != nil
+			mu.Unlock()
+			if hasXray {
+				splithttp.RetireRuntimeDialers()
+				grpc.RetireRuntimeDialers()
+			}
+			appendDiag("pressure L2: retired idle dialers")
+		}
+	}
 	debug.FreeOSMemory()
 	recordMemoryHeartbeat(true)
+}
+
+func cancelPendingSleepLocked() {
+	if sleepTimer != nil {
+		sleepTimer.Stop()
+		sleepTimer = nil
+	}
+}
+
+func resetSleepState() {
+	sleepMu.Lock()
+	sleepSeq++
+	cancelPendingSleepLocked()
+	sleepStartedAt = time.Time{}
+	sleepMu.Unlock()
+	devSleeping.Store(false)
+	darkWakeCount.Store(0)
+	tun.SetMobilePressure(false)
 }
 
 func updatePhysicalGate() {
@@ -152,7 +202,7 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 	}
 	// Reset process-global path/sleep gates and counters on every fresh start inside a warm NE process.
 	netAvailable.Store(true)
-	devSleeping.Store(false)
+	resetSleepState()
 	updatePhysicalGate()
 	resetIPCStats()
 	startIPCServers()
@@ -210,6 +260,7 @@ func DrugStop() {
 	lifecycle.Lock()
 	defer lifecycle.Unlock()
 	invalidateStarts()
+	resetSleepState()
 	stopIPCServers()
 
 	mu.Lock()
@@ -234,8 +285,14 @@ func DrugStop() {
 		splithttp.CloseRuntimeDialers()
 	}
 	mobilejson.ClearCompactGeo()
-	debug.FreeOSMemory()
 	appendDiag("stopped")
+	// Reclaim OS pages asynchronously so stopTunnel never stalls against iOS's teardown deadline.
+	gen := startGen.Load()
+	time.AfterFunc(120*time.Millisecond, func() {
+		if startGen.Load() == gen {
+			debug.FreeOSMemory()
+		}
+	})
 }
 
 //export DrugNetworkChanged
@@ -269,32 +326,96 @@ func DrugNetworkChanged(available C.int) {
 
 //export DrugSetSleep
 func DrugSetSleep(sleeping C.int) {
-	asleep := sleeping != 0
-	devSleeping.Store(asleep)
+	setMobileSleep(sleeping != 0, sleepGracePeriod)
+}
+
+func setMobileSleep(asleep bool, grace time.Duration) {
 	if asleep {
-		appendDiag("sleep")
+		sleepMu.Lock()
+		if devSleeping.Load() || sleepTimer != nil {
+			sleepMu.Unlock()
+			return
+		}
+		sleepSeq++
+		seq := sleepSeq
+		gen := startGen.Load()
+		if grace <= 0 {
+			sleepMu.Unlock()
+			enterDeepSleep(gen, seq)
+			return
+		}
+		sleepTimer = time.AfterFunc(grace, func() {
+			enterDeepSleep(gen, seq)
+		})
+		sleepMu.Unlock()
+		return
+	}
+
+	sleepMu.Lock()
+	sleepSeq++
+	wasPending := sleepTimer != nil
+	cancelPendingSleepLocked()
+	wasDeep := devSleeping.Swap(false)
+	var slept time.Duration
+	if wasDeep && !sleepStartedAt.IsZero() {
+		slept = time.Since(sleepStartedAt).Round(time.Second)
+	}
+	sleepStartedAt = time.Time{}
+	sleepMu.Unlock()
+
+	if !wasDeep {
+		if wasPending {
+			// Short iOS dark-wake (<20s): zero pool churn, zero Observatory wakeup, zero GC stall.
+			darkWakeCount.Add(1)
+		}
+		return
+	}
+
+	dw := darkWakeCount.Swap(0)
+	if dw > 0 {
+		appendDiag(fmt.Sprintf("wake (after %s, suppressed %d dark-wakes)", slept, dw))
 	} else {
-		appendDiag("wake")
+		appendDiag(fmt.Sprintf("wake (after %s)", slept))
 	}
 	updatePhysicalGate()
+	if netAvailable.Load() {
+		// Keep healthy HTTP/2 connections intact on same physical path; NWPathMonitor
+		// calls DrugNetworkChanged if the physical interface actually changed.
+		rebindWire()
+	}
+}
+
+func enterDeepSleep(gen, seq uint64) {
+	sleepMu.Lock()
+	if sleepSeq != seq || startGen.Load() != gen {
+		sleepMu.Unlock()
+		return
+	}
+	sleepTimer = nil
+	if devSleeping.Swap(true) {
+		sleepMu.Unlock()
+		return
+	}
+	sleepStartedAt = time.Now()
+	shouldRetire := time.Since(lastSleepRetire) >= sleepRetireCooldown
+	if shouldRetire {
+		lastSleepRetire = sleepStartedAt
+	}
+	sleepMu.Unlock()
+
+	appendDiag("sleep (deep)")
+	updatePhysicalGate()
+	if !shouldRetire {
+		return
+	}
 	mu.Lock()
 	hasXray := instance != nil
 	mu.Unlock()
-	if asleep {
-		if hasXray {
-			splithttp.RetireRuntimeDialers()
-			grpc.RetireRuntimeDialers()
-		}
-		debug.FreeOSMemory()
-		return
+	if hasXray {
+		splithttp.RetireRuntimeDialers()
+		grpc.RetireRuntimeDialers()
 	}
-	if netAvailable.Load() {
-		if hasXray {
-			splithttp.RetireRuntimeDialers()
-			grpc.RetireRuntimeDialers()
-		}
-		rebindWire()
-	}
+	debug.FreeOSMemory()
 }
 
 //export DrugFeed

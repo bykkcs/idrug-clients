@@ -42,6 +42,7 @@ import SwiftUI
     }
 
     @Published private(set) var tunnelEvents = UserDefaults.standard.stringArray(forKey: "vpn.tunnelEvents") ?? []
+    @Published private(set) var lastCrashEvents = UserDefaults.standard.stringArray(forKey: "vpn.lastCrashEvents") ?? []
 
     // A SwiftUI ShareLink can read this on every refresh. Never decode rule tables here.
     var geoSummary: String {
@@ -88,6 +89,10 @@ import SwiftUI
             lines.append("(нет данных — подключите VPN и нажмите «Обновить»)")
         } else {
             lines.append(contentsOf: tunnelEvents)
+        }
+        if !lastCrashEvents.isEmpty {
+            lines.append("=== Последний обрыв (сохранено до реконнекта) ===")
+            lines.append(contentsOf: lastCrashEvents)
         }
         return lines.joined(separator: "\n")
     }
@@ -230,8 +235,10 @@ import SwiftUI
         memorySample = nil
         UserDefaults.standard.removeObject(forKey: "vpn.lastMemory")
         tunnelEvents = []
+        lastCrashEvents = []
         UserDefaults.standard.removeObject(forKey: "vpn.events")
         UserDefaults.standard.removeObject(forKey: "vpn.tunnelEvents")
+        UserDefaults.standard.removeObject(forKey: "vpn.lastCrashEvents")
         UserDefaults.standard.set(true, forKey: "vpn.pendingLogClear")
         if status == .connected { refreshTunnelJournal(clear: true) }
     }
@@ -266,6 +273,15 @@ import SwiftUI
         }
     }
 
+    private func preserveCrashSnapshot(reason: String) {
+        guard !tunnelEvents.isEmpty else { return }
+        let stamp = Date().formatted(date: .numeric, time: .standard)
+        let header = "[\(stamp)] \(reason)"
+        let saved = [header] + Array(tunnelEvents.suffix(90))
+        lastCrashEvents = saved
+        UserDefaults.standard.set(saved, forKey: "vpn.lastCrashEvents")
+    }
+
     private func readDisconnectError(droppedDuringConnect: Bool, elapsedMs: Int?) {
         manager?.connection.fetchLastDisconnectError { [weak self] error in
             Task { @MainActor in
@@ -273,7 +289,9 @@ import SwiftUI
                 let timing = elapsedMs.map { " через \($0) мс" } ?? ""
                 guard let error else {
                     if droppedDuringConnect {
-                        self.record("Сброс подключения\(timing) без ошибки провайдера (возможно Jetsam / краш PacketTunnel)")
+                        let msg = "Сброс подключения\(timing) без ошибки провайдера (возможно Jetsam / краш PacketTunnel)"
+                        self.record(msg)
+                        self.preserveCrashSnapshot(reason: msg)
                     }
                     return
                 }
@@ -291,7 +309,9 @@ import SwiftUI
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     parts.append("cause=\(underlying.domain)(\(underlying.code)) \(uDesc)")
                 }
-                self.record(parts.joined(separator: " · "))
+                let summary = parts.joined(separator: " · ")
+                self.record(summary)
+                self.preserveCrashSnapshot(reason: summary)
             }
         }
     }
@@ -446,7 +466,11 @@ import SwiftUI
                 highMem = max(stats.high, stats.mem, stats.peak)
                 systemPeak = stats.peak
                 if stats.heap > 0 || stats.goroutines > 0 {
-                    extraGo = String(format: " · Go %.1f МБ (%d горутин)", Double(stats.heap) / 1_048_576, stats.goroutines)
+                    var flows = ""
+                    if let tcp = stats.tcp, let udp = stats.udp {
+                        flows = " · tcp=\(tcp) udp=\(udp)"
+                    }
+                    extraGo = String(format: " · Go %.1f МБ (%d горутин%@)", Double(stats.heap) / 1_048_576, stats.goroutines, flows)
                 }
             } else if let values = try? JSONDecoder().decode([UInt64].self, from: data), values.count >= 2 {
                 sent = values[0]
@@ -926,6 +950,7 @@ import SwiftUI
             defer { busy = false }
             do { try await self.reload() }
             catch is CancellationError { return }
+            catch ApiError.stale { return }
             catch { self.record("Автообновление: \(error.localizedDescription)") }
         }
     }

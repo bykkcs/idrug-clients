@@ -17,6 +17,8 @@ enum TunnelIPC {
         let heap: UInt64
         let inuse: UInt64
         let goroutines: Int
+        let tcp: Int?
+        let udp: Int?
         let verbose: Bool
     }
 

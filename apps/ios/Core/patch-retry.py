@@ -36,11 +36,13 @@ replace_once("udp_fullcone.go", "\tconn, found = u.udpConns[src]", """
 	}
 	conn, found = u.udpConns[src]""")
 replace_once("stack.go", "\ts.sockets = nil\n\ts.mu.Unlock()", """	s.sockets = nil
+	activeTCPFlows.Store(0)
 	s.mu.Unlock()
 	if u := s.udp; u != nil {
 		u.Lock()
 		flows := u.udpConns
 		u.udpConns = nil
+		activeUDPFlows.Store(0)
 		u.Unlock()
 		for _, flow := range flows {
 			flow.queue.close()
@@ -75,10 +77,18 @@ replace_once("udp_fullcone.go", "\t\tu.udpConns[src] = conn", """\t\tif !u.evict
 			data.Release()
 			return
 		}
-		u.udpConns[src] = conn""")
+		u.udpConns[src] = conn
+		activeUDPFlows.Store(int32(len(u.udpConns)))""")
+replace_once("udp_fullcone.go", """\tif u.udpConns[conn.src] == conn {
+\t\tdelete(u.udpConns, conn.src)
+\t\tconn.queue.close()
+\t}""", """\tif u.udpConns[conn.src] == conn {
+\t\tdelete(u.udpConns, conn.src)
+\t\tactiveUDPFlows.Store(int32(len(u.udpConns)))
+\t\tconn.queue.discard()
+\t}""")
 replace_once("udp_fullcone.go", "\t\tgo u.handleConnection(conn, dst)",
              "\t\tgo u.handleConnection(conn, dst)\n\t\treturn")
-replace_once("udp_fullcone.go", "conn.queue.close()", "conn.queue.discard()")
 replace_once("stack.go", "flow.queue.close()", "flow.queue.discard()")
 replace_once("stack.go", "u.queue.close()\n\t}", "u.queue.discard()\n\t}")
 replace_once("stack.go", "u.queue.close()\n\treturn nil", "u.queue.discard()\n\treturn nil")
@@ -97,11 +107,58 @@ replace_once("udp_fullcone.go", "err := c.handler.writePacket(b.Bytes(), dst, c.
              "err := c.handler.writePacket(b.Bytes(), dst, c.src)\n\t\tif err == nil && dst.Port == 53 { c.retireAnsweredDNS(b.Bytes()) }")
 replace_once("udp_fullcone.go", "\treturn len(p), nil", "\tc.retireAnsweredDNS(p)\n\treturn len(p), nil")
 
-# 6. Bound lightweight TUN TCP window (local utun RTT < 1ms: 64 KiB supports 500+ Mbps
-# while cutting per-connection buffered RAM 4x from 512 KiB -> 128 KiB bidirectional).
-replace_once("tcp_lightweight.go", "\ttcpWindow = 256 << 10", "\ttcpWindow = 64 << 10")
+# 6. Bound lightweight TUN TCP window (local utun RTT < 1ms: 32 KiB supports 250+ Mbps/flow
+# while cutting per-connection buffered RAM 8x from 512 KiB -> 64 KiB bidirectional),
+# cap half-open SYN handshakes, and enforce mobileTCPCap() admission control.
+replace_once("tcp_lightweight.go", "\ttcpWindow = 256 << 10", "\ttcpWindow = 32 << 10")
+replace_once("tcp_lightweight.go", "\ttcpHeld = 1024", "\ttcpHeld = 128")
+replace_once("tcp_lightweight.go", "\ttcpOpening = 65535", "\ttcpOpening = 64")
 replace_once("tcp_lightweight.go", "\ttcpGiveUpTicks    = 4 * tcpMinuteTicks", "\ttcpGiveUpTicks    = 450")
 replace_once("tcp_lightweight.go", "\ttcpLinger = 30 * time.Second", "\ttcpLinger = 5 * time.Second")
+replace_once("stack.go", """\tif s.opening.Load() >= tcpOpening {
+\t\treturn
+\t}
+\tc = newTCPConn(s, f)
+\tc.synchronize(seg)
+\ts.mu.Lock()
+\tif s.closed {
+\t\ts.mu.Unlock()
+\t\treturn
+\t}
+\ts.conns[f] = c
+\ts.mu.Unlock()""", """\tif !isMobileIPCAddr(f.dst) {
+\t\tif s.opening.Load() >= tcpOpening || int(activeTCPFlows.Load()) >= mobileTCPCap() {
+\t\t\ts.refuse(f, seg)
+\t\t\treturn
+\t\t}
+\t}
+\tc = newTCPConn(s, f)
+\tc.synchronize(seg)
+\ts.mu.Lock()
+\tif s.closed {
+\t\ts.mu.Unlock()
+\t\treturn
+\t}
+\tif !isMobileIPCAddr(f.dst) && len(s.conns) >= mobileTCPCap() {
+\t\ts.mu.Unlock()
+\t\ts.refuse(f, seg)
+\t\treturn
+\t}
+\ts.conns[f] = c
+\tactiveTCPFlows.Store(int32(len(s.conns)))
+\ts.mu.Unlock()""")
+replace_once("stack.go", """\tif s.conns[c.flow] == c {
+\t\tdelete(s.conns, c.flow)
+\t}
+\ts.mu.Unlock()""", """\tif s.conns[c.flow] == c {
+\t\tdelete(s.conns, c.flow)
+\t\tactiveTCPFlows.Store(int32(len(s.conns)))
+\t}
+\ts.mu.Unlock()""")
+replace_once("tcp_lightweight.go", """\ts.conns[f] = c
+\ts.mu.Unlock()""", """\ts.conns[f] = c
+\tactiveTCPFlows.Store(int32(len(s.conns)))
+\ts.mu.Unlock()""")
 replace_once("tcp_lightweight.go", """\t\tc.sndQueue[0].Release()
 \t\tc.sndQueue[0] = nil
 \t\tc.sndQueue = c.sndQueue[1:]
@@ -153,6 +210,11 @@ replace_exact("common/buf/readv_reader.go", """\tbs := r.alloc.Alloc()
 \t\tnBytes = n
 \t\treturn true
 \t})""")
+replace_exact("common/buf/readv_reader.go", """\tif s.current > 8 {
+\t\ts.current = 8
+\t}""", """\tif s.current > 3 {
+\t\ts.current = 3
+\t}""")
 replace_exact("common/buf/readv_reader.go", """func (r *ReadVReader) ReadMultiBuffer() (MultiBuffer, error) {
 \tif r.alloc.Current() == 1 {
 \t\tb, err := ReadBuffer(r.Reader)
@@ -196,8 +258,8 @@ replace_exact("common/buf/io.go", """\ttimeout := make(chan struct{})
 \t\treturn nil, nil
 \t}""")
 
-# 9. Cap XHTTP HTTP/2 flow-control windows (64 KiB/stream, 512 KiB/conn, 16 KiB frame, 60s idle)
-# instead of Go 1.27 defaults (4 MiB/stream, 1 GiB/conn, 1 MiB cached Framer.readBuf, 300s idle).
+# 9. Cap XHTTP HTTP/2 flow-control windows (32 KiB/stream, 256 KiB/conn, 16 KiB frame, 60s idle,
+# dead-socket Ping/WriteByte timeouts, bounded pool) + clamp XMUX fanout & bounded lifetime teardown.
 replace_exact("transport/internet/splithttp/dialer.go", """\t} else if httpVersion == "2" {
 \t\tif keepAlivePeriod == 0 {
 \t\t\tkeepAlivePeriod = net.ChromeH2KeepAlivePeriod
@@ -212,7 +274,10 @@ replace_exact("transport/internet/splithttp/dialer.go", """\t} else if httpVersi
 \t\t\tIdleConnTimeout: net.ConnIdleTimeout,
 \t\t\tReadIdleTimeout: keepAlivePeriod,
 \t\t}""", """\t} else if httpVersion == "2" {
-\t\t_ = keepAlivePeriod
+\t\tpingInterval := keepAlivePeriod
+\t\tif pingInterval <= 0 || pingInterval > 30*time.Second {
+\t\t\tpingInterval = 30 * time.Second
+\t\t}
 \t\tvar h2Only http.Protocols
 \t\th2Only.SetHTTP2(true)
 \t\ttransport = &http.Transport{
@@ -223,17 +288,87 @@ replace_exact("transport/internet/splithttp/dialer.go", """\t} else if httpVersi
 \t\t\t\t}
 \t\t\t\treturn mobileH2Conn{Conn: c}, nil
 \t\t\t},
-\t\t\tProtocols:       &h2Only,
-\t\t\tIdleConnTimeout: 60 * time.Second,
+\t\t\tProtocols:           &h2Only,
+\t\t\tMaxIdleConns:        2,
+\t\t\tMaxIdleConnsPerHost: 2,
+\t\t\tMaxConnsPerHost:     3,
+\t\t\tIdleConnTimeout:     60 * time.Second,
 \t\t\tHTTP2: &http.HTTP2Config{
 \t\t\t\tMaxReadFrameSize:              16 << 10,
-\t\t\t\tMaxReceiveBufferPerConnection: 512 << 10,
-\t\t\t\tMaxReceiveBufferPerStream:     64 << 10,
+\t\t\t\tMaxReceiveBufferPerConnection: 256 << 10,
+\t\t\t\tMaxReceiveBufferPerStream:     32 << 10,
 \t\t\t\tMaxDecoderHeaderTableSize:     4096,
 \t\t\t\tMaxEncoderHeaderTableSize:     4096,
+\t\t\t\tSendPingTimeout:               pingInterval,
+\t\t\t\tPingTimeout:                   10 * time.Second,
+\t\t\t\tWriteByteTimeout:              20 * time.Second,
 \t\t\t},
 \t\t}""")
 replace_exact("transport/internet/splithttp/dialer.go", '\t"golang.org/x/net/http2"\n', '')
+# Clamp XMUX on 50 MiB mobile so bursts reuse 1 HTTP/2 transport instead of multiplying REALITY+H2 pools.
+replace_exact("transport/internet/splithttp/mux.go", """func NewXmuxManager(xmuxConfig XmuxConfig, newConnFunc func() XmuxConn) *XmuxManager {
+\treturn &XmuxManager{
+\t\txmuxConfig:  xmuxConfig,
+\t\tconcurrency: xmuxConfig.GetNormalizedMaxConcurrency().rand(),
+\t\tconnections: xmuxConfig.GetNormalizedMaxConnections().rand(),
+\t\tnewConnFunc: newConnFunc,
+\t\txmuxClients: make([]*XmuxClient, 0),
+\t}
+}""", """func NewXmuxManager(xmuxConfig XmuxConfig, newConnFunc func() XmuxConn) *XmuxManager {
+\tconc := xmuxConfig.GetNormalizedMaxConcurrency().rand()
+\tif conc > 0 && conc < 64 {
+\t\tconc = 64
+\t}
+\tconns := xmuxConfig.GetNormalizedMaxConnections().rand()
+\tif conns > 1 {
+\t\tconns = 1
+\t}
+\treturn &XmuxManager{
+\t\txmuxConfig:  xmuxConfig,
+\t\tconcurrency: conc,
+\t\tconnections: conns,
+\t\tnewConnFunc: newConnFunc,
+\t\txmuxClients: make([]*XmuxClient, 0),
+\t}
+}""")
+# Close live sockets immediately before bounded pending-dial wait so stopTunnel never hits iOS watchdog.
+replace_exact("transport/internet/splithttp/idrug_runtime.go", """func (l *runtimeLifetime) Close() {
+\tl.mu.Lock()
+\tl.closed = true
+\tl.cancel()
+\tl.mu.Unlock()
+\t// No new Add can pass the closed check. Wait for pre-connect callbacks and
+\t// cancelled dials before publishing the next Android network generation.
+\tl.pending.Wait()
+\tl.mu.Lock()
+\tconnections := l.connections
+\tl.connections = make(map[io.Closer]struct{})
+\tl.mu.Unlock()
+\tfor conn := range connections {
+\t\t_ = conn.Close()
+\t}
+}""", """func (l *runtimeLifetime) Close() {
+\tl.mu.Lock()
+\tl.closed = true
+\tl.cancel()
+\tconnections := l.connections
+\tl.connections = make(map[io.Closer]struct{})
+\tl.mu.Unlock()
+\tfor conn := range connections {
+\t\t_ = conn.Close()
+\t}
+\tdone := make(chan struct{})
+\tgo func() {
+\t\tl.pending.Wait()
+\t\tclose(done)
+\t}()
+\ttimer := time.NewTimer(750 * time.Millisecond)
+\tdefer timer.Stop()
+\tselect {
+\tcase <-done:
+\tcase <-timer.C:
+\t}
+}""")
 Path("transport/internet/splithttp/mobile_h2.go").write_text("""package splithttp
 
 import (
@@ -355,14 +490,21 @@ replace_exact("app/dns/nameserver_doh.go", """\ts.httpClient = &http.Client{
 \tdohH2.SetHTTP2(true)
 \ts.httpClient = &http.Client{
 \t\tTransport: &http.Transport{
-\t\t\tProtocols:       &dohH2,
-\t\t\tIdleConnTimeout: 45 * time.Second,
+\t\t\tProtocols:           &dohH2,
+\t\t\tMaxIdleConns:        1,
+\t\t\tMaxIdleConnsPerHost: 1,
+\t\t\tMaxConnsPerHost:     2,
+\t\t\tIdleConnTimeout:     45 * time.Second,
 \t\t\tHTTP2: &http.HTTP2Config{
+\t\t\t\tStrictMaxConcurrentRequests:   true,
 \t\t\t\tMaxReadFrameSize:              16 << 10,
 \t\t\t\tMaxReceiveBufferPerConnection: 64 << 10,
 \t\t\t\tMaxReceiveBufferPerStream:     16 << 10,
 \t\t\t\tMaxDecoderHeaderTableSize:     4096,
 \t\t\t\tMaxEncoderHeaderTableSize:     4096,
+\t\t\t\tSendPingTimeout:               30 * time.Second,
+\t\t\t\tPingTimeout:                   10 * time.Second,
+\t\t\t\tWriteByteTimeout:              10 * time.Second,
 \t\t\t},
 \t\t\tDialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {""")
 replace_exact("app/dns/nameserver_doh.go", """\t\t\t\tif !h2c {
@@ -437,11 +579,93 @@ replace_exact("app/dns/cache_controller.go", """const (
 )""")
 replace_exact("app/dns/cache_controller.go", "Interval: 300 * time.Second,", "Interval: 60 * time.Second,")
 
-# 12. Do not pin an 8 KiB buf.New() in proxy/dns response goroutine until upstream conn is actually dialed.
-replace_exact("proxy/dns/dns.go", """\tresponse := func() error {
+# 12. Bound proxy/dns idle timeout (10s), cap concurrent hijacked IP lookups (24),
+# skip spawning response goroutine unless upstream conn is actually used, and fix error return.
+replace_exact("proxy/dns/dns.go", """type Handler struct {""", """var mobileDNSSem = make(chan struct{}, 24)
+
+type Handler struct {""")
+replace_exact("proxy/dns/dns.go", """\th.timeout = policyManager.ForLevel(config.UserLevel).Timeouts.ConnectionIdle""", """\th.timeout = policyManager.ForLevel(config.UserLevel).Timeouts.ConnectionIdle
+\tif h.timeout <= 0 || h.timeout > 10*time.Second {
+\t\th.timeout = 10 * time.Second
+\t}""")
+replace_exact("proxy/dns/dns.go", """\trequest := func() error {
 \t\tdefer timer.SetTimeout(0)
 \t\tfor {
-\t\t\tb, err := connReader.ReadMessage()""", """\tresponse := func() error {
+\t\t\tb, err := reader.ReadMessage()
+\t\t\tif err == io.EOF {
+\t\t\t\treturn nil
+\t\t\t}
+\t\t\tif err != nil {
+\t\t\t\treturn err
+\t\t\t}
+
+\t\t\ttimer.Update()
+
+\t\t\tif h.isOwnLink(ctx) {
+\t\t\t\tif err := connWriter.WriteMessage(b); err != nil {
+\t\t\t\t\treturn err
+\t\t\t\t}
+\t\t\t\tcontinue
+\t\t\t}
+
+\t\t\tid, qType, domain, ok := parseQuery(b.Bytes())
+\t\t\tif !ok {
+\t\t\t\tb.Release()
+\t\t\t\tcontinue
+\t\t\t}
+
+\t\t\taction, rCode := h.applyRules(qType, domain)
+\t\t\tswitch action {
+\t\t\tcase RuleAction_Drop:
+\t\t\t\tb.Release()
+\t\t\t\terrors.LogInfo(ctx, "blocked type ", qType, " query for domain ", domain)
+\t\t\tcase RuleAction_Return:
+\t\t\t\tb.Release()
+\t\t\t\terrors.LogInfo(ctx, "rejected type ", qType, " query for domain ", domain)
+\t\t\t\tif err := h.rejectNonIPQuery(id, qType, domain, writer, rCode); err != nil {
+\t\t\t\t\treturn err
+\t\t\t\t}
+\t\t\tcase RuleAction_Hijack:
+\t\t\t\tb.Release()
+\t\t\t\tif qType != dnsmessage.TypeA && qType != dnsmessage.TypeAAAA {
+\t\t\t\t\terrors.LogError(ctx, "can only hijack A/AAAA records")
+\t\t\t\t\tif err := h.rejectNonIPQuery(id, qType, domain, writer, rCode); err != nil {
+\t\t\t\t\t\treturn err
+\t\t\t\t\t}
+\t\t\t\t} else {
+\t\t\t\t\tgo h.handleIPQuery(id, qType, domain, writer, timer)
+\t\t\t\t}
+\t\t\tcase RuleAction_Direct:
+\t\t\t\tif err := connWriter.WriteMessage(b); err != nil {
+\t\t\t\t\treturn err
+\t\t\t\t}
+\t\t\tdefault:
+\t\t\t\tpanic("unknown rule action")
+\t\t\t}
+\t\t}
+\t}
+
+\tresponse := func() error {
+\t\tdefer timer.SetTimeout(0)
+\t\tfor {
+\t\t\tb, err := connReader.ReadMessage()
+\t\t\tif err == io.EOF {
+\t\t\t\treturn nil
+\t\t\t}
+
+\t\t\tif err != nil {
+\t\t\t\treturn err
+\t\t\t}
+
+\t\t\ttimer.Update()
+
+\t\t\tif err := writer.WriteMessage(b); err != nil {
+\t\t\t\treturn err
+\t\t\t}
+\t\t}
+\t}
+
+\tif err := task.Run(ctx, request, response); err != nil {""", """\tresponse := func() error {
 \t\tdefer timer.SetTimeout(0)
 \t\tselect {
 \t\tcase <-conn.connReady:
@@ -449,7 +673,131 @@ replace_exact("proxy/dns/dns.go", """\tresponse := func() error {
 \t\t\treturn nil
 \t\t}
 \t\tfor {
-\t\t\tb, err := connReader.ReadMessage()""")
+\t\t\tb, err := connReader.ReadMessage()
+\t\t\tif err == io.EOF {
+\t\t\t\treturn nil
+\t\t\t}
+
+\t\t\tif err != nil {
+\t\t\t\treturn err
+\t\t\t}
+
+\t\t\ttimer.Update()
+
+\t\t\tif err := writer.WriteMessage(b); err != nil {
+\t\t\t\treturn err
+\t\t\t}
+\t\t}
+\t}
+
+\tvar startResponseOnce sync.Once
+\tstartResponse := func() {
+\t\tstartResponseOnce.Do(func() {
+\t\t\tgo func() {
+\t\t\t\tdefer terminate()
+\t\t\t\t_ = response()
+\t\t\t}()
+\t\t})
+\t}
+
+\trequest := func() error {
+\t\tdefer timer.SetTimeout(0)
+\t\tfor {
+\t\t\tb, err := reader.ReadMessage()
+\t\t\tif err == io.EOF {
+\t\t\t\treturn nil
+\t\t\t}
+\t\t\tif err != nil {
+\t\t\t\treturn err
+\t\t\t}
+
+\t\t\ttimer.Update()
+
+\t\t\tif h.isOwnLink(ctx) {
+\t\t\t\tstartResponse()
+\t\t\t\tif err := connWriter.WriteMessage(b); err != nil {
+\t\t\t\t\treturn err
+\t\t\t\t}
+\t\t\t\tcontinue
+\t\t\t}
+
+\t\t\tid, qType, domain, ok := parseQuery(b.Bytes())
+\t\t\tif !ok {
+\t\t\t\tb.Release()
+\t\t\t\tcontinue
+\t\t\t}
+
+\t\t\taction, rCode := h.applyRules(qType, domain)
+\t\t\tswitch action {
+\t\t\tcase RuleAction_Drop:
+\t\t\t\tb.Release()
+\t\t\t\terrors.LogInfo(ctx, "blocked type ", qType, " query for domain ", domain)
+\t\t\tcase RuleAction_Return:
+\t\t\t\tb.Release()
+\t\t\t\terrors.LogInfo(ctx, "rejected type ", qType, " query for domain ", domain)
+\t\t\t\tif err := h.rejectNonIPQuery(id, qType, domain, writer, rCode); err != nil {
+\t\t\t\t\treturn err
+\t\t\t\t}
+\t\t\tcase RuleAction_Hijack:
+\t\t\t\tb.Release()
+\t\t\t\tif qType != dnsmessage.TypeA && qType != dnsmessage.TypeAAAA {
+\t\t\t\t\terrors.LogError(ctx, "can only hijack A/AAAA records")
+\t\t\t\t\tif err := h.rejectNonIPQuery(id, qType, domain, writer, rCode); err != nil {
+\t\t\t\t\t\treturn err
+\t\t\t\t\t}
+\t\t\t\t} else {
+\t\t\t\t\tselect {
+\t\t\t\t\tcase mobileDNSSem <- struct{}{}:
+\t\t\t\t\t\tgo func() {
+\t\t\t\t\t\t\tdefer func() { <-mobileDNSSem }()
+\t\t\t\t\t\t\th.handleIPQuery(ctx, id, qType, domain, writer, timer)
+\t\t\t\t\t\t}()
+\t\t\t\t\tcase <-ctx.Done():
+\t\t\t\t\t\treturn ctx.Err()
+\t\t\t\t\t}
+\t\t\t\t}
+\t\t\tcase RuleAction_Direct:
+\t\t\t\tstartResponse()
+\t\t\t\tif err := connWriter.WriteMessage(b); err != nil {
+\t\t\t\t\treturn err
+\t\t\t\t}
+\t\t\tdefault:
+\t\t\t\tpanic("unknown rule action")
+\t\t\t}
+\t\t}
+\t}
+
+\tif err := task.Run(ctx, request); err != nil {""")
+replace_exact("proxy/dns/dns.go", """func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer) {
+\tvar ips []net.IP""", """func (h *Handler) handleIPQuery(ctx context.Context, id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer) {
+\tif ctx.Err() != nil {
+\t\treturn
+\t}
+\tvar ips []net.IP""")
+replace_exact("proxy/dns/dns.go", """\tif rCode == 0 && len(ips) == 0 && !go_errors.Is(err, dns.ErrEmptyResponse) {
+\t\terrors.LogInfoInner(context.Background(), err, "ip query")
+\t\treturn
+\t}
+
+\tb := buf.New()""", """\tif rCode == 0 && len(ips) == 0 && !go_errors.Is(err, dns.ErrEmptyResponse) {
+\t\terrors.LogInfoInner(context.Background(), err, "ip query")
+\t\treturn
+\t}
+\tif ctx.Err() != nil {
+\t\treturn
+\t}
+
+\tb := buf.New()""")
+replace_exact("proxy/dns/dns.go", """\tif err != nil {
+\t\terrors.LogInfoInner(context.Background(), err, "pack message")
+\t\tb.Release()
+\t\ttimer.SetTimeout(0)
+\t}""", """\tif err != nil {
+\t\terrors.LogInfoInner(context.Background(), err, "pack message")
+\t\tb.Release()
+\t\ttimer.SetTimeout(0)
+\t\treturn
+\t}""")
 
 # 13. Validate QUIC long-header + version BEFORE allocating 32 KiB + 8 KiB buffers on every UDP/DNS packet.
 replace_exact("common/protocol/quic/sniff.go", """func SniffQUIC(b []byte) (*SniffHeader, error) {
@@ -480,7 +828,11 @@ replace_exact("common/protocol/quic/sniff.go", """func SniffQUIC(b []byte) (*Sni
 \tcache := buf.New()
 \tdefer cache.Release()""")
 
-# 14. Shrink sniffer scratch buffer from 32 KiB -> 4 KiB and skip sniffing port 53 DNS flows.
+# 14. Shrink sniffer scratch buffer from 32 KiB -> 4 KiB, skip sniffing port 53 DNS flows,
+# and avoid double-wrapping TimeoutWrapperReader already created by proxy/tun/handler.go.
+replace_exact("app/dispatcher/default.go",
+              "\tlink.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader}",
+              "\tif _, ok := link.Reader.(*buf.TimeoutWrapperReader); !ok {\n\t\tlink.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader}\n\t}")
 replace_exact("app/dispatcher/default.go",
               "\tif !sniffingRequest.Enabled {",
               "\tif !sniffingRequest.Enabled || destination.Port == 53 {",
@@ -503,7 +855,30 @@ replace_exact("transport/internet/reality/reality.go", """\tif err := uConn.Hand
 \tuConn.Extensions = nil
 \tuConn.HandshakeState = utls.PubClientHandshakeState{}""")
 
-# 17. Observatory probes: disable keep-alives & HTTP/2 so probes don't pin 5 extra TLS+H2 clients.
+# 17. Observatory probes: disable keep-alives & HTTP/2, and enforce a 60s minimum gap
+# between sweeps so brief network/sleep flaps never trigger back-to-back probe storms.
+replace_exact("app/observatory/observer.go", """ interval:=time.Second*10
+ if o.config.ProbeInterval!=0 { interval=time.Duration(o.config.ProbeInterval) }
+ for o.ctx.Err()==nil {
+  epoch, changed, available:=idrugpath.Physical.Snapshot()
+  if !available {select {case <-changed:continue; case <-o.ctx.Done():return}}
+  hs,ok:=o.ohm.(outbound.HandlerSelector); if !ok{return}""", """ interval:=time.Second*10
+ if o.config.ProbeInterval!=0 { interval=time.Duration(o.config.ProbeInterval) }
+ var lastProbe time.Time
+ for o.ctx.Err()==nil {
+  epoch, changed, available:=idrugpath.Physical.Snapshot()
+  if !available {select {case <-changed:continue; case <-o.ctx.Done():return}}
+  if !lastProbe.IsZero() {
+   if wait := 60*time.Second - time.Since(lastProbe); wait > 0 {
+    cool := time.NewTimer(wait)
+    select {case <-cool.C: case <-o.ctx.Done(): cool.Stop(); return}
+    cool.Stop()
+    epoch, changed, available = idrugpath.Physical.Snapshot()
+    if !available { continue }
+   }
+  }
+  lastProbe = time.Now()
+  hs,ok:=o.ohm.(outbound.HandlerSelector); if !ok{return}""")
 replace_exact("app/observatory/observer.go", """\thttpTransport := http.Transport{
 \t\tProxy: func(*http.Request) (*url.URL, error) {
 \t\t\treturn nil, nil

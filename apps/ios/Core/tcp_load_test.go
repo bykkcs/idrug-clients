@@ -69,6 +69,9 @@ func RunMobileTCP(t *testing.T, launch func(*net.TCPListener) *core.Instance, bu
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	defer debug.SetGCPercent(debug.SetGCPercent(15))
 	defer debug.SetMemoryLimit(debug.SetMemoryLimit(9 << 20))
+	prevMaxTCP := int(mobileMaxTCPFlows.Load())
+	SetMobileMaxTCPFlows(512)
+	defer SetMobileMaxTCPFlows(prevMaxTCP)
 	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -212,5 +215,72 @@ func RunMobileTCP(t *testing.T, launch func(*net.TCPListener) *core.Instance, bu
 		if _, err := c.Read(data[:1]); err != io.EOF {
 			t.Fatalf("flow %d not closed: %v", i, err)
 		}
+	}
+}
+
+func TestMobileTCPAdmissionCap(t *testing.T) {
+	prevMaxTCP := int(mobileMaxTCPFlows.Load())
+	SetMobileMaxTCPFlows(2)
+	SetMobilePressure(false)
+	defer SetMobileMaxTCPFlows(prevMaxTCP)
+	defer ClearMobileIPC()
+
+	port, err := NewTun(&Config{Name: "packetFlow", MTU: 1400})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer port.Close()
+
+	st, err := NewStack(t.Context(), StackOptions{Tun: port, MTU: 1400}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Enable inbound TCP acceptance for this synthetic unit test.
+	st.(*stack).handle = func(conn xnet.Conn, _ xnet.Destination) {
+		defer conn.Close()
+		_, _ = io.Copy(io.Discard, conn)
+	}
+	if err := st.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	SetMobileIPC("198.18.0.10", 54321, func(c net.Conn) { _ = c.Close() })
+
+	src := netip.MustParseAddr("198.18.0.1")
+	dst := netip.MustParseAddrPort("192.0.2.1:443")
+	pkt := make([]byte, testMTU)
+	sendSyn := func(srcPort uint16, target netip.AddrPort) segment {
+		p := peer{t: t, seq: 1000, window: 0xffff, src: netip.AddrPortFrom(src, srcPort), dst: target}
+		if err := port.(*PacketPort).FeedPacket(p.bytes(p.seq, tcpSyn, nil, nil)); err != nil {
+			t.Fatalf("feed syn: %v", err)
+		}
+		b, err := port.(*PacketPort).ReadOutput(pkt)
+		if err != nil {
+			t.Fatalf("read syn reply: %v", err)
+		}
+		return p.segment(b)
+	}
+
+	// First 2 flows are accepted with SYN-ACK.
+	for i := range uint16(2) {
+		s := sendSyn(41000+i, dst)
+		if s.flags != tcpSyn|tcpAck {
+			t.Fatalf("flow %d: expected SYN-ACK, got flags=0x%x", i, s.flags)
+		}
+	}
+	// 3rd regular flow hits mobileTCPCap=2 and must be refused with RST|ACK.
+	s3 := sendSyn(41002, dst)
+	if s3.flags&tcpRst == 0 {
+		t.Fatalf("expected RST when over TCP cap, got flags=0x%x", s3.flags)
+	}
+	// In-band mobile IPC (198.18.0.10:54321) must still be admitted even when saturated!
+	sIPC := sendSyn(41003, netip.MustParseAddrPort("198.18.0.10:54321"))
+	if sIPC.flags != tcpSyn|tcpAck {
+		t.Fatalf("expected IPC SYN-ACK even under saturation, got flags=0x%x", sIPC.flags)
+	}
+	tcpN, _ := FlowCounts()
+	if tcpN != 3 {
+		t.Fatalf("expected activeTCPFlows=3 (2 normal + 1 IPC), got %d", tcpN)
 	}
 }

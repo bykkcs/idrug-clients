@@ -72,13 +72,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private var pressureSource: DispatchSourceMemoryPressure?
     private var constrained = false
     private var lastTrim: TimeInterval = -.infinity
+    private var lastEmergencyTrim: TimeInterval = -.infinity
 
     private func checkBudget(systemPressure: Bool = false) {
         guard pressureSource != nil else { return }
         let current = DrugFootprint()
         let now = ProcessInfo.processInfo.systemUptime
         DrugRecordMemoryBeat(0)
-        if systemPressure || current >= 24_000_000 {
+        if current >= 32_000_000 && now - lastEmergencyTrim >= 10 {
+            lastEmergencyTrim = now
+            lastTrim = now
+            constrained = true
+            DrugMemoryPressure(2)
+        } else if systemPressure || current >= 24_000_000 {
             guard now - lastTrim >= 6 else { return }
             lastTrim = now
             constrained = true
@@ -432,12 +438,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {
-        DrugSetSleep(1)
+        // Never block iOS's sleep callback on Go GC or mutex contention;
+        // short dark-wakes are debounced inside DrugSetSleep on control.
         completionHandler()
+        control.async { [weak self] in
+            guard let self, self.state.withLock({ $0.running }) else { return }
+            DrugSetSleep(1)
+        }
     }
 
     override func wake() {
-        DrugSetSleep(0)
+        control.async { [weak self] in
+            guard let self, self.state.withLock({ $0.running }) else { return }
+            DrugSetSleep(0)
+        }
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: (@Sendable (Data?) -> Void)?) {
@@ -475,6 +489,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         if constrained { DrugMemoryPressure(0) }
         constrained = false
         lastTrim = -.infinity
+        lastEmergencyTrim = -.infinity
         pathMonitor?.cancel()
         pathMonitor = nil
         let wasRunning = state.withLock { s -> Bool in
@@ -490,10 +505,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler done: @escaping @Sendable () -> Void) {
+        // Guarantee stopTunnel always invokes Apple's completion handler well before
+        // iOS's extension teardown watchdog (~3-5s), preventing spurious NEVPNConnectionErrorDomain (12).
+        let finished = OSAllocatedUnfairLock(initialState: false)
+        let completeOnce: @Sendable () -> Void = {
+            let shouldCall = finished.withLock { already -> Bool in
+                guard !already else { return false }
+                already = true
+                return true
+            }
+            if shouldCall { done() }
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2.0) {
+            completeOnce()
+        }
         control.async {
             self.trace(.stop, code: reason.rawValue)
             self.shutdown()
-            self.output.async { done() }
+            self.output.async { completeOnce() }
         }
     }
 }

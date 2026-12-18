@@ -4,19 +4,16 @@ extension Root {
     var account: some View {
         List {
             if client.signedIn {
-                profileHeaderSection
-                subscriptionSummarySection
-                PricingPromoSection(client: client)
-                accessAndDevicesSection
-                linkedAccountsSection
-                accountSupportSection
-                Section {
-                    Button(role: .destructive) {
-                        confirmation = .logout
-                    } label: {
-                        Label("Выйти из аккаунта", systemImage: "rectangle.portrait.and.arrow.right")
-                    }
+                if client.account.isEmpty && client.busy {
+                    ProgressView("Обновляем профиль…")
+                } else {
+                    profileHeaderSection
+                    subscriptionSummarySection
+                    PricingPromoSection(client: client)
+                    accessAndDevicesSection
+                    linkedAccountsSection
                 }
+                signOutSection
             } else {
                 signInSection
             }
@@ -25,6 +22,7 @@ extension Root {
             }
         }
         .listStyle(.insetGrouped)
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Профиль")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
@@ -54,6 +52,7 @@ extension Root {
                 profileAvatar
                     .frame(width: 80, height: 80)
                     .clipShape(Circle())
+                    .accessibilityHidden(true)
 
                 VStack(spacing: 3) {
                     Text(client.account.isEmpty ? "iDrug" : client.account)
@@ -64,8 +63,8 @@ extension Root {
                             .foregroundStyle(.secondary)
                     }
                 }
-
-                profileStatusPill
+                .multilineTextAlignment(.center)
+                .privacySensitive()
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 6)
@@ -94,61 +93,43 @@ extension Root {
         ZStack {
             Circle().fill(Color.drugForest)
             Text(String((client.account.isEmpty ? "I" : client.account).prefix(1)).uppercased())
-                .font(.system(size: 34, weight: .semibold, design: .rounded))
+                .font(.largeTitle.weight(.semibold))
+                .minimumScaleFactor(0.5)
+                .lineLimit(1)
                 .foregroundStyle(.white)
         }
     }
 
-    @ViewBuilder private var profileStatusPill: some View {
-        let active = client.subscriptionStatus == "active"
-        let expired = client.subscriptionStatus == "expired"
-        let tone: StatusTone = active ? .success : expired ? .warning : .neutral
-        let title = active ? "Подписка активна" : expired ? "Подписка истекла" : "Без подписки"
-        let symbol = active ? "checkmark.seal.fill" : expired ? "clock.badge.exclamationmark" : "person.badge.shield.checkmark"
-        ContentBadgePill(title, symbol: symbol, tone: tone)
-    }
-
-    // MARK: - Subscription Summary Card (1:1 Android SubscriptionSummary)
-
     private var subscriptionSummarySection: some View {
-        let active = client.subscriptionStatus == "active"
-        return Section {
-            HStack(alignment: .center, spacing: 14) {
-                Image(systemName: active ? "checkmark.shield.fill" : "shield.slash")
-                    .font(.title2)
-                    .foregroundStyle(active ? Color.drugLime : Color.orange)
-                    .frame(width: 44, height: 44)
-                    .background((active ? Color.drugLime : Color.orange).opacity(0.14), in: Circle())
-                    .accessibilityHidden(true)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(active ? "Защита активна" : "Требуется продление")
-                        .font(.headline)
-                    if !client.expiry.isEmpty {
-                        Text("До \(formatISODate(client.expiry))")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("Выберите тариф ниже")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+        Section("Подписка iDrug") {
+            switch client.subscriptionStatus {
+            case "active":
+                Label("Подписка активна", systemImage: "checkmark.seal.fill")
+                    .foregroundStyle(Color.drugLeaf)
+            case "expired":
+                Label("Подписка истекла", systemImage: "clock.badge.exclamationmark")
+            default:
+                if client.account.isEmpty {
+                    Label("Не удалось получить данные профиля", systemImage: "exclamationmark.triangle")
+                    Button("Повторить") {
+                        client.run {
+                            guard let jwt = Vault.token else { throw ApiError.loginRequired }
+                            try await client.refresh(jwt)
+                        }
                     }
-                }
-
-                Spacer(minLength: 8)
-
-                if let days = client.daysLeft, days >= 0 {
-                    VStack(alignment: .trailing, spacing: 0) {
-                        Text("\(days)")
-                            .font(.title.weight(.bold).monospacedDigit())
-                            .foregroundStyle(active ? Color.drugLeaf : Color.orange)
-                        Text("дн.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    .disabled(client.busy)
+                } else {
+                    Label("Статус подписки не подтверждён", systemImage: "person.crop.circle")
                 }
             }
-            .padding(.vertical, 4)
+
+            if !client.expiry.isEmpty {
+                LabeledContent("Дата окончания", value: formatISODate(client.expiry))
+            }
+            if let days = client.daysLeft, days >= 0 {
+                LabeledContent("Дней осталось", value: days.formatted())
+                    .monospacedDigit()
+            }
 
             if client.library.servers.isEmpty && client.inactive {
                 Button {
@@ -156,6 +137,7 @@ extension Root {
                 } label: {
                     SettingsLabel(title: "Загрузить локации на iPhone", symbol: "arrow.down.circle.fill", color: .drugMint)
                 }
+                .disabled(client.locationChangesBlocked)
             }
         }
     }
@@ -167,18 +149,12 @@ extension Root {
             Button {
                 showDevices = true
             } label: {
-                HStack {
+                LabeledContent {
+                    Text(client.accountDeviceSummary).monospacedDigit()
+                } label: {
                     SettingsLabel(title: "Мои устройства", symbol: "laptopcomputer.and.iphone", color: .drugMint)
-                    Spacer()
-                    Text(deviceSummary)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
                 }
             }
-            .buttonStyle(.plain)
 
             NavigationLink {
                 Benefits(client: client)
@@ -193,14 +169,14 @@ extension Root {
             Section("Способы входа") {
                 if client.google {
                     LabeledContent {
-                        ContentBadgePill("Подключён", symbol: "checkmark", tone: .success)
+                        ContentBadgePill(String(localized: "Подключён"), symbol: "checkmark", tone: .success)
                     } label: {
                         SettingsLabel(title: "Google", symbol: "person.badge.key.fill", color: .drugMint)
                     }
                 }
                 if !client.telegram.isEmpty {
                     LabeledContent {
-                        ContentBadgePill(client.telegram, symbol: "paperplane.fill", tone: .accent)
+                        ContentBadgePill(String(localized: "Подключён"), symbol: "paperplane.fill", tone: .accent)
                     } label: {
                         SettingsLabel(title: "Telegram", symbol: "paperplane.fill", color: .blue)
                     }
@@ -209,23 +185,41 @@ extension Root {
         }
     }
 
-    private var accountSupportSection: some View {
-        Section("Помощь") {
-            Button {
-                showSupport = true
+    private var signOutBlocked: Bool {
+        client.busy || client.vpnBusy || client.loginActive ||
+            (client.library.official && (!client.canToggleVPN || client.vpnIssue != nil))
+    }
+
+    private var signOutSection: some View {
+        Section {
+            Button(role: .destructive) {
+                confirmingLogout = true
             } label: {
-                SettingsLabel(title: "Написать в поддержку", symbol: "bubble.left.and.bubble.right.fill", color: .drugMint)
+                Label("Выйти из аккаунта", systemImage: "rectangle.portrait.and.arrow.right")
+            }
+            .disabled(signOutBlocked)
+            .confirmationDialog("Выйти из аккаунта?", isPresented: $confirmingLogout, titleVisibility: .visible) {
+                Button("Выйти", role: .destructive) {
+                    guard !signOutBlocked else { return }
+                    client.run { try await client.logout() }
+                }
+                Button("Отмена", role: .cancel) {}
+            } message: {
+                if client.library.official {
+                    Text("VPN iDrug отключится. Локации аккаунта будут удалены с этого iPhone. Оплаченный срок сохранится.")
+                } else {
+                    Text("Импортированные локации останутся на этом iPhone.")
+                }
             }
         }
     }
-
-    // MARK: - Logged Out Hero (Google Sign-In Only, Clean Liquid Glass CTA)
 
     private var signInSection: some View {
         Section {
             VStack(spacing: 18) {
                 Image(systemName: "person.crop.circle.badge.checkmark")
-                    .font(.system(size: 56))
+                    .font(.largeTitle)
+                    .accessibilityHidden(true)
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(Color.drugMint)
                     .padding(.top, 8)
@@ -247,6 +241,8 @@ extension Root {
                         }
                         .contentSecondaryButton()
                     }
+                } else if client.busy {
+                    ProgressView("Проверяем данные…")
                 } else {
                     Button {
                         client.googleLogin()
@@ -258,6 +254,10 @@ extension Root {
                     .contentPrimaryButton()
                     .disabled(client.busy)
                 }
+                Link("Политика конфиденциальности", destination: URL(string: "https://idrug.pw/privacy")!)
+                    .font(.footnote)
+                    .buttonStyle(.borderless)
+                    .frame(minHeight: 44)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 12)
@@ -270,249 +270,299 @@ extension Root {
             NavigationLink {
                 ImportedLocations(client: client)
             } label: {
-                LabeledContent("Импортированные локации", value: String(client.library.servers.count))
+                LabeledContent("Импортированные локации", value: client.library.servers.count.formatted())
             }
         }
     }
 
-    var deviceSummary: String {
-        if let n = client.deviceCount, let total = client.deviceLimit {
-            return "\(n) из \(total)"
-        }
-        return String(client.devices.count)
-    }
-
     var deviceSheet: some View {
-        DevicesSheetView(client: client, deviceSummary: deviceSummary)
+        DevicesSheetView(client: client)
     }
 }
 
-// MARK: - Pricing & Promo Code Section (1:1 Android PaymentSection)
+// MARK: - Pricing and promo codes
 
 private struct PricingPromoSection: View {
     @ObservedObject var client: Client
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var phase
+    private enum PaymentStage {
+        case idle, requesting, opening, awaitingReturn
+    }
+
+    @State private var paymentStage = PaymentStage.idle
     @State private var selectedDuration: UInt32 = 30
     @State private var promoCode = ""
     @State private var promoBusy = false
-    @State private var payBusy = false
     @State private var quote: PromoQuote?
     @State private var promoError: String?
     @State private var payError: String?
 
-    private var sortedPlans: [(days: UInt32, price: Int)] {
-        client.prices.keys.sorted().compactMap { d in
-            client.prices[d].map { (d, $0) }
-        }
+    private var promo: String {
+        promoCode.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var currentPrice: Int? {
-        client.prices[selectedDuration] ?? sortedPlans.first?.price
+    private var currentQuote: PromoQuote? {
+        guard let quote, quote.duration == selectedDuration, quote.code == promo else { return nil }
+        return quote
     }
+
+    private var blocked: Bool { paymentStage != .idle || promoBusy || client.busy || client.loginActive }
+    private var canPay: Bool { !blocked && client.prices[selectedDuration] != nil && (promo.isEmpty || currentQuote != nil) }
+    private var readyToRefresh: Bool { phase == .active && !client.busy && !client.loginActive }
 
     var body: some View {
+        let durations = client.prices.keys.sorted()
         Section {
-            if !sortedPlans.isEmpty {
-                Picker("Тариф", selection: $selectedDuration) {
-                    ForEach(sortedPlans, id: \.days) { plan in
-                        Text("\(planTitle(plan.days)) · \(plan.price) ₽")
-                            .tag(plan.days)
+            if durations.isEmpty {
+                if client.busy {
+                    ProgressView("Получаем тарифы…")
+                } else {
+                    Text("Тарифы недоступны. Обновите профиль или откройте личный кабинет.")
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                // Prices can arrive after this section appears, without the default 30-day plan.
+                let selection = Binding<UInt32>(
+                    get: { client.prices[selectedDuration] == nil ? (durations.first ?? selectedDuration) : selectedDuration },
+                    set: { selectedDuration = $0 }
+                )
+                Picker("Тариф", selection: selection) {
+                    ForEach(durations, id: \.self) { days in
+                        if let price = client.prices[days] {
+                            Text("\(planTitle(days)) · \(price.formatted()) ₽").tag(days)
+                        }
                     }
                 }
-                .pickerStyle(.menu)
+                .pickerStyle(.inline)
+                .disabled(blocked)
                 .adaptiveSelectionHaptic(trigger: selectedDuration)
-                .onChange(of: selectedDuration) { _ in
-                    quote = nil
-                    promoError = nil
-                    payError = nil
-                }
 
-                HStack(spacing: 8) {
-                    TextField("Промокод", text: $promoCode)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                    Button {
-                        applyPromo()
-                    } label: {
-                        if promoBusy {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Text("Применить")
-                                .font(.subheadline.weight(.semibold))
+                TextField("Промокод", text: $promoCode)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .privacySensitive()
+                    .disabled(blocked)
+                    .submitLabel(.done)
+                    .onSubmit { applyPromo() }
+                if !promo.isEmpty {
+                    if promoBusy {
+                        ProgressView("Проверяем промокод…")
+                    } else if let quote = currentQuote {
+                        LabeledContent("Итого", value: "\(quote.finalPriceRub.formatted()) ₽")
+                            .font(.headline.monospacedDigit())
+                        if quote.discountRub > 0 {
+                            LabeledContent("Скидка", value: "\(quote.discountRub.formatted()) ₽")
                         }
-                    }
-                    .contentSecondaryButton()
-                    .disabled(promoBusy || promoCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-
-                if let quote, quote.duration == selectedDuration {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            if let original = currentPrice, original > Int(quote.finalPriceRub) {
-                                Text("\(original) ₽")
-                                    .font(.subheadline.monospacedDigit())
-                                    .strikethrough()
-                                    .foregroundStyle(.secondary)
-                            }
-                            Text("Итого: \(quote.finalPriceRub) ₽")
-                                .font(.headline.monospacedDigit())
-                                .foregroundStyle(Color.drugLeaf)
+                        if quote.bonusDays > 0 {
+                            LabeledContent("Бонусные дни", value: quote.bonusDays.formatted())
                         }
-                        HStack(spacing: 8) {
-                            if quote.discountRub > 0 {
-                                ContentBadgePill("−\(quote.discountRub) ₽", tone: .success)
-                            }
-                            if quote.bonusDays > 0 {
-                                ContentBadgePill("+\(quote.bonusDays) дн.", symbol: "gift.fill", tone: .accent)
-                            }
-                        }
-                    }
-                    .padding(.vertical, 2)
-                } else if let promoError {
-                    Text(promoError)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                }
-            }
-
-            Button {
-                startPayment()
-            } label: {
-                HStack {
-                    SettingsLabel(
-                        title: payBusy ? "Подготовка оплаты…" : ctaTitle,
-                        symbol: "creditcard.fill",
-                        color: .drugLeaf
-                    )
-                    Spacer()
-                    if payBusy {
-                        ProgressView().controlSize(.small)
                     } else {
-                        Image(systemName: "arrow.up.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                        Button("Применить промокод") { applyPromo() }
+                            .disabled(blocked)
+                        if let promoError { failure(promoError) }
                     }
                 }
-            }
-            .disabled(payBusy || sortedPlans.isEmpty)
 
-            if let payError {
-                Text(payError)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
+                paymentControl
+                if let payError { failure(payError) }
             }
 
             Link(destination: URL(string: "https://idrug.pw/profile")!) {
-                HStack {
-                    SettingsLabel(
-                        title: "Личный кабинет на сайте",
-                        symbol: "safari.fill",
-                        color: .drugMint
-                    )
-                    Spacer()
-                    Image(systemName: "arrow.up.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
+                SettingsLabel(title: "Личный кабинет на сайте", symbol: "safari.fill", color: .drugMint)
             }
         } header: {
             Text("Управление тарифом")
+        } footer: {
+            Text("Оплата откроется в браузере. После возвращения проверьте срок подписки в профиле.")
         }
-        .onAppear {
-            if client.prices[selectedDuration] == nil, let first = sortedPlans.first?.days {
-                selectedDuration = first
+        .onAppear { selectAvailablePlan() }
+        .onChange(of: client.prices) { _ in
+            selectAvailablePlan()
+            resetQuote()
+        }
+        .onChange(of: selectedDuration) { _ in resetQuote() }
+        .onChange(of: promoCode) { _ in resetQuote() }
+        .onChange(of: readyToRefresh) { ready in
+            if ready { refreshAfterPayment() }
+        }
+    }
+
+    @ViewBuilder private var paymentControl: some View {
+        switch paymentStage {
+        case .requesting, .opening:
+            ProgressView("Подготовка оплаты…")
+        case .awaitingReturn:
+            // A browser can open beside the app without a scene phase change.
+            Button("Проверить подписку", systemImage: "arrow.clockwise") {
+                refreshAfterPayment()
             }
+            .disabled(!readyToRefresh)
+        case .idle:
+            Button(action: startPayment) {
+                Label(ctaTitle, systemImage: "creditcard.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .contentPrimaryButton()
+            .disabled(!canPay)
         }
+    }
+
+    private func refreshAfterPayment() {
+        guard readyToRefresh, paymentStage == .awaitingReturn || paymentStage == .opening else { return }
+        paymentStage = .idle
+        client.run {
+            guard let token = Vault.token else { throw ApiError.loginRequired }
+            try await client.refresh(token)
+        }
+    }
+
+    private func failure(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.triangle")
+            .font(.footnote)
+            .foregroundStyle(.red)
+    }
+
+    private func selectAvailablePlan() {
+        if client.prices[selectedDuration] == nil, let first = client.prices.keys.min() {
+            selectedDuration = first
+        }
+    }
+
+    private func resetQuote() {
+        quote = nil
+        promoError = nil
+        payError = nil
     }
 
     private var ctaTitle: String {
-        if let quote, quote.duration == selectedDuration {
-            return "Оплатить \(quote.finalPriceRub) ₽"
+        if let quote = currentQuote {
+            return String(localized: "Оплатить \(quote.finalPriceRub.formatted()) ₽")
         }
-        if let price = currentPrice {
-            return "Продлить за \(price) ₽"
+        if let price = client.prices[selectedDuration] {
+            return String(localized: "Оплатить \(price.formatted()) ₽")
         }
-        return "Оплатить подписку"
+        return String(localized: "Оплатить подписку")
     }
 
     private func startPayment() {
-        guard !payBusy else { return }
-        let duration = client.prices[selectedDuration] != nil ? selectedDuration : (sortedPlans.first?.days ?? 30)
-        let appliedPromo = (quote?.duration == duration ? quote?.code : nil)
-            ?? promoCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        payBusy = true
+        guard canPay else { return }
+        let duration = selectedDuration
+        let appliedPromo = currentQuote?.code ?? ""
+        let owner = Vault.token
+        paymentStage = .requesting
         payError = nil
         Task {
-            defer { payBusy = false }
+            defer { if paymentStage == .requesting { paymentStage = .idle } }
             do {
                 let url = try await ApiClient.shared.createPayment(
                     duration: duration,
                     promoCode: appliedPromo,
-                    token: Vault.token
+                    token: owner
                 )
-                openURL(url)
+                guard owner == Vault.token, client.signedIn else { return }
+                paymentStage = .opening
+                openURL(url) { accepted in
+                    guard paymentStage == .opening else { return }
+                    if accepted {
+                        paymentStage = .awaitingReturn
+                    } else {
+                        paymentStage = .idle
+                        payError = String(localized: "Не удалось открыть страницу оплаты.")
+                    }
+                }
             } catch is CancellationError {
                 return
             } catch {
-                payError = error.localizedDescription
+                payError = String(localized: "Не удалось получить ссылку на оплату. Повторите попытку.")
             }
         }
     }
 
     private func planTitle(_ days: UInt32) -> String {
         switch days {
-        case 30: "1 мес."
-        case 90: "3 мес."
-        case 180: "6 мес."
-        case 365: "1 год"
-        default: "\(days) дн."
+        case 30: String(localized: "1 мес.")
+        case 90: String(localized: "3 мес.")
+        case 180: String(localized: "6 мес.")
+        case 365: String(localized: "1 год")
+        default: String(localized: "\(days.formatted()) дн.")
         }
     }
 
     private func applyPromo() {
-        let code = promoCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !code.isEmpty else { return }
+        guard !blocked, !promo.isEmpty, client.prices[selectedDuration] != nil else { return }
+        let code = promo
+        let duration = selectedDuration
+        let owner = Vault.token
         promoBusy = true
-        promoError = nil
+        resetQuote()
         Task {
             defer { promoBusy = false }
             do {
-                quote = try await ApiClient.shared.validatePromo(duration: selectedDuration, code: code, token: Vault.token)
+                let response = try await ApiClient.shared.validatePromo(duration: duration, code: code, token: owner)
+                guard owner == Vault.token, selectedDuration == duration, code == promo else { return }
+                quote = response
+            } catch is CancellationError {
+                return
             } catch {
-                quote = nil
-                promoError = error.localizedDescription
+                promoError = String(localized: "Не удалось применить промокод. Проверьте код и выбранный тариф.")
             }
         }
     }
 }
 
-// MARK: - Dedicated Devices Sheet (Eliminates Sheet + ConfirmationDialog Collision)
+// MARK: - Devices
+
+
+private extension Client {
+    var accountDeviceSummary: String {
+        if let n = deviceCount, let total = deviceLimit {
+            return String(localized: "\(n.formatted()) из \(total.formatted())")
+        }
+        return deviceCount?.formatted() ?? (devices.isEmpty ? "—" : devices.count.formatted())
+    }
+}
 
 private struct DevicesSheetView: View {
     @ObservedObject var client: Client
-    let deviceSummary: String
     @Environment(\.dismiss) private var dismiss
-    @State private var pendingUnlink: (id: String, name: String)?
+
+    private struct Device: Identifiable {
+        let id: String
+        let name: String
+        let osName: String
+        let seen: String
+
+        init?(_ entry: [String: String]) {
+            guard let id = entry["id"], !id.isEmpty else { return nil }
+            self.id = id
+            name = entry["name"] ?? String(localized: "Устройство")
+            osName = entry["os"] ?? ""
+            seen = String((entry["seen"] ?? "").prefix(10))
+        }
+    }
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    if client.devices.isEmpty {
+                    if client.devices.isEmpty && client.busy {
+                        ProgressView("Получаем устройства…")
+                    } else if client.devices.isEmpty {
                         EmptyStateView(
-                            "Нет активных устройств",
+                            String(localized: "Нет данных об устройствах"),
                             systemImage: "iphone.slash",
-                            description: "Подключённые устройства появятся здесь после использования подписки."
+                            description: String(localized: "Обновите список после подключения нового устройства.")
                         )
                     } else {
-                        ForEach(client.devices, id: \.self) { entry in
-                            if let id = entry["id"] {
-                                deviceRow(entry, id: id)
+                        ForEach(client.devices.compactMap(Device.init)) { device in
+                            DeviceRow(device: device, busy: client.busy) {
+                                unlink(device)
                             }
                         }
                     }
                 } header: {
-                    Text("Занято мест · \(deviceSummary)")
+                    Text("Занято мест · \(client.accountDeviceSummary)")
                 } footer: {
                     Text("Отвяжите старые устройства, если достигнут лимит подключений.")
                 }
@@ -536,27 +586,6 @@ private struct DevicesSheetView: View {
                     Button("Готово") { dismiss() }
                 }
             }
-            .confirmationDialog(
-                "Отвязать «\(pendingUnlink?.name ?? "")»?",
-                isPresented: Binding(
-                    get: { pendingUnlink != nil },
-                    set: { if !$0 { pendingUnlink = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let target = pendingUnlink {
-                    Button("Отвязать устройство", role: .destructive) {
-                        client.run {
-                            guard let jwt = Vault.token else { throw ApiError.loginRequired }
-                            try await ApiClient.shared.deleteDevice(id: target.id, token: jwt)
-                            try await client.loadDevices(jwt)
-                        }
-                    }
-                }
-                Button("Отмена", role: .cancel) {}
-            } message: {
-                Text("Устройство освободит место в лимите вашей подписки.")
-            }
             .alert(
                 "Устройства",
                 isPresented: Binding(
@@ -573,46 +602,68 @@ private struct DevicesSheetView: View {
         .presentationDragIndicator(.visible)
     }
 
-    private func deviceRow(_ entry: [String: String], id: String) -> some View {
-        let name = entry["name"] ?? "Устройство"
-        let osName = entry["os"] ?? ""
-        let seen = String((entry["seen"] ?? "").prefix(10))
-        let detail = [osName, seen].filter { !$0.isEmpty }.joined(separator: " · ")
-
-        return HStack(spacing: 12) {
-            Image(systemName: deviceSymbol(for: osName))
-                .font(.title3)
-                .foregroundStyle(Color.drugMint)
-                .frame(width: 28)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(name).font(.body)
-                if !detail.isEmpty {
-                    Text(detail).font(.caption).foregroundStyle(.secondary)
-                }
-            }
-
-            Spacer()
-
-            Button(role: .destructive) {
-                pendingUnlink = (id, name)
-            } label: {
-                Image(systemName: "trash")
-            }
-            .buttonStyle(.borderless)
-            .disabled(client.busy)
-            .accessibilityLabel("Отвязать \(name)")
+    private func unlink(_ device: Device) {
+        guard client.devices.contains(where: { $0["id"] == device.id }) else { return }
+        client.run {
+            guard let jwt = Vault.token else { throw ApiError.loginRequired }
+            try await ApiClient.shared.deleteDevice(id: device.id, token: jwt)
+            try await client.loadDevices(jwt)
         }
     }
 
-    private func deviceSymbol(for osName: String) -> String {
-        let lower = osName.lowercased()
-        if lower.contains("ios") || lower.contains("iphone") { return "iphone" }
-        if lower.contains("ipad") { return "ipad" }
-        if lower.contains("mac") { return "laptopcomputer" }
-        if lower.contains("win") || lower.contains("linux") { return "desktopcomputer" }
-        if lower.contains("android") { return "smartphone" }
-        return "display"
+    private struct DeviceRow: View {
+        let device: Device
+        let busy: Bool
+        let unlink: () -> Void
+        @State private var confirming = false
+
+        var body: some View {
+            let detail = [device.osName, device.seen].filter { !$0.isEmpty }.joined(separator: " · ")
+            HStack(spacing: 12) {
+                Image(systemName: deviceSymbol)
+                    .font(.title3)
+                    .foregroundStyle(Color.drugMint)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(device.name).font(.body)
+                    if !detail.isEmpty {
+                        Text(detail).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .privacySensitive()
+                .accessibilityElement(children: .combine)
+
+                Spacer(minLength: 0)
+
+                Button(role: .destructive) {
+                    confirming = true
+                } label: {
+                    Image(systemName: "trash")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .disabled(busy)
+                .accessibilityLabel("Отвязать \(device.name)")
+                .confirmationDialog("Отвязать «\(device.name)»?", isPresented: $confirming, titleVisibility: .visible) {
+                    Button("Отвязать устройство", role: .destructive, action: unlink)
+                    Button("Отмена", role: .cancel) {}
+                } message: {
+                    Text("Устройство освободит место в лимите вашей подписки.")
+                }
+            }
+        }
+
+        private var deviceSymbol: String {
+            let os = device.osName.lowercased()
+            if os.contains("ios") || os.contains("iphone") { return "iphone" }
+            if os.contains("ipad") { return "ipad" }
+            if os.contains("mac") { return "laptopcomputer" }
+            if os.contains("win") || os.contains("linux") { return "desktopcomputer" }
+            if os.contains("android") { return "rectangle.portrait" }
+            return "display"
+        }
     }
 }
 
@@ -623,7 +674,7 @@ private struct ImportedLocations: View {
     @State private var confirming = false
 
     private var blocked: Bool {
-        client.busy || client.vpnBusy || client.loginActive || !client.inactive || client.library.official
+        client.locationRemovalBlocked || client.library.official
     }
 
     var body: some View {
@@ -636,6 +687,7 @@ private struct ImportedLocations: View {
                         HStack {
                             Image(systemName: selected.contains(server.id) ? "checkmark.circle.fill" : "circle")
                                 .foregroundStyle(selected.contains(server.id) ? Color.drugLeaf : Color.secondary)
+                                .accessibilityHidden(true)
                             Text(server.title).foregroundStyle(.primary)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -644,53 +696,62 @@ private struct ImportedLocations: View {
                     .accessibilityAddTraits(selected.contains(server.id) ? .isSelected : [])
                 }
             } header: {
-                if let host = client.library.source?.host { Text("Обновление с " + host) }
+                if client.library.source != nil { Text("Внешняя подписка") }
             } footer: {
-                if !client.inactive {
+                if client.vpnIssue != nil {
+                    Text("Проверьте доступ к профилю VPN в настройках.")
+                } else if !client.inactive {
                     Text("Для удаления отключите VPN.")
                 } else if client.library.source != nil {
                     Text("Отдельные локации могут вернуться при обновлении. Чтобы убрать и ссылку, выберите все локации.")
                 }
             }
-            Button("Удалить выбранные (\(selected.count))", systemImage: "trash", role: .destructive) {
+            Button("Удалить выбранные (\(selected.count.formatted()))", systemImage: "trash", role: .destructive) {
                 confirming = true
             }
             .disabled(selected.isEmpty || blocked)
+            .confirmationDialog("Удалить с iPhone?", isPresented: $confirming, titleVisibility: .visible) {
+                Button("Удалить", role: .destructive) {
+                    guard !blocked, !selected.isEmpty else { return }
+                    let ids = selected
+                    if Set(client.library.servers.map(\.id)) == ids {
+                        client.run {
+                            try await client.removeAllLocations()
+                            dismiss()
+                        }
+                    } else {
+                        client.edit { lib in
+                            lib.servers.removeAll { ids.contains($0.id) }
+                            if ids.contains(lib.selected) { lib.selected = lib.servers.first?.id ?? "" }
+                        }
+                    }
+                }
+                Button("Отмена", role: .cancel) {}
+            } message: {
+                if selected.count == client.library.servers.count {
+                    Text("Все импортированные локации и ссылка будут удалены. Аккаунт сохранится.")
+                } else {
+                    Text("Будут удалены только выбранные локации. Остальные останутся на устройстве.")
+                }
+            }
         }
         .navigationTitle("Импортированные")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if !client.library.servers.isEmpty {
-                Button(selected.count == client.library.servers.count ? "Снять выбор" : "Выбрать все") {
+                Button(selected.count == client.library.servers.count ? String(localized: "Снять выбор") : String(localized: "Выбрать все")) {
                     selected = selected.count == client.library.servers.count ? [] : Set(client.library.servers.map(\.id))
                 }
             }
         }
-        .onChange(of: client.library.servers.map(\.id)) { _ in
+        .onChange(of: blocked) { if $0 { confirming = false } }
+        .onChange(of: client.library.source) { _ in
             selected.removeAll()
             confirming = false
         }
-        .confirmationDialog("Удалить с iPhone?", isPresented: $confirming, titleVisibility: .visible) {
-            Button("Удалить", role: .destructive) {
-                guard !blocked, !selected.isEmpty else { return }
-                let ids = selected
-                if Set(client.library.servers.map(\.id)) == ids {
-                    client.run {
-                        try await client.removeAllLocations()
-                        dismiss()
-                    }
-                } else {
-                    client.edit { lib in
-                        lib.servers.removeAll { ids.contains($0.id) }
-                        if ids.contains(lib.selected) { lib.selected = lib.servers.first?.id ?? "" }
-                    }
-                }
-            }
-            Button("Отмена", role: .cancel) {}
-        } message: {
-            Text(selected.count == client.library.servers.count
-                 ? "Все импортированные локации и ссылка будут удалены. Аккаунт сохранится."
-                 : "Будут удалены только выбранные локации. Остальные останутся на устройстве.")
+        .onChange(of: client.library.servers.map(\.id)) { _ in
+            selected.removeAll()
+            confirming = false
         }
     }
 }

@@ -1,4 +1,5 @@
 import AuthenticationServices
+import CryptoKit
 import Network
 @preconcurrency import NetworkExtension
 import os
@@ -6,10 +7,13 @@ import SwiftUI
 
 @MainActor final class Client: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
     @Published var library = LibraryState()
-    @Published var status = NEVPNStatus.invalid
+    @Published private(set) var status = NEVPNStatus.invalid
+    @Published private(set) var vpnLoaded = false
+    @Published private(set) var activeServerID: String?
+    @Published var vpnError: String?
     @Published var warning: String?
     @Published var busy = false
-    @Published var vpnBusy = false
+    @Published private(set) var vpnBusy = false
     @Published var memorySample: String?
     @Published private(set) var appMemorySample: String?
     @Published private(set) var journal = UserDefaults.standard.stringArray(forKey: "vpn.events") ?? []
@@ -28,6 +32,12 @@ import SwiftUI
     private var activeIPCIsWire = false
     private var xpcFailedForSession = false
     private var pollInFlight = false
+    private var diagnosticsRequested = false
+    private var diagnosticSession: TunnelDiagnosticSession?
+    @Published private var restoreTask: Task<Void, Never>?
+    private var stoppingVPN = false
+    private var configuredServerID: String?
+    private var statusWait: (untilInactive: Bool, timeout: Task<Void, Never>)?
 
     private nonisolated static func coreLastError() -> String {
         var buf = [UInt8](repeating: 0, count: 1024)
@@ -42,78 +52,102 @@ import SwiftUI
     }
 
     @Published private(set) var tunnelEvents = UserDefaults.standard.stringArray(forKey: "vpn.tunnelEvents") ?? []
-    @Published private(set) var lastCrashEvents = UserDefaults.standard.stringArray(forKey: "vpn.lastCrashEvents") ?? []
+    @Published private var lastDisconnect = UserDefaults.standard.data(forKey: "vpn.lastDisconnect").flatMap {
+        try? JSONDecoder().decode(TunnelDisconnect.self, from: $0)
+    }
+    @Published private var previousCrash = UserDefaults.standard.stringArray(forKey: "vpn.lastCrashEvents")
+
+    var lastCrashEvents: [String] {
+        guard let lastDisconnect else { return previousCrash ?? [] }
+        let stamp = lastDisconnect.endedAt.formatted(date: .numeric, time: .standard)
+        return ["[\(stamp)]"] + lastDisconnect.lines + lastDisconnect.localCoreEvents
+    }
 
     // A SwiftUI ShareLink can read this on every refresh. Never decode rule tables here.
     var geoSummary: String {
-        guard geoDate != nil else { return "Встроенные базы" }
+        guard geoDate != nil else { return String(localized: "Встроенные базы") }
         let count = UserDefaults.standard.integer(forKey: "geo.v2.lastCount")
-        return count > 0 ? "API (\(count) правил)" : "API"
+        return count > 0 ? String(localized: "API (\(count.formatted()) правил)") : "API"
     }
 
     var diagnosticsReport: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
-        let dns = UserDefaults.standard.string(forKey: "dns") ?? "1.1.1.1"
         let killSwitch = UserDefaults.standard.bool(forKey: "killSwitch")
-        let profileLine: String
-        if let s = current {
-            profileLine = "Профиль: \(s.name) · \(s.kind) · smart=\(s.isSmart ? "да" : "нет") · wire=\(s.wire ? "да" : "нет")"
-        } else {
-            profileLine = "Профиль: не выбран"
-        }
-        let geoLine = "SmartGeo: " + geoSummary + " · " + (geoDate?.formatted(date: .numeric, time: .shortened) ?? "нет проверки")
         var lines = [
             "iDrug Connections iOS \(version) (\(build)) · Xray 26.10.21 · AmneziaWG 3.1.20260814",
-            "Статус: \(label) · ОС: \(ProcessInfo.processInfo.operatingSystemVersionString)",
-            profileLine,
-            "DNS: \(dns) · KillSwitch: \(killSwitch ? "вкл" : "выкл") · \(geoLine)"
+            "\(label) · \(ProcessInfo.processInfo.operatingSystemVersionString)",
+            "KillSwitch=\(killSwitch) · verbose=\(coreLogVerbose)",
+            "SmartGeo=\(geoSummary)"
         ]
+        if let current { lines.append("Selected: smart=\(current.isSmart) wire=\(current.wire)") }
         if let appMemorySample { lines.append(appMemorySample) }
-        if let mem = memorySample {
-            lines.append("Память PacketTunnel: \(mem)")
-        } else if let last = UserDefaults.standard.string(forKey: "vpn.lastMemory") {
-            lines.append("Память PacketTunnel (последний замер): " + last)
+        if let memorySample {
+            lines.append("PacketTunnel \(memorySample)")
+        } else if let saved = UserDefaults.standard.data(forKey: "vpn.lastMemory"),
+                  let last = try? JSONDecoder().decode(TunnelMemorySnapshot.self, from: saved) {
+            lines.append("PacketTunnel (last available sample, any session) " + last.description)
         }
-        if let ch = ipcChannelName {
-            lines.append("Канал диагностики: \(ch) · Подробный лог ядра: \(coreLogVerbose ? "вкл (info)" : "выкл (warning)")")
-        }
-        lines.append("=== Журнал приложения ===")
-        if journal.isEmpty {
-            lines.append("(пусто)")
-        } else {
-            lines.append(contentsOf: journal)
-        }
-        lines.append("=== PacketTunnel & Core (UTC) ===")
-        if tunnelEvents.isEmpty {
-            lines.append("(нет данных — подключите VPN и нажмите «Обновить»)")
-        } else {
-            lines.append(contentsOf: tunnelEvents)
-        }
-        if !lastCrashEvents.isEmpty {
-            lines.append("=== Последний обрыв (сохранено до реконнекта) ===")
-            lines.append(contentsOf: lastCrashEvents)
+        if let ipcChannelName { lines.append("IPC=\(ipcChannelName)") }
+        lines.append("App (history)\n" + DiagnosticSummary(journal).description)
+        lines.append("PacketTunnel (history)\n" + DiagnosticSummary(tunnelEvents).description)
+        if let lastDisconnect {
+            lines.append("Last disconnect\n" + lastDisconnect.lines.joined(separator: "\n"))
+        } else if let previousCrash {
+            lines.append("Last disconnect (legacy)\n" + DiagnosticSummary(previousCrash).description)
         }
         return lines.joined(separator: "\n")
     }
 
     private var journalRequest = 0
+    // A concurrent journal refresh does not invalidate a valid memory sample.
+    private var journalClearRevision = 0
 
-    private func storeTunnelEvents(_ events: [String]) {
-        let trimmed = Array(events.suffix(281))
+    private func storeTunnelEvents(_ events: [String], channel: String) {
+        let defaults = UserDefaults.standard
+        let cutoff = defaults.object(forKey: "vpn.logCutoff") as? Date
+        let bounded = Array(events.suffix(281))
+        let trimmed = TunnelCheckpoint.afterClear(bounded, cutoff: cutoff)
+        if channel == "xpc", cutoff != nil, trimmed.count == bounded.count {
+            // Both the disk journal and the in-memory ring now contain only new entries.
+            defaults.removeObject(forKey: "vpn.pendingLogClear")
+            defaults.removeObject(forKey: "vpn.logCutoff")
+            defaults.removeObject(forKey: "vpn.coreLogsCleared")
+        }
+        if var incident = lastDisconnect, incident.recover(from: trimmed) {
+            saveDisconnect(incident)
+        }
+        if diagnosticSession?.token == activeIPCToken {
+            diagnosticSession?.capture(trimmed, receivedAt: Date())
+        }
         guard trimmed != tunnelEvents else { return }
         tunnelEvents = trimmed
-        UserDefaults.standard.set(trimmed, forKey: "vpn.tunnelEvents")
+        defaults.set(trimmed, forKey: "vpn.tunnelEvents")
+    }
+
+    // The local selection can change while the previous session is still up.
+    // Bind the profile to the existing per-launch nonce without storing either value in defaults.
+    private func profileFingerprint(_ id: String, nonce: String) -> Data {
+        Data(SHA256.hash(data: Data((nonce + id).utf8)))
     }
 
     private func restoreIPCFromManager() {
-        guard let saved = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration else { return }
-        if let p = (saved["ipcPort"] as? NSNumber)?.intValue, p > 0, p <= 65535,
-           let tok = saved["ipcToken"] as? String, tok.count >= 16 {
-            activeIPCPort = UInt16(p)
-            activeIPCToken = tok
-            activeIPCIsWire = (saved["wire"] as? NSNumber)?.boolValue == true
+        guard let saved = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
+              let p = (saved["ipcPort"] as? NSNumber)?.intValue, p > 0, p <= 65535,
+              let tok = saved["ipcToken"] as? String, tok.count >= 16 else {
+            activeIPCPort = 0
+            activeIPCToken = ""
+            configuredServerID = nil
+            return
         }
+        if activeIPCToken != tok || configuredServerID == nil {
+            configuredServerID = UserDefaults.standard.data(forKey: "vpn.profileFingerprint").flatMap { savedID in
+                library.servers.first { profileFingerprint($0.id, nonce: tok) == savedID }?.id
+            }
+        }
+        activeIPCPort = UInt16(p)
+        activeIPCToken = tok
+        activeIPCIsWire = (saved["wire"] as? NSNumber)?.boolValue == true
     }
 
     private func sendXPCMessage(_ payload: Data, timeoutMs: Int = 450) async -> (Data?, String) {
@@ -149,9 +183,11 @@ import SwiftUI
         let port = activeIPCPort
         let token = activeIPCToken
         let date = started
+        let sessionID = diagnosticSession?.id
         if !xpcFailedForSession {
             let (data, reason) = await sendXPCMessage(xpcPayload)
-            guard status == .connected, started == date, activeIPCToken == token else { return nil }
+            guard status == .connected, started == date,
+                  activeIPCToken == token, diagnosticSession?.id == sessionID else { return nil }
             if let data, !data.isEmpty { return (data, "xpc") }
             if !xpcFailedForSession { record("PacketTunnel · XPC · " + reason) }
             xpcFailedForSession = true
@@ -160,7 +196,8 @@ import SwiftUI
         let hosts = activeIPCIsWire ? [TunnelIPC.loopbackHost] : [TunnelIPC.loopbackHost, TunnelIPC.virtualHost]
         for host in hosts {
             let data = await TunnelIPC.request(host: host, port: port, token: token, path: httpPath)
-            guard status == .connected, started == date, activeIPCToken == token else { return nil }
+            guard status == .connected, started == date,
+                  activeIPCToken == token, diagnosticSession?.id == sessionID else { return nil }
             if let data { return (data, host == TunnelIPC.loopbackHost ? "loopback" : "tun-ipc") }
         }
         xpcFailedForSession = false
@@ -192,13 +229,25 @@ import SwiftUI
         }
     }
 
+    private var needsCoreLogClear: Bool {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: "vpn.pendingLogClear"), !defaults.bool(forKey: "vpn.coreLogsCleared") else { return false }
+        // A fresh provider already cleared its volatile ring. Keep its startup events.
+        if let cutoff = defaults.object(forKey: "vpn.logCutoff") as? Date,
+           let launch = diagnosticSession?.requestedAt, launch > cutoff {
+            return false
+        }
+        return true
+    }
+
     func refreshTunnelJournal(clear: Bool = false, retry: Bool = true) {
-        let shouldClear = clear || UserDefaults.standard.bool(forKey: "vpn.pendingLogClear")
+        let shouldClear = clear || needsCoreLogClear
         guard status == .connected else { return }
         journalRequest += 1
         let request = journalRequest
+        let sessionID = diagnosticSession?.id
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.journalRequest == request, self.diagnosticSession?.id == sessionID else { return }
             let xpc = Data([shouldClear ? 3 : 2])
             let path = shouldClear ? "/logs?clear=1" : "/logs"
             let result = await self.queryTunnel(xpcPayload: xpc, httpPath: path)
@@ -206,8 +255,8 @@ import SwiftUI
             if let (data, ch) = result,
                let events = try? JSONDecoder().decode([String].self, from: data) {
                 self.noteIPCChannel(ch)
-                if shouldClear { UserDefaults.standard.removeObject(forKey: "vpn.pendingLogClear") }
-                self.storeTunnelEvents(events)
+                if shouldClear { UserDefaults.standard.set(true, forKey: "vpn.coreLogsCleared") }
+                self.storeTunnelEvents(events, channel: ch)
                 self.lastJournalSnapshot = Date()
             } else if retry && self.status == .connected {
                 try? await Task.sleep(for: .milliseconds(450))
@@ -220,25 +269,34 @@ import SwiftUI
     }
 
     private func snapshotTunnelJournal() async {
-        guard status == .connected else { return }
+        guard status == .connected, !needsCoreLogClear else { return }
+        let request = journalRequest
         if let (data, ch) = await queryTunnel(xpcPayload: Data([2]), httpPath: "/logs"),
+           journalRequest == request,
            let events = try? JSONDecoder().decode([String].self, from: data),
            !events.isEmpty {
             noteIPCChannel(ch)
-            storeTunnelEvents(events)
+            storeTunnelEvents(events, channel: ch)
         }
     }
 
     func clearJournal() {
         journalRequest += 1
+        journalClearRevision += 1
         journal = []
+        appMemorySample = nil
+        diagnosticSession?.clear()
         memorySample = nil
         UserDefaults.standard.removeObject(forKey: "vpn.lastMemory")
         tunnelEvents = []
-        lastCrashEvents = []
+        lastDisconnect = nil
+        previousCrash = nil
         UserDefaults.standard.removeObject(forKey: "vpn.events")
         UserDefaults.standard.removeObject(forKey: "vpn.tunnelEvents")
         UserDefaults.standard.removeObject(forKey: "vpn.lastCrashEvents")
+        UserDefaults.standard.removeObject(forKey: "vpn.lastDisconnect")
+        UserDefaults.standard.set(Date(), forKey: "vpn.logCutoff")
+        UserDefaults.standard.removeObject(forKey: "vpn.coreLogsCleared")
         UserDefaults.standard.set(true, forKey: "vpn.pendingLogClear")
         if status == .connected { refreshTunnelJournal(clear: true) }
     }
@@ -266,55 +324,65 @@ import SwiftUI
         } catch {
             let reason: String
             if case ApiError.serverError(let code) = error { reason = "HTTP \(code)" }
-            else if case SubscriptionError.tooLarge = error { reason = "превышен лимит правил" }
-            else { reason = "не удалось загрузить или проверить пакет" }
-            geoFailure = "Обновление не применено · " + reason
+            else if case SubscriptionError.tooLarge = error { reason = String(localized: "превышен лимит правил") }
+            else { reason = String(localized: "не удалось загрузить или проверить пакет") }
+            geoFailure = String(localized: "Обновление не применено · \(reason)")
             record("Geo · " + reason)
         }
     }
 
-    private func preserveCrashSnapshot(reason: String) {
-        guard !tunnelEvents.isEmpty else { return }
-        let stamp = Date().formatted(date: .numeric, time: .standard)
-        let header = "[\(stamp)] \(reason)"
-        let saved = [header] + Array(tunnelEvents.suffix(90))
-        lastCrashEvents = saved
-        UserDefaults.standard.set(saved, forKey: "vpn.lastCrashEvents")
+    private func beginDiagnostics(requestedAt: Date? = nil) {
+        journalRequest += 1
+        let saved = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        let attempt = (saved?["attempt"] as? NSNumber)?.intValue
+        diagnosticSession = TunnelDiagnosticSession(token: activeIPCToken, attempt: attempt, requestedAt: requestedAt)
     }
 
-    private func readDisconnectError(droppedDuringConnect: Bool, elapsedMs: Int?) {
+    private func saveDisconnect(_ incident: TunnelDisconnect) {
+        lastDisconnect = incident
+        let defaults = UserDefaults.standard
+        defaults.set(try? JSONEncoder().encode(incident), forKey: "vpn.lastDisconnect")
+        if previousCrash != nil {
+            previousCrash = nil
+            defaults.removeObject(forKey: "vpn.lastCrashEvents")
+        }
+    }
+
+    private func finishDiagnostics(startError: Error? = nil) {
+        defer { diagnosticSession = nil }
+        guard !stoppingVPN, let session = diagnosticSession,
+              let incident = session.incident(at: Date(), errorCode: startError.map { ($0 as NSError).code }) else { return }
+        // Save before asking iOS. The reply may be nil, late, or lost on a fast reconnect.
+        // A normal stop initiated in Settings goes through .disconnecting without an error.
+        let requiresError = incident.phase == .disconnecting
+        if !requiresError { saveDisconnect(incident) }
+        switch incident.phase {
+        case .startRejected, .startUnconfirmed:
+            return
+        case .connecting, .reasserting:
+            vpnError = String(localized: "Не удалось установить соединение. Повторите попытку или выберите другой сервер.")
+        case .connected:
+            vpnError = String(localized: "Соединение прервано. Проверьте сеть и повторите попытку.")
+        case .disconnecting:
+            break
+        }
+        let request = journalRequest
         manager?.connection.fetchLastDisconnectError { [weak self] error in
+            guard let error else { return }
+            let code = (error as NSError).code
             Task { @MainActor in
-                guard let self else { return }
-                let timing = elapsedMs.map { " через \($0) мс" } ?? ""
-                guard let error else {
-                    if droppedDuringConnect {
-                        let msg = "Сброс подключения\(timing) без ошибки провайдера (возможно Jetsam / краш PacketTunnel)"
-                        self.record(msg)
-                        self.preserveCrashSnapshot(reason: msg)
-                    }
-                    return
+                guard let self, self.journalRequest == request, self.inactive else { return }
+                var updated = incident
+                updated.errorCode = code
+                self.saveDisconnect(updated)
+                self.record("Последняя ошибка iOS · code=\(code)")
+                if requiresError, self.vpnError == nil {
+                    self.vpnError = String(localized: "Соединение прервано. Проверьте сеть и повторите попытку.")
                 }
-                let ns = error as NSError
-                let cleanDesc = ns.localizedDescription
-                    .replacingOccurrences(of: "\n", with: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                var parts = ["Последняя ошибка iOS\(timing) · \(ns.domain) (\(ns.code))"]
-                if !cleanDesc.isEmpty {
-                    parts.append(cleanDesc)
-                }
-                if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
-                    let uDesc = underlying.localizedDescription
-                        .replacingOccurrences(of: "\n", with: " ")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    parts.append("cause=\(underlying.domain)(\(underlying.code)) \(uDesc)")
-                }
-                let summary = parts.joined(separator: " · ")
-                self.record(summary)
-                self.preserveCrashSnapshot(reason: summary)
             }
         }
     }
+
     let traffic = SessionTraffic()
     @Published var account = ""
     @Published var devices = [[String: String]]()
@@ -332,7 +400,7 @@ import SwiftUI
     @Published var prices = [UInt32: Int]()
     @Published var signedIn = Vault.token != nil
     @Published var started: Date?
-    @Published var vpnIssue: String?
+    @Published private(set) var vpnIssue: String?
 
     private var loginFlow: Loopback?
     private var manager: NETunnelProviderManager?
@@ -342,13 +410,57 @@ import SwiftUI
     var current: Server? { library.servers.first { $0.id == library.selected } }
     var inactive: Bool { status == .disconnected || status == .invalid }
 
-    var label: String {
+    var canToggleVPN: Bool {
+        guard vpnLoaded, restoreTask == nil, !vpnBusy, status != .disconnecting else { return false }
+        // An account request must not lock the stop or cancel action.
+        if status == .connected || status == .connecting || status == .reasserting { return true }
+        return !busy && !loginActive
+    }
+
+    var canSelectServer: Bool {
+        !locationChangesBlocked || (canToggleVPN && !busy && !loginActive && status == .connected && vpnIssue == nil)
+    }
+
+    // The simulator can import and display profiles even when NetworkExtension is unavailable.
+    private var canImportProfiles: Bool {
+        guard vpnLoaded, restoreTask == nil, inactive, !vpnBusy else { return false }
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        return vpnIssue == nil
+        #endif
+    }
+
+    var locationChangesBlocked: Bool { !canToggleVPN || !canImportProfiles }
+    var locationRemovalBlocked: Bool { locationChangesBlocked || vpnIssue != nil }
+
+    var vpnActionTitle: String {
+        if !vpnLoaded { return String(localized: "Проверка VPN…") }
+        if canImportProfiles && current == nil { return String(localized: "Добавить профиль") }
+        if vpnIssue != nil { return String(localized: "Проверить VPN") }
         switch status {
-        case .connected: "Подключено"
-        case .connecting: "Подключение…"
-        case .reasserting: "Восстановление…"
-        case .disconnecting: "Отключение…"
-        default: "Отключено"
+        case .invalid:
+            return manager == nil ? String(localized: "Подключить") : String(localized: "Восстановить профиль")
+        case .disconnected: return String(localized: "Подключить")
+        case .connecting: return String(localized: "Отменить подключение")
+        case .connected, .reasserting: return String(localized: "Отключить")
+        case .disconnecting: return String(localized: "Отключение…")
+        @unknown default: return String(localized: "Проверить VPN")
+        }
+    }
+
+    var label: String {
+        if !vpnLoaded { return String(localized: "Проверка состояния…") }
+        if vpnIssue != nil { return String(localized: "Статус VPN недоступен") }
+        switch status {
+        case .invalid:
+            return manager == nil ? String(localized: "Профиль VPN не установлен") : String(localized: "Профиль VPN недоступен")
+        case .disconnected: return String(localized: "Не подключено")
+        case .connected: return String(localized: "Подключено")
+        case .connecting: return String(localized: "Подключение…")
+        case .reasserting: return String(localized: "Восстановление связи…")
+        case .disconnecting: return String(localized: "Отключение…")
+        @unknown default: return String(localized: "Статус уточняется")
         }
     }
 
@@ -358,20 +470,20 @@ import SwiftUI
             do {
                 library = try JSONDecoder().decode(LibraryState.self, from: data)
             } catch {
-                warning = "Не удалось прочитать сохранённые профили"
+                warning = String(localized: "Не удалось прочитать сохранённые профили")
             }
         }
-        NotificationCenter.default.addObserver(self, selector: #selector(changed), name: .NEVPNStatusDidChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(changed(_:)), name: .NEVPNStatusDidChange, object: nil)
     }
 
-    @objc private nonisolated func changed() {
+    @objc private nonisolated func changed(_ notification: Notification) {
         Task { @MainActor in self.sync() }
     }
 
     private let liveStatus = LiveStatus()
 
     func updateLiveStatus(force: Bool = false) {
-        liveStatus.sync(start: status == .connected ? started : nil,
+        liveStatus.sync(start: status == .connected && vpnIssue == nil ? started : nil,
                         enabled: UserDefaults.standard.object(forKey: "liveVPN") as? Bool ?? true,
                         force: force)
     }
@@ -379,43 +491,93 @@ import SwiftUI
     func sync() {
         let prev = status
         let next = manager?.connection.status ?? .invalid
-        if prev != next {
+        let connectedAt = next == .connected ? manager?.connection.connectedDate : nil
+        // NetworkExtension may have reconnected while the app was suspended.
+        let changedSession = next == .connected && (diagnosticSession?.token != activeIPCToken
+            || diagnosticSession?.connectedAt != connectedAt)
+        if prev != next || changedSession {
             appMemorySample = nil
             memorySample = nil
-            status = next
+            if prev != next { status = next }
+            if next == .connecting || next == .reasserting || next == .connected {
+                restoreIPCFromManager()
+                if diagnosticSession?.token != activeIPCToken || prev == .disconnecting
+                    || (next == .connecting && diagnosticSession?.phase != .connecting)
+                    || (next == .connected && diagnosticSession?.connectedAt != nil
+                        && diagnosticSession?.connectedAt != connectedAt) {
+                    beginDiagnostics()
+                }
+            }
             if next == .connecting || next == .reasserting {
+                diagnosticSession?.phase = next == .connecting ? .connecting : .reasserting
                 if connectStartedAt == nil { connectStartedAt = Date() }
                 record(label)
             } else if next == .connected {
+                diagnosticSession?.phase = .connected
+                diagnosticSession?.connectedAt = connectedAt
+                if vpnError != nil { vpnError = nil }
                 let timing = connectStartedAt.map { " за \(Int(Date().timeIntervalSince($0) * 1000)) мс" } ?? ""
                 connectStartedAt = nil
                 xpcFailedForSession = false
                 ipcChannelName = nil
                 lastLoggedMemory = .distantPast
                 lastJournalSnapshot = Date()
-                restoreIPCFromManager()
                 record(label + timing)
+                let sessionID = diagnosticSession?.id
                 Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .milliseconds(250))
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                    guard self?.diagnosticSession?.id == sessionID else { return }
                     self?.refreshTunnelJournal()
                 }
-            } else if next == .disconnected {
-                let dropped = prev == .connecting || prev == .reasserting
-                let elapsed = connectStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) }
-                connectStartedAt = nil
+            } else if next == .disconnected || next == .invalid {
                 xpcFailedForSession = false
                 ipcChannelName = nil
                 record(label)
-                readDisconnectError(droppedDuringConnect: dropped, elapsedMs: elapsed)
+                if prev == .connected || prev == .connecting || prev == .reasserting || prev == .disconnecting {
+                    connectStartedAt = nil
+                    finishDiagnostics()
+                }
             } else {
+                if next == .disconnecting, prev == .connected { diagnosticSession?.phase = .disconnecting }
                 record(label)
             }
         }
-        let date = manager?.connection.connectedDate
-        if started != date { started = date }
+        let connected = next == .connected && vpnIssue == nil
+        let confirmedID = connected ? configuredServerID : nil
+        if activeServerID != confirmedID { activeServerID = confirmedID }
+        let date = connected ? connectedAt : nil
+        if started != date {
+            started = date
+            traffic.update([])
+        }
         if inactive && memorySample != nil { memorySample = nil }
         if inactive { traffic.update([]) }
+        if let statusWait, statusWait.untilInactive == inactive {
+            statusWait.timeout.cancel()
+        }
         updateLiveStatus()
+    }
+
+    // Both NetworkExtension commands return before the system changes status.
+    // Resolve from the existing observer, with one bounded recheck for a missed notification.
+    private func waitForVPNChange(untilInactive: Bool) async throws {
+        sync()
+        guard untilInactive != inactive else { return }
+        let timeout = Task<Void, Never> {
+            try? await Task.sleep(for: .seconds(4))
+        }
+        statusWait = (untilInactive, timeout)
+        await timeout.value
+        statusWait = nil
+        sync()
+        guard untilInactive == inactive else {
+            throw VPNCommandError(message: String(localized: "iOS не подтвердила смену состояния VPN. Проверьте подключение и повторите попытку."))
+        }
+    }
+
+    private func memoryText<T: BinaryInteger>(_ bytes: T) -> String {
+        let amount = (Double(bytes) / 1e6).formatted(.number.precision(.fractionLength(2)))
+        return String(localized: "\(amount) МБ")
     }
 
     private func sampleAppMemory(tunnel: UInt64? = nil) {
@@ -424,32 +586,51 @@ import SwiftUI
             appMemorySample = nil
             return
         }
-        var text = String(format: "Приложение %.2f МБ", Double(host.current) / 1e6)
+        var text = String(localized: "Приложение \(memoryText(host.current))")
         if host.peak > 0 {
-            text += String(format: " · пик %.2f МБ", Double(host.peak) / 1e6)
+            text += " · " + String(localized: "пик \(memoryText(host.peak))")
         }
         if let tunnel, tunnel > 0 {
             // Samples are adjacent in time. Summing lifetime peaks would overstate usage.
-            text += String(format: "\nСейчас вместе с VPN ≈ %.2f МБ", (Double(host.current) + Double(tunnel)) / 1e6)
+            text += "\n" + String(localized: "Сейчас вместе с VPN ≈ \(memoryText(UInt64(host.current) + tunnel))")
         }
         appMemorySample = text
     }
 
     func poll(diagnostics: Bool = false) {
         sync()
-        guard status == .connected else {
+        guard status == .connected, vpnIssue == nil else {
             if diagnostics { sampleAppMemory() }
             return
         }
-        if diagnostics { sampleAppMemory() }
-        guard !pollInFlight || diagnostics else { return }
+        if diagnostics {
+            sampleAppMemory()
+            diagnosticsRequested = true
+        }
+        guard !pollInFlight else { return }
         pollInFlight = true
+        if activeIPCPort == 0 { restoreIPCFromManager() }
         let connectionDate = started
+        let token = activeIPCToken
+        let revision = journalClearRevision
+        let sessionID = diagnosticSession?.id
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.pollInFlight = false }
-            guard let (data, ch) = await self.queryTunnel(xpcPayload: Data([1]), httpPath: "/stats"),
-                  self.status == .connected, self.started == connectionDate else { return }
+            // ReadMemStats stops the Go runtime briefly. Keep the traffic poll cheap.
+            let detailed = self.diagnosticsRequested || Date().timeIntervalSince(self.lastLoggedMemory) >= 30
+            let result = await self.queryTunnel(
+                xpcPayload: Data([detailed ? 6 : 1]), httpPath: detailed ? "/stats" : "/stats?traffic=1"
+            )
+            let includeDiagnostics = self.diagnosticsRequested
+            self.pollInFlight = false
+            self.diagnosticsRequested = false
+            guard self.status == .connected, self.started == connectionDate,
+                  self.activeIPCToken == token, self.diagnosticSession?.id == sessionID else { return }
+            if includeDiagnostics && !detailed {
+                // A manual request arrived while a traffic-only query was in flight.
+                self.poll(diagnostics: true)
+            }
+            guard let (data, ch) = result else { return }
             self.noteIPCChannel(ch)
 
             var sent: UInt64 = 0
@@ -459,7 +640,8 @@ import SwiftUI
             var systemPeak: UInt64 = 0
             var extraGo = ""
 
-            if let stats = try? JSONDecoder().decode(TunnelIPC.Stats.self, from: data) {
+            let decoded = try? JSONDecoder().decode(TunnelIPC.Stats.self, from: data)
+            if let stats = decoded {
                 sent = stats.sent
                 received = stats.received
                 currentMem = stats.mem
@@ -470,7 +652,8 @@ import SwiftUI
                     if let tcp = stats.tcp, let udp = stats.udp {
                         flows = " · tcp=\(tcp) udp=\(udp)"
                     }
-                    extraGo = String(format: " · Go %.1f МБ (%d горутин%@)", Double(stats.heap) / 1_048_576, stats.goroutines, flows)
+                    if let dw = stats.dw { flows += " dw=\(dw)" }
+                    extraGo = " · Go \(self.memoryText(stats.heap)) (goroutines=\(stats.goroutines)\(flows))"
                 }
             } else if let values = try? JSONDecoder().decode([UInt64].self, from: data), values.count >= 2 {
                 sent = values[0]
@@ -486,15 +669,23 @@ import SwiftUI
 
             self.traffic.update([sent, received])
 
-            if currentMem > 0, diagnostics || Date().timeIntervalSince(self.lastLoggedMemory) >= 30 {
+            if currentMem > 0, detailed, revision == self.journalClearRevision {
                 self.lastLoggedMemory = Date()
                 let peak = max(highMem, currentMem)
-                let peakLabel = systemPeak > 0 ? "пик процесса" : "пик замеров"
-                let measured = String(format: "%.2f МБ · %@ %.2f МБ%@", Double(currentMem)/1e6, peakLabel, Double(peak)/1e6, extraGo)
-                let budget = peak >= 40_000_000 ? " · предел 40 МБ достигнут" : ""
-                UserDefaults.standard.set(measured + budget, forKey: "vpn.lastMemory")
+                let peakLabel = systemPeak > 0 ? String(localized: "пик процесса") : String(localized: "пик замеров")
+                let measured = "\(self.memoryText(currentMem)) · \(peakLabel) \(self.memoryText(peak))\(extraGo)"
+                let budget = peak >= 40_000_000 ? " · " + String(localized: "предел 40 МБ достигнут") : ""
+                var sample = TunnelMemorySnapshot(
+                    currentBytes: currentMem, peakBytes: peak, systemPeak: systemPeak > 0,
+                    heapBytes: decoded?.heap, goroutines: decoded?.goroutines, tcp: decoded?.tcp, udp: decoded?.udp
+                )
+                sample.dw = decoded?.dw
+                self.diagnosticSession?.memory = sample
+                if let saved = try? JSONEncoder().encode(sample) {
+                    UserDefaults.standard.set(saved, forKey: "vpn.lastMemory")
+                }
                 self.record("VPN \(measured)\(budget) · peakBytes=\(peak)")
-                if diagnostics {
+                if includeDiagnostics {
                     self.sampleAppMemory(tunnel: currentMem)
                     self.memorySample = measured + budget
                 }
@@ -503,16 +694,44 @@ import SwiftUI
             // Periodically snapshot tunnel logs into UserDefaults so pre-crash core logs survive unexpected drops.
             if Date().timeIntervalSince(self.lastJournalSnapshot) >= 30 {
                 self.lastJournalSnapshot = Date()
-                let request = self.journalRequest
-                if let (logData, _) = await self.queryTunnel(xpcPayload: Data([2]), httpPath: "/logs"),
-                   self.journalRequest == request,
-                   let events = try? JSONDecoder().decode([String].self, from: logData),
-                   !events.isEmpty {
-                    self.storeTunnelEvents(events)
-                }
+                await self.snapshotTunnelJournal()
             }
         }
     }
+
+    private func userMessage(_ error: Error) -> String {
+        switch error {
+        case let api as ApiError:
+            switch api {
+            case .networkError(let message):
+                if message.hasPrefix("Google ·") || message.hasPrefix("Firebase ·") {
+                    return String(localized: "Не удалось войти через Google. Проверьте подключение и повторите вход.")
+                }
+                // HWID and subscription guidance are local strings, unrelated to the raw HTTP response.
+                if SubscriptionIdentity.messages.contains(message) || Self.localMessages.contains(message) {
+                    return message
+                }
+                return String(localized: "Не удалось выполнить запрос. Проверьте подключение и повторите попытку.")
+            case .serverError(let code):
+                return String(localized: "Сервер вернул ошибку HTTP \(code.formatted(.number.grouping(.never))).")
+            default:
+                return NSLocalizedString(api.localizedDescription, comment: "Account or request error")
+            }
+        case let subscription as SubscriptionError:
+            return NSLocalizedString(subscription.localizedDescription, comment: "Subscription error")
+        default:
+            return String(localized: "Не удалось выполнить операцию. Повторите попытку.")
+        }
+    }
+
+    private static let localMessages: Set<String> = [
+        String(localized: "Сначала проверьте состояние VPN и отключитесь."),
+        String(localized: "iOS не удалила профиль VPN. Проверьте настройки и повторите попытку."),
+        String(localized: "В аккаунте нет доступной ссылки подписки."),
+        String(localized: "Для обновления подписки отключите VPN."),
+        String(localized: "Подписка закончилась. Продлите её в профиле и обновите подписку. Сохранённые локации не изменены."),
+        String(localized: "Дождитесь завершения операции VPN.")
+    ]
 
     func run(_ action: @escaping @MainActor () async throws -> Void) {
         guard !busy, !loginActive else { return }
@@ -521,60 +740,120 @@ import SwiftUI
             defer { busy = false }
             do { try await action() }
             catch is CancellationError { return }
-            catch let e as ApiError { warning = e.localizedDescription }
-            catch let e as SubscriptionError { warning = e.localizedDescription }
-            catch { warning = "Операция не выполнена · \((error as NSError).code)" }
+            catch { warning = userMessage(error) }
         }
     }
 
+    private struct VPNCommandError: Error {
+        let message: String
+    }
+
     func runVPN(_ action: @escaping @MainActor () async throws -> Void) {
-        guard !vpnBusy else { return }
+        guard canToggleVPN else { return }
+        let expected = status
+        let expectedStart = started
+        vpnError = nil
         vpnBusy = true
         Task {
-            defer { vpnBusy = false }
+            defer {
+                sync()
+                vpnBusy = false
+            }
+            guard status == expected, started == expectedStart else { return }
             do { try await action() }
             catch is CancellationError { return }
-            catch let e as ApiError {
-                record("Ошибка VPN: \(e.localizedDescription)")
-                warning = e.localizedDescription
+            catch let error as VPNCommandError {
+                vpnError = error.message
+                record("Ошибка VPN: \(error.message)")
             }
-            catch let e as SubscriptionError {
-                record("Ошибка профиля: \(e.localizedDescription)")
-                warning = e.localizedDescription
+            catch let error as SubscriptionError {
+                vpnError = String(localized: "Не удалось подготовить профиль. Обновите подписку или выберите другой сервер.")
+                record("Ошибка профиля: \(error.localizedDescription)")
             }
             catch {
                 let e = error as NSError
                 let desc = e.localizedDescription.replacingOccurrences(of: "\n", with: " ")
                 record("Ошибка VPN · \(e.domain) (\(e.code)): \(desc)")
-                warning = "Ошибка VPN · \(e.domain) · \(e.code)"
+                vpnError = String(localized: "Команда VPN не выполнена. Проверьте профиль и разрешение VPN в настройках iOS.")
             }
         }
     }
 
     func restoreVPN() async {
-        do { try await load() }
-        catch {
-            #if targetEnvironment(simulator)
-            vpnIssue = "Для системного VPN нужен физический iPhone."
-            #else
-            vpnIssue = "Нет доступа к конфигурации VPN. Проверьте разрешения приложения и Packet Tunnel в профилях подписи."
-            #endif
+        if let restoreTask {
+            await restoreTask.value
+            return
         }
+        guard !vpnBusy else {
+            sync()
+            return
+        }
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.reloadVPN()
+            self.restoreTask = nil
+        }
+        restoreTask = task
+        await task.value
     }
 
-    func load() async throws {
-        vpnIssue = nil
-        manager = try await NETunnelProviderManager.loadAllFromPreferences().first {
-            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == provider
+    private func reloadVPN() async {
+        let firstRestore = !vpnLoaded
+        do {
+            manager = try await NETunnelProviderManager.loadAllFromPreferences().first {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == provider
+            }
+            if vpnIssue != nil { vpnIssue = nil }
+            restoreIPCFromManager()
         }
-        restoreIPCFromManager()
+        catch {
+            #if targetEnvironment(simulator)
+            vpnIssue = String(localized: "Для системного VPN нужен физический iPhone.")
+            #else
+            vpnIssue = String(localized: "Нет доступа к конфигурации VPN. Проверьте разрешения приложения и Packet Tunnel в профилях подписи.")
+            #endif
+        }
+        if !vpnLoaded { vpnLoaded = true }
         sync()
-        updateLiveStatus(force: true)
+        if firstRestore, vpnIssue == nil, status == .disconnected,
+           !UserDefaults.standard.bool(forKey: "vpn.pendingLogClear") {
+            // Both processes may have exited. A system error cannot identify which
+            // launch ended, so never attach cached memory or logs to this code.
+            let request = journalRequest
+            manager?.connection.fetchLastDisconnectError { [weak self] error in
+                guard let error else { return }
+                let code = (error as NSError).code
+                Task { @MainActor in
+                    guard let self, self.journalRequest == request, self.inactive else { return }
+                    let message = "Последняя ошибка iOS · сеанс неизвестен · code=\(code)"
+                    if self.journal.last?.hasSuffix(message) != true { self.record(message) }
+                }
+            }
+        }
+        if !vpnBusy { updateLiveStatus(force: true) }
     }
 
     private func startSelected(dns: String, killSwitch: Bool) async throws {
-        guard let current, IPv4Address(dns) != nil || IPv6Address(dns) != nil else {
-            throw ApiError.invalidInput
+        // Release the compressed profile and compilation temporaries before waiting for iOS.
+        try await submitStart(dns: dns, killSwitch: killSwitch)
+        do {
+            try await waitForVPNChange(untilInactive: false)
+        } catch {
+            if inactive, diagnosticSession?.phase == .connecting {
+                diagnosticSession?.phase = .startUnconfirmed
+                finishDiagnostics()
+                connectStartedAt = nil
+            }
+            throw error
+        }
+    }
+
+    private func submitStart(dns: String, killSwitch: Bool) async throws {
+        guard let current else {
+            throw VPNCommandError(message: String(localized: "Сначала выберите сервер."))
+        }
+        guard IPv4Address(dns) != nil || IPv6Address(dns) != nil else {
+            throw VPNCommandError(message: String(localized: "Проверьте адрес DNS во вкладке «Маршруты»."))
         }
         let archive = library.resourceArchive
         let routing = SitePolicy.preferences
@@ -666,7 +945,8 @@ import SwiftUI
         } else {
             record("Direct · \(stats)")
         }
-        guard current.id == library.selected else { throw ApiError.invalidInput }
+        sync()
+        guard inactive, current.id == library.selected else { return }
 
         let snapshot = current.isSmart ? SmartSnapshot.identifier(prepared) : nil
         let m = manager ?? NETunnelProviderManager()
@@ -688,11 +968,6 @@ import SwiftUI
         p.providerConfiguration?["ipcPort"] = ipcPort
         p.providerConfiguration?["ipcToken"] = ipcToken
         p.providerConfiguration?["coreLogVerbose"] = coreLogVerbose
-        activeIPCPort = UInt16(ipcPort)
-        activeIPCToken = ipcToken
-        activeIPCIsWire = current.wire
-        xpcFailedForSession = false
-        ipcChannelName = nil
         m.protocolConfiguration = p
         m.localizedDescription = "iDrug Connections"
         m.isEnabled = true
@@ -705,14 +980,25 @@ import SwiftUI
         guard let saved = (m.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
               (saved["smartLzfseSHA256"] as? Data) == snapshot,
               snapshot != nil || (saved["profileLzfse"] as? Data) == prepared else {
-            throw ApiError.networkError("iOS не сохранила выбранный профиль VPN.")
+            throw VPNCommandError(message: String(localized: "iOS не сохранила выбранный профиль VPN."))
         }
         guard current.id == library.selected else { throw ApiError.invalidInput }
         manager = m
+        if (saved["ipcToken"] as? String) == ipcToken {
+            UserDefaults.standard.set(profileFingerprint(current.id, nonce: ipcToken), forKey: "vpn.profileFingerprint")
+            configuredServerID = current.id
+            activeIPCToken = ipcToken
+        }
+        restoreIPCFromManager()
+        xpcFailedForSession = false
+        ipcChannelName = nil
+        sync()
+        guard inactive else { return }
 
         // Only the identifier persists in system preferences. PacketTunnel owns its cached profile.
         record("Запуск PacketTunnel #\(attempt)")
         connectStartedAt = Date()
+        beginDiagnostics(requestedAt: connectStartedAt)
         do {
             if snapshot != nil {
                 guard let session = m.connection as? NETunnelProviderSession else { throw ApiError.invalidInput }
@@ -721,58 +1007,98 @@ import SwiftUI
                 try m.connection.startVPNTunnel()
             }
         } catch {
+            diagnosticSession?.phase = .startRejected
+            finishDiagnostics(startError: error)
             connectStartedAt = nil
             throw error
         }
-        sync()
     }
 
-    private func stopActiveTunnel() async {
+    private func stopActiveTunnel() async throws {
+        guard let m = manager else { return }
+        let start = m.connection.connectedDate
+        func checkSession() throws {
+            guard manager === m, start == nil || start == m.connection.connectedDate || m.connection.status == .disconnected else {
+                throw VPNCommandError(message: String(localized: "Сеанс VPN изменился. Проверьте подключение и повторите попытку."))
+            }
+        }
         await snapshotTunnelJournal()
-        if let m = manager, m.isOnDemandEnabled {
+        try checkSession()
+        if m.isOnDemandEnabled {
             m.isOnDemandEnabled = false
             m.onDemandRules = nil
             try? await m.saveToPreferences()
         }
-        manager?.connection.stopVPNTunnel()
+        try checkSession()
+        diagnosticSession?.stopRequested = true
+        m.connection.stopVPNTunnel()
     }
 
-    private func purgeSystemVPNProfile() async {
-        await stopActiveTunnel()
-        if let m = manager {
-            try? await m.removeFromPreferences()
-            manager = nil
+    private func purgeSystemVPNProfile(disconnectIfNeeded: Bool) async throws {
+        vpnBusy = true
+        defer { vpnBusy = false }
+        await reloadVPN()
+        guard vpnIssue == nil, inactive || disconnectIfNeeded else {
+            throw ApiError.networkError(String(localized: "Сначала проверьте состояние VPN и отключитесь."))
         }
+        if let m = manager {
+            if !inactive { try await stopActiveTunnel() }
+            do {
+                try await m.removeFromPreferences()
+                manager = nil
+            } catch {
+                await reloadVPN()
+                throw ApiError.networkError(String(localized: "iOS не удалила профиль VPN. Проверьте настройки и повторите попытку."))
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: "vpn.profileFingerprint")
+        restoreIPCFromManager()
         sync()
     }
 
     func toggle(dns: String, killSwitch: Bool = false) async throws {
-        await restoreVPN()
-        if let vpnIssue { throw ApiError.networkError(vpnIssue) }
-        if !inactive {
-            await stopActiveTunnel()
-            sync()
-            return
+        // A foreground status change must never invert the action the user requested.
+        let expected = status
+        let expectedStart = started
+        let retry = vpnIssue != nil
+        await reloadVPN()
+        guard !retry, vpnIssue == nil, expected == status, expectedStart == started else { return }
+        switch expected {
+        case .invalid, .disconnected:
+            try await startSelected(dns: dns, killSwitch: killSwitch)
+        case .connecting, .connected, .reasserting:
+            try await disconnect()
+        case .disconnecting: return
+        @unknown default: return
         }
-        try await startSelected(dns: dns, killSwitch: killSwitch)
+    }
+
+    private func disconnect() async throws {
+        stoppingVPN = true
+        defer { stoppingVPN = false }
+        try await stopActiveTunnel()
+        do {
+            try await waitForVPNChange(untilInactive: true)
+        } catch {
+            // An unconfirmed stop must not suppress a later unrelated drop.
+            if status != .disconnecting { diagnosticSession?.stopRequested = false }
+            throw error
+        }
     }
 
     func selectServer(_ id: String, dns: String, killSwitch: Bool = false) {
-        guard !vpnBusy, library.selected != id, library.servers.contains(where: { $0.id == id }) else { return }
-        edit { $0.selected = id }
-        guard library.selected == id, !inactive else { return }
+        guard canSelectServer, library.servers.contains(where: { $0.id == id }) else { return }
+        let retrySwitch = activeServerID != nil && activeServerID != id
+        guard library.selected != id || retrySwitch else { return }
+        let expectedStart = started
+        if library.selected != id { edit { $0.selected = id } }
+        vpnError = nil
+        guard library.selected == id, activeServerID != id, !inactive else { return }
         runVPN {
-            await self.restoreVPN()
-            if let issue = self.vpnIssue { throw ApiError.networkError(issue) }
-            await self.stopActiveTunnel()
-            for _ in 0..<40 {
-                self.sync()
-                if self.inactive { break }
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            guard self.inactive else {
-                throw ApiError.networkError("Не удалось завершить предыдущую сессию VPN. Нажмите «Подключить».")
-            }
+            await self.reloadVPN()
+            guard self.vpnIssue == nil, self.status == .connected, self.started == expectedStart else { return }
+            try await self.disconnect()
+            guard self.inactive, self.library.selected == id else { return }
             try await self.startSelected(dns: dns, killSwitch: killSwitch)
         }
     }
@@ -787,33 +1113,37 @@ import SwiftUI
         var next = library
         change(&next)
         do { try commit(next) }
-        catch { warning = "Не удалось сохранить профили на устройстве" }
+        catch { warning = String(localized: "Не удалось сохранить профили на устройстве") }
     }
 
     func removeAllLocations() async throws {
-        guard inactive else { throw ApiError.networkError("Сначала отключите VPN.") }
+        guard inactive, vpnLoaded, restoreTask == nil, !vpnBusy, vpnIssue == nil else {
+            throw ApiError.networkError(String(localized: "Сначала проверьте состояние VPN и отключитесь."))
+        }
+        try await purgeSystemVPNProfile(disconnectIfNeeded: false)
         var empty = LibraryState()
         empty.removedLocally = true
         try commit(empty)
         UserDefaults.standard.removeObject(forKey: "lastRefresh")
         traffic.update([])
         started = nil
-        await purgeSystemVPNProfile()
     }
 
     func restoreSubscription() async throws {
         guard let jwt = Vault.token, inactive, library.servers.isEmpty else { throw ApiError.invalidInput }
         try await refresh(jwt, restore: true)
         if library.servers.isEmpty {
-            throw ApiError.networkError("В аккаунте нет доступной ссылки подписки.")
+            throw ApiError.networkError(String(localized: "В аккаунте нет доступной ссылки подписки."))
         }
     }
 
     func install(_ raw: String, official: Bool = false, partnerHWID: Bool = false) async throws {
-        guard inactive, !vpnBusy else { throw ApiError.networkError("Для обновления подписки отключите VPN.") }
+        await restoreTask?.value
+        try Task.checkCancellation()
+        guard canImportProfiles else { throw ApiError.networkError(String(localized: "Для обновления подписки отключите VPN.")) }
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw SubscriptionError.invalid }
-        let url = text.lowercased().hasPrefix("https://") ? URL(string: text) : nil
+        let url = text.prefix(8).lowercased() == "https://" ? URL(string: text) : nil
         let data: Data
         var usage: Usage?
         if let url {
@@ -828,9 +1158,11 @@ import SwiftUI
         }
         guard !servers.isEmpty else { throw SubscriptionError.invalid }
         if servers.isExpiryNotice {
-            throw ApiError.networkError("Подписка закончилась. Продлите её в профиле и обновите подписку. Сохранённые локации не изменены.")
+            throw ApiError.networkError(String(localized: "Подписка закончилась. Продлите её в профиле и обновите подписку. Сохранённые локации не изменены."))
         }
-        guard inactive, !vpnBusy else { throw ApiError.stale }
+        await restoreTask?.value
+        try Task.checkCancellation()
+        guard canImportProfiles else { throw ApiError.stale }
         var next = library
         next.removedLocally = nil
         let refreshSameSource = (official && next.official) || (url != nil && next.source == url)
@@ -869,7 +1201,7 @@ import SwiftUI
         try commit(next)
         UserDefaults.standard.set(Date(), forKey: "lastRefresh")
         if rejected > 0 {
-            warning = "Пропущено неподдерживаемых профилей · \(rejected)"
+            warning = String(localized: "Пропущено неподдерживаемых профилей · \(rejected.formatted())")
         }
     }
 
@@ -886,7 +1218,7 @@ import SwiftUI
             guard let self else { return }
             self.cancelLogin()
             guard let jwt else {
-                self.warning = "Время входа истекло или возврат отменён. Повторите вход."
+                self.warning = String(localized: "Время входа истекло или возврат отменён. Повторите вход.")
                 return
             }
             self.run { try await self.refresh(jwt) }
@@ -905,7 +1237,7 @@ import SwiftUI
                         if self.loginActive {
                             self.cancelLogin()
                             if callback != nil {
-                                self.warning = "Не удалось подтвердить возврат от iDrug."
+                                self.warning = String(localized: "Не удалось подтвердить возврат от iDrug.")
                             }
                         }
                     }
@@ -920,7 +1252,7 @@ import SwiftUI
             }
         } catch {
             cancelLogin()
-            warning = "Не удалось подготовить вход в приложение."
+            warning = String(localized: "Не удалось подготовить вход в приложение.")
         }
     }
 
@@ -938,7 +1270,7 @@ import SwiftUI
     func autoRefresh() {
         let prefs = UserDefaults.standard
         let now = Date()
-        guard !busy, !loginActive, !vpnBusy, inactive, library.source != nil,
+        guard !locationChangesBlocked, library.source != nil,
               prefs.object(forKey: "autoUpdate") as? Bool ?? true,
               !(ProcessInfo.processInfo.isLowPowerModeEnabled && (prefs.object(forKey: "deferLow") as? Bool ?? true)),
               now.timeIntervalSince(lastAutoRefreshAttempt) >= 300,
@@ -956,12 +1288,12 @@ import SwiftUI
     }
 
     func pullToRefresh() async {
-        guard inactive, !busy, !vpnBusy, !loginActive, library.source != nil else { return }
+        guard !locationChangesBlocked, library.source != nil else { return }
         busy = true
         defer { busy = false }
         do { try await reload() }
         catch is CancellationError { return }
-        catch { warning = error.localizedDescription }
+        catch { warning = userMessage(error) }
     }
 
     func reload() async throws {
@@ -1028,8 +1360,10 @@ import SwiftUI
         catch is CancellationError { throw CancellationError() }
         catch { partialError = error }
 
+        await restoreTask?.value
+        try Task.checkCancellation()
         let shouldUpdate = UserDefaults.standard.object(forKey: "autoUpdate") as? Bool ?? true
-        if inactive, !vpnBusy,
+        if canImportProfiles,
            Vault.token == activeJWT,
            (restore || (library.removedLocally != true && (library.servers.isEmpty || shouldUpdate))),
            let link = subscription?["subscription_url"] as? String,
@@ -1058,6 +1392,7 @@ import SwiftUI
 
     private func clearSessionState(removeOfficialProfiles: Bool) {
         if removeOfficialProfiles && library.official {
+            diagnosticSession?.stopRequested = true
             manager?.connection.stopVPNTunnel()
             try? commit(LibraryState())
         }
@@ -1080,7 +1415,10 @@ import SwiftUI
 
     func logout() async throws {
         if library.official {
-            await purgeSystemVPNProfile()
+            guard vpnLoaded, restoreTask == nil, !vpnBusy, vpnIssue == nil else {
+                throw ApiError.networkError(String(localized: "Дождитесь завершения операции VPN."))
+            }
+            try await purgeSystemVPNProfile(disconnectIfNeeded: true)
             try commit(LibraryState())
         }
         try Vault.save("jwt", nil)

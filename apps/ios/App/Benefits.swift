@@ -18,18 +18,18 @@ struct Benefits: View {
         let earned: Int?
     }
 
-    @State private var loading = false
+    @State private var loading = true
+    @State private var refreshID = 0
+    @State private var referralsUnavailable = false
     @State private var loadError: String?
     @State private var familyAvailable = true
     @State private var members = [FamilyMember]()
     @State private var canInvite = false
     @State private var isOwner = false
     @State private var invitation: URL?
-    @State private var inviteCopied = false
 
     @State private var referral: URL?
-    @State private var referralCopied = false
-    @State private var referralCount = 0
+    @State private var referralCount: Int?
     @State private var paidCount = 0
     @State private var balanceRub: Int?
     @State private var totalEarnedRub: Int?
@@ -38,59 +38,69 @@ struct Benefits: View {
     @State private var friends = [InvitedFriend]()
 
     @State private var confirmLeave = false
-    @State private var removingMember: FamilyMember?
 
-    private func update() {
-        guard let token = Vault.token else { return }
+    private func update() async {
         loading = true
         loadError = nil
-        Task {
-            defer { loading = false }
-            do {
-                let family = try await ApiClient.shared.getFamily(token: token)
-                guard Vault.token == token else { return }
-                familyAvailable = (family["available"] as? Bool) ?? true
-                canInvite = family["can_invite"] as? Bool == true
-                isOwner = family["is_owner"] as? Bool == true
-                members = (family["members"] as? [[String: Any]] ?? []).compactMap { row in
-                    let id = row["id"].map { String(describing: $0) }
-                        ?? row["user_id"].map { String(describing: $0) }
-                        ?? ""
-                    guard !id.isEmpty else { return nil }
-                    let name = (row["name"] as? String) ?? (row["username"] as? String) ?? "Участник"
-                    let role = (row["role"] as? String) ?? ""
-                    let isMe = row["is_me"] as? Bool == true
-                    return FamilyMember(id: id, name: name, role: role, isMe: isMe)
-                }
-            } catch {
-                familyAvailable = false
-                loadError = "Не удалось загрузить семейный доступ."
+        guard let token = Vault.token else {
+            loading = false
+            referralsUnavailable = true
+            familyAvailable = false
+            loadError = String(localized: "Войдите в аккаунт повторно.")
+            return
+        }
+        defer { if !Task.isCancelled { loading = false } }
+        do {
+            let family = try await ApiClient.shared.getFamily(token: token)
+            guard !Task.isCancelled, Vault.token == token else { return }
+            familyAvailable = (family["available"] as? Bool) ?? true
+            canInvite = family["can_invite"] as? Bool == true
+            if !canInvite { invitation = nil }
+            isOwner = family["is_owner"] as? Bool == true
+            members = (family["members"] as? [[String: Any]] ?? []).compactMap { row in
+                let id = row["id"].map { String(describing: $0) }
+                    ?? row["user_id"].map { String(describing: $0) }
+                    ?? ""
+                guard !id.isEmpty else { return nil }
+                let name = (row["name"] as? String) ?? (row["username"] as? String) ?? String(localized: "Участник")
+                let role = (row["role"] as? String) ?? ""
+                let isMe = row["is_me"] as? Bool == true
+                return FamilyMember(id: id, name: name, role: role, isMe: isMe)
             }
+        } catch {
+            guard !Task.isCancelled, Vault.token == token else { return }
+            familyAvailable = false
+            canInvite = false
+            loadError = String(localized: "Не удалось загрузить семейный доступ.")
+        }
 
-            if let referrals = try? await ApiClient.shared.getReferrals(token: token), Vault.token == token {
-                referralCount = (referrals["referrals_count"] as? NSNumber)?.intValue ?? 0
-                paidCount = (referrals["paid_referrals_count"] as? NSNumber)?.intValue
-                    ?? (referrals["paid_count"] as? NSNumber)?.intValue ?? 0
-                balanceRub = (referrals["balance_rub"] as? NSNumber)?.intValue
-                    ?? (referrals["balance"] as? NSNumber)?.intValue
-                totalEarnedRub = (referrals["total_earned_rub"] as? NSNumber)?.intValue
-                    ?? (referrals["earned_rub"] as? NSNumber)?.intValue
-                commissionPercent = (referrals["commission_percent"] as? NSNumber)?.intValue
-                    ?? (referrals["percent"] as? NSNumber)?.intValue
-                tierName = (referrals["tier_name"] as? String) ?? (referrals["tier"] as? String)
-                referral = secureLink(referrals["url"])
-                let rawFriends = (referrals["referrals"] as? [[String: Any]])
-                    ?? (referrals["friends"] as? [[String: Any]])
-                    ?? []
-                friends = rawFriends.enumerated().map { idx, row in
-                    InvitedFriend(
-                        id: row["id"].map { String(describing: $0) } ?? "\(idx)",
-                        name: (row["name"] as? String) ?? (row["username"] as? String) ?? "Друг #\(idx + 1)",
-                        status: (row["status"] as? String) ?? "",
-                        earned: (row["earned_rub"] as? NSNumber)?.intValue
-                    )
-                }
+        if let referrals = try? await ApiClient.shared.getReferrals(token: token), Vault.token == token {
+            guard !Task.isCancelled else { return }
+            referralsUnavailable = false
+            referralCount = (referrals["referrals_count"] as? NSNumber)?.intValue
+            paidCount = (referrals["paid_referrals_count"] as? NSNumber)?.intValue
+                ?? (referrals["paid_count"] as? NSNumber)?.intValue ?? 0
+            balanceRub = (referrals["balance_rub"] as? NSNumber)?.intValue
+                ?? (referrals["balance"] as? NSNumber)?.intValue
+            totalEarnedRub = (referrals["total_earned_rub"] as? NSNumber)?.intValue
+                ?? (referrals["earned_rub"] as? NSNumber)?.intValue
+            commissionPercent = (referrals["commission_percent"] as? NSNumber)?.intValue
+                ?? (referrals["percent"] as? NSNumber)?.intValue
+            tierName = (referrals["tier_name"] as? String) ?? (referrals["tier"] as? String)
+            referral = secureLink(referrals["url"])
+            let rawFriends = (referrals["referrals"] as? [[String: Any]])
+                ?? (referrals["friends"] as? [[String: Any]])
+                ?? []
+            friends = rawFriends.enumerated().map { idx, row in
+                InvitedFriend(
+                    id: row["id"].map { String(describing: $0) } ?? "\(idx)",
+                    name: (row["name"] as? String) ?? (row["username"] as? String) ?? String(localized: "Друг #\((idx + 1).formatted())"),
+                    status: (row["status"] as? String) ?? "",
+                    earned: (row["earned_rub"] as? NSNumber)?.intValue
+                )
             }
+        } else if !Task.isCancelled, Vault.token == token {
+            referralsUnavailable = true
         }
     }
 
@@ -104,8 +114,12 @@ struct Benefits: View {
 
     var body: some View {
         List {
-            // MARK: - Referrals Dashboard (1:1 Android ReferralsSheet)
             Section {
+                if referralsUnavailable {
+                    Label("Не удалось обновить данные о приглашениях.", systemImage: "exclamationmark.triangle")
+                    Button("Повторить") { refreshID += 1 }
+                        .disabled(loading)
+                }
                 if let balanceRub {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
@@ -117,11 +131,12 @@ struct Benefits: View {
                                 ContentBadgePill(tierName, symbol: "star.fill", tone: .accent)
                             }
                         }
-                        Text("\(balanceRub) ₽")
+                        Text("\(balanceRub.formatted()) ₽")
                             .font(.system(.largeTitle, design: .rounded).weight(.bold).monospacedDigit())
                             .foregroundStyle(Color.drugLeaf)
                         if let commissionPercent, commissionPercent > 0 {
-                            Text("Ваша комиссия: \(commissionPercent)% с оплат приглашённых друзей.")
+                            let rate = (Double(commissionPercent) / 100).formatted(.percent)
+                            Text("Ваша комиссия — \(rate) от платежей приглашённых друзей.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -129,37 +144,20 @@ struct Benefits: View {
                     .padding(.vertical, 4)
                 }
 
-                LabeledContent("Приглашено друзей", value: "\(referralCount)")
+                if let referralCount {
+                    LabeledContent("Приглашено друзей", value: referralCount.formatted())
+                } else if loading {
+                    ProgressView("Получаем данные…")
+                }
                 if paidCount > 0 {
-                    LabeledContent("Оплатили подписку", value: "\(paidCount)")
+                    LabeledContent("Оплатили подписку", value: paidCount.formatted())
                 }
                 if let totalEarnedRub, totalEarnedRub > 0 {
-                    LabeledContent("Всего заработано", value: "\(totalEarnedRub) ₽")
+                    LabeledContent("Всего заработано", value: "\(totalEarnedRub.formatted()) ₽")
                 }
 
                 if let referral {
-                    HStack {
-                        Text(referral.absoluteString)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .textSelection(.enabled)
-                        Spacer()
-                        Button {
-                            UIPasteboard.general.string = referral.absoluteString
-                            referralCopied = true
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .seconds(2))
-                                referralCopied = false
-                            }
-                        } label: {
-                            Image(systemName: referralCopied ? "checkmark.circle.fill" : "doc.on.doc")
-                                .foregroundStyle(referralCopied ? Color.drugLime : Color.drugLeaf)
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("Скопировать реферальную ссылку")
-                    }
-
+                    CopyLinkButton(url: referral, title: "Скопировать реферальную ссылку")
                     ShareLink(item: referral) {
                         Label("Поделиться приглашением", systemImage: "gift.fill")
                     }
@@ -180,79 +178,45 @@ struct Benefits: View {
                             }
                             Spacer()
                             if let earned = friend.earned, earned > 0 {
-                                ContentBadgePill("+\(earned) ₽", tone: .success)
+                                ContentBadgePill("+\(earned.formatted()) ₽", tone: .success)
                             }
                         }
                     }
                 }
             }
 
-            // MARK: - Family Access (1:1 Android FamilySheet — Wires removeFamily & leaveFamily)
-            Section {
-                if !familyAvailable {
-                    Text(loadError ?? "Семейный доступ сейчас недоступен для текущего тарифа.")
-                        .font(.subheadline)
+            Section("Семейный доступ") {
+                if let loadError {
+                    Label(loadError, systemImage: "exclamationmark.triangle")
+                    Button("Повторить") { refreshID += 1 }
+                        .disabled(loading)
+                } else if !familyAvailable {
+                    Text("Семейный доступ сейчас недоступен для текущего тарифа.")
                         .foregroundStyle(.secondary)
+                } else if loading && members.isEmpty {
+                    ProgressView("Получаем список участников…")
                 } else if members.isEmpty {
                     Text("Участники семейного доступа пока не добавлены.")
-                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(members) { member in
-                        HStack {
-                            Label(member.name, systemImage: member.isMe ? "person.crop.circle.fill" : "person.fill")
-                            Spacer()
-                            if member.isMe {
-                                ContentBadgePill("Вы", tone: .accent)
-                            } else if !member.role.isEmpty {
-                                Text(member.role)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
+                        MemberRow(member: member, canRemove: isOwner && !member.isMe) {
+                            remove(member)
                         }
-                        .swipeActions(edge: .trailing) {
-                            if isOwner && !member.isMe {
-                                Button(role: .destructive) {
-                                    removingMember = member
-                                } label: {
-                                    Label("Исключить", systemImage: "person.badge.minus")
-                                }
-                            }
-                        }
+                        .disabled(loading || client.busy)
                     }
                 }
 
-                if canInvite {
-                    Button {
-                        guard let token = Vault.token else { return }
-                        client.run {
-                            let data = try await ApiClient.shared.inviteFamily(token: token)
-                            invitation = secureLink((data["invite"] as? [String: Any])?["join_url"])
-                            if invitation == nil { throw ApiError.invalidResponse }
-                        }
-                    } label: {
-                        Label("Создать семейное приглашение", systemImage: "person.badge.plus")
+                if familyAvailable && canInvite {
+                    Button("Создать семейное приглашение", systemImage: "person.badge.plus") {
+                        invite()
                     }
-                }
-
-                if let invitation {
-                    HStack {
+                    .disabled(client.busy || loading)
+                    if let invitation {
                         ShareLink(item: invitation) {
                             Label("Поделиться приглашением", systemImage: "square.and.arrow.up")
                         }
-                        Spacer()
-                        Button {
-                            UIPasteboard.general.string = invitation.absoluteString
-                            inviteCopied = true
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .seconds(2))
-                                inviteCopied = false
-                            }
-                        } label: {
-                            Image(systemName: inviteCopied ? "checkmark.circle.fill" : "doc.on.doc")
-                                .foregroundStyle(inviteCopied ? Color.drugLime : Color.drugLeaf)
-                        }
-                        .buttonStyle(.borderless)
+                        CopyLinkButton(url: invitation, title: "Скопировать приглашение")
                     }
                 }
 
@@ -262,9 +226,12 @@ struct Benefits: View {
                     } label: {
                         Label("Выйти из семейной группы", systemImage: "rectangle.portrait.and.arrow.right")
                     }
+                    .disabled(client.busy || loading)
+                    .confirmationDialog("Выйти из семейного доступа?", isPresented: $confirmLeave, titleVisibility: .visible) {
+                        Button("Выйти из группы", role: .destructive) { leave() }
+                        Button("Отмена", role: .cancel) {}
+                    }
                 }
-            } header: {
-                Text("Семейный доступ")
             }
         }
         .listStyle(.insetGrouped)
@@ -272,46 +239,94 @@ struct Benefits: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                if loading {
-                    ProgressView()
+                if loading || client.busy {
+                    ProgressView().accessibilityLabel("Обновление")
                 } else {
-                    Button("Обновить", systemImage: "arrow.clockwise") { update() }
+                    Button("Обновить", systemImage: "arrow.clockwise") { refreshID += 1 }
                 }
             }
         }
-        .confirmationDialog(
-            "Исключить «\(removingMember?.name ?? "")»?",
-            isPresented: Binding(
-                get: { removingMember != nil },
-                set: { if !$0 { removingMember = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let member = removingMember {
-                Button("Исключить из семьи", role: .destructive) {
-                    guard let token = Vault.token else { return }
-                    client.run {
-                        try await ApiClient.shared.removeFamily(id: member.id, token: token)
-                        update()
+        .task(id: refreshID) { await update() }
+    }
+
+    private func invite() {
+        guard let token = Vault.token, canInvite else { return }
+        client.run {
+            let data = try await ApiClient.shared.inviteFamily(token: token)
+            guard Vault.token == token else { throw ApiError.stale }
+            invitation = secureLink((data["invite"] as? [String: Any])?["join_url"])
+            if invitation == nil { throw ApiError.invalidResponse }
+        }
+    }
+
+    private func remove(_ member: FamilyMember) {
+        guard isOwner, !member.isMe, let token = Vault.token else { return }
+        client.run {
+            try await ApiClient.shared.removeFamily(id: member.id, token: token)
+            refreshID += 1
+        }
+    }
+
+    private func leave() {
+        guard !isOwner, let token = Vault.token else { return }
+        client.run {
+            try await ApiClient.shared.leaveFamily(token: token)
+            refreshID += 1
+        }
+    }
+
+    private struct MemberRow: View {
+        let member: FamilyMember
+        let canRemove: Bool
+        let remove: () -> Void
+        @State private var confirming = false
+
+        var body: some View {
+            LabeledContent {
+                if member.isMe {
+                    Text("Вы")
+                } else if !member.role.isEmpty {
+                    Text(member.role)
+                }
+            } label: {
+                Label(member.name, systemImage: member.isMe ? "person.crop.circle.fill" : "person.fill")
+            }
+            .privacySensitive()
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                if canRemove {
+                    Button("Исключить", systemImage: "person.badge.minus", role: .destructive) {
+                        confirming = true
                     }
                 }
             }
-            Button("Отмена", role: .cancel) {}
-        }
-        .confirmationDialog(
-            "Выйти из семейного доступа?",
-            isPresented: $confirmLeave,
-            titleVisibility: .visible
-        ) {
-            Button("Выйти из группы", role: .destructive) {
-                guard let token = Vault.token else { return }
-                client.run {
-                    try await ApiClient.shared.leaveFamily(token: token)
-                    update()
-                }
+            .confirmationDialog("Исключить «\(member.name)»?", isPresented: $confirming, titleVisibility: .visible) {
+                Button("Исключить из семьи", role: .destructive, action: remove)
+                Button("Отмена", role: .cancel) {}
             }
-            Button("Отмена", role: .cancel) {}
         }
-        .onAppear { update() }
+    }
+}
+
+private struct CopyLinkButton: View {
+    let url: URL
+    let title: LocalizedStringKey
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            UIPasteboard.general.string = url.absoluteString
+            copied = true
+        } label: {
+            if copied {
+                Label("Скопировано", systemImage: "checkmark.circle.fill")
+            } else {
+                Label(title, systemImage: "doc.on.doc")
+            }
+        }
+        .task(id: copied) {
+            guard copied else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            copied = false
+        }
     }
 }

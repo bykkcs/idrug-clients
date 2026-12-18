@@ -16,10 +16,15 @@ final class ClientTests: XCTestCase {
                 + name.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed)!
         }
         app.launchEnvironment["IOS_IMPORT_FIXTURE"] = links.joined(separator: "\n")
+        app.launchArguments += ["-AppleLanguages", "(ru)", "-AppleLocale", "ru_RU"]
         app.launch()
 
         let add = app.buttons["import.add"]
         XCTAssertTrue(add.waitForExistence(timeout: 20))
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: add)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 15), .completed)
+        XCTAssertTrue(app.buttons["vpn.power"].exists)
+        XCTAssertTrue(app.buttons["tab.support"].exists)
         photo("Empty")
 
         add.tap()
@@ -32,7 +37,11 @@ final class ClientTests: XCTestCase {
         photo("Import")
         submit.tap()
 
-        XCTAssertTrue(app.staticTexts["VLESS"].waitForExistence(timeout: 10))
+        let servers = app.buttons["vpn.servers"]
+        XCTAssertTrue(servers.waitForExistence(timeout: 15))
+        servers.tap()
+        let server = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "VLESS")).firstMatch
+        XCTAssertTrue(server.waitForExistence(timeout: 10))
         photo("Locations")
 
         app.swipeUp()
@@ -44,8 +53,13 @@ final class ClientTests: XCTestCase {
         photo("Account")
 
         app.tabBars.buttons["Настройки"].tap()
-        XCTAssertTrue(app.staticTexts["AmneziaWG"].waitForExistence(timeout: 12))
+        let about = app.buttons["settings.about"]
+        if !about.isHittable { app.swipeUp() }
+        XCTAssertTrue(about.waitForExistence(timeout: 12))
         photo("Settings")
+        about.tap()
+        XCTAssertTrue(app.staticTexts["AmneziaWG"].waitForExistence(timeout: 12))
+        app.navigationBars.buttons.firstMatch.tap()
 
         app.buttons["tab.support"].tap()
         XCTAssertTrue(app.navigationBars["Поддержка"].waitForExistence(timeout: 12))

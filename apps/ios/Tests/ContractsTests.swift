@@ -2,6 +2,15 @@ import XCTest
 
 final class ContractsTests: XCTestCase {
     let flow = BrowserLogin(port:53022,state:"a1b2c3")
+    func testLastMemoryContainsOnlyTypedMeasurements() throws {
+        let data = Data(#"{"currentBytes":10,"peakBytes":14,"systemPeak":true,"tcp":2,"udp":1,"note":"private"}"#.utf8)
+        let sample = try JSONDecoder().decode(TunnelMemorySnapshot.self, from: data)
+        XCTAssertEqual(sample.description, "currentBytes=10 peakBytes=14 systemPeak=true tcp=2 udp=1")
+        let stored = try JSONEncoder().encode(sample)
+        XCTAssertFalse(String(decoding: stored, as: UTF8.self).contains("private"))
+        XCTAssertThrowsError(try JSONDecoder().decode(TunnelMemorySnapshot.self, from: Data("old log".utf8)))
+    }
+
     func testLogin() throws {
         let query = URLComponents(url:flow.address(),resolvingAgainstBaseURL:false)?.queryItems
         let target = try XCTUnwrap(query?.first?.value)
@@ -38,6 +47,8 @@ final class ContractsTests: XCTestCase {
         XCTAssertEqual(counters.map(Usage.formatBytes), ["0 Б", "1.0 КБ", "1.0 МБ"])
         XCTAssertEqual(Usage.formatBytes(Int64.min), "0 Б")
         XCTAssertTrue(Usage.formatBytes(UInt64.max).hasSuffix(" ТБ"))
+        XCTAssertEqual(Usage.formatBytes(1024) { $0 == "КБ" ? "KB" : $0 }, "1.0 KB")
+        XCTAssertEqual(Usage.formatBytes(0) { _ in "B" }, "0 B")
     }
 
     func testUsage() {
@@ -59,5 +70,151 @@ final class SupportResponseTests: XCTestCase {
             XCTAssertEqual(ticket.messages.map(\.id),[2,3])
         }
         XCTAssertNil(SupportPayload.ticket(["conversation":NSNull()]))
+    }
+}
+
+final class DiagnosticSummaryTests: XCTestCase {
+    func testOnlyRecognizedMetricsLeaveJournal() {
+        let lines = [
+            "Test profile · 192.0.2.1 · peakBytes=12400000",
+            "VPN · peakBytes=500",
+            "https://example.invalid/path?secret=hidden",
+            "2026-01-01T10:00:00Z #123456 coreReady 111 KiB · user@example.invalid",
+            "2026-01-01T10:00:01Z #123456 secret 222 KiB · test",
+            "VPN · peakBytes=42 token"
+        ]
+        XCTAssertEqual(DiagnosticSummary(lines).description, "events=6\npeakBytes=12400000\ncoreReady 111 KiB")
+    }
+
+    func testLimitsSummaryToRecentStages() {
+        XCTAssertEqual(DiagnosticSummary([]).description, "events=0")
+        let summary = DiagnosticSummary((0..<20).map { "time #1 ready \($0) KiB" })
+        XCTAssertEqual(summary.stages.count, 12)
+        XCTAssertEqual(summary.stages.first, "ready 8 KiB")
+    }
+}
+
+final class TunnelDisconnectTests: XCTestCase {
+    private let epoch = Date(timeIntervalSince1970: 1_767_225_600) // 2026-01-01 00:00:00 UTC
+
+    private func event(_ offset: Int, attempt: Int = 7, stage: String = "start", note: String = "") -> String {
+        let stamp = TunnelJournal.timestamp(epoch.addingTimeInterval(Double(offset)))
+        return "\(stamp) #\(attempt) \(stage) \(100 + offset) KiB" + note
+    }
+
+    func testDatedJournalAfterMidnight() throws {
+        XCTAssertEqual(TunnelJournal.timestamp(epoch), "2026-01-01T00:00:00.000Z")
+        XCTAssertNil(TunnelCheckpoint.date("00:00:00.000 #7 ready 123 KiB"))
+        let events = [event(-1), event(0, stage: "memoryPressure"), event(1, stage: "memoryEmergency", note: " code=2 · peakBytes=32000000")]
+        let run = TunnelCheckpoint.latestRun(events, attempt: 7, during: epoch.addingTimeInterval(-2)...epoch.addingTimeInterval(2))
+        XCTAssertEqual(run.map(\.name), ["start", "memoryPressure", "memoryEmergency"])
+        XCTAssertEqual(run.last?.peakBytes, 32_000_000)
+        XCTAssertEqual(run.last?.description, "memoryEmergency 101 KiB code=2")
+    }
+
+    func testMissingErrorAndMetricsStillProduceIncident() throws {
+        var session = TunnelDiagnosticSession(token: "private-token", attempt: 7, requestedAt: epoch)
+        session.phase = .connected
+        session.connectedAt = epoch.addingTimeInterval(1)
+        let incident = try XCTUnwrap(session.incident(at: epoch.addingTimeInterval(3)))
+        XCTAssertEqual(incident.phase, .connected)
+        XCTAssertEqual(incident.elapsedMs, 2_000)
+        XCTAssertNil(incident.errorCode)
+        XCTAssertNil(incident.memory)
+        XCTAssertTrue(incident.lines.contains("peakBytes=unavailable"))
+        XCTAssertTrue(incident.lines.contains("checkpoints=unavailable"))
+        XCTAssertTrue(incident.lines.contains("coreEvents=unavailable"))
+        session.stopRequested = true
+        XCTAssertNil(session.incident(at: epoch.addingTimeInterval(4)))
+    }
+
+    func testLocalSnapshotIsBoundedAndReportContainsOnlyTypedValues() throws {
+        var session = TunnelDiagnosticSession(token: "private-token", attempt: 7, requestedAt: epoch)
+        session.phase = .connected
+        session.memory = TunnelMemorySnapshot(
+            currentBytes: 123, peakBytes: 500, systemPeak: true, heapBytes: 90,
+            goroutines: 8, tcp: 2, udp: 1, dw: 7
+        )
+        let stages = [
+            event(-4), event(-3, stage: "ready"), event(0),
+            event(1, stage: "coreReady", note: " code=12 · peakBytes=600 private-note")
+        ]
+        let local = (1...200).map { "local-event-\($0)" }
+        session.capture(stages + [TunnelCheckpoint.coreBoundary] + local, receivedAt: epoch.addingTimeInterval(2))
+        let incident = try XCTUnwrap(session.incident(at: epoch.addingTimeInterval(3), errorCode: 12))
+        let data = try JSONEncoder().encode(incident)
+        let stored = String(decoding: data, as: UTF8.self)
+        XCTAssertFalse(stored.contains("private-token"))
+        XCTAssertFalse(stored.contains("private-note"))
+        let restored = try JSONDecoder().decode(TunnelDisconnect.self, from: data)
+        XCTAssertEqual(restored.localCoreEvents, Array(local.suffix(90)))
+        XCTAssertEqual(restored.checkpoints.map(\.name), ["start", "coreReady"])
+        XCTAssertEqual(restored.errorCode, 12)
+        let report = restored.lines.joined(separator: "\n")
+        XCTAssertTrue(report.contains("checkpointPeakBytes=600"))
+        XCTAssertTrue(report.contains("tcp=2 udp=1 dw=7"))
+        XCTAssertFalse(report.contains("local-event-"))
+        XCTAssertFalse(report.contains("private"))
+    }
+
+    func testRepeatedAttemptAfterOnDemandAndSessionBoundaries() throws {
+        var session = TunnelDiagnosticSession(token: "unchanged", attempt: 7)
+        let events = [
+            event(-4), event(-3, stage: "ready"), event(-2, stage: "stop"),
+            event(0), event(1, stage: "coreReady"), TunnelCheckpoint.coreBoundary, event(2)
+        ]
+        session.capture(events, receivedAt: epoch.addingTimeInterval(3))
+        XCTAssertTrue(session.checkpoints.isEmpty)
+        session.phase = .connected
+        session.capture(events, receivedAt: epoch.addingTimeInterval(3))
+        XCTAssertEqual(session.checkpoints.map(\.kib), [100, 101])
+        let unrelated = [event(-4), event(0, attempt: 8), event(1, attempt: 8, stage: "ready")]
+        XCTAssertTrue(TunnelCheckpoint.latestRun(unrelated, attempt: 7).isEmpty)
+        XCTAssertTrue(TunnelCheckpoint.latestRun(events, attempt: nil).isEmpty)
+        let replacement = TunnelDiagnosticSession(token: "unchanged", attempt: 7)
+        XCTAssertNotEqual(session.id, replacement.id)
+        XCTAssertTrue(replacement.checkpoints.isEmpty)
+        XCTAssertTrue(replacement.coreEvents.isEmpty)
+    }
+
+    func testOnlyMatchingColdStartRecoveredFromNextJournal() throws {
+        var session = TunnelDiagnosticSession(token: "opaque", attempt: 7, requestedAt: epoch)
+        session.phase = .startUnconfirmed
+        var incident = try XCTUnwrap(session.incident(at: epoch.addingTimeInterval(2)))
+        XCTAssertFalse(incident.recover(from: [event(-4), event(-3, stage: "ready"), event(3)]))
+        XCTAssertFalse(incident.recover(from: [event(0, attempt: 8)]))
+        let log = [
+            event(-5), event(0), event(1, stage: "coreFailed", note: " code=2 · peakBytes=999 private"),
+            event(3), event(4, stage: "ready"), TunnelCheckpoint.coreBoundary, "new private event"
+        ]
+        XCTAssertTrue(incident.recover(from: log))
+        XCTAssertEqual(incident.checkpoints.map(\.name), ["start", "coreFailed"])
+        XCTAssertEqual(incident.checkpoints.last?.peakBytes, 999)
+        XCTAssertFalse(incident.recover(from: log))
+        XCTAssertTrue(incident.localCoreEvents.isEmpty)
+        XCTAssertFalse(incident.lines.joined().contains("private"))
+        session.phase = .startRejected
+        let rejected = try XCTUnwrap(session.incident(at: epoch, errorCode: 3))
+        XCTAssertEqual(rejected.errorCode, 3)
+        XCTAssertEqual(rejected.phase, .startRejected)
+    }
+
+    func testClearDoesNotRestoreOldDiskJournalOrPreviousSample() throws {
+        var session = TunnelDiagnosticSession(token: "opaque", attempt: 7, requestedAt: epoch)
+        session.phase = .connected
+        session.memory = TunnelMemorySnapshot(
+            currentBytes: 100, peakBytes: 200, systemPeak: false, heapBytes: nil, goroutines: nil, tcp: nil, udp: nil
+        )
+        session.capture([event(0), TunnelCheckpoint.coreBoundary, "before clear"], receivedAt: epoch)
+        session.clear()
+        let incident = try XCTUnwrap(session.incident(at: epoch.addingTimeInterval(1)))
+        XCTAssertNil(incident.memory)
+        XCTAssertTrue(incident.checkpoints.isEmpty)
+        XCTAssertTrue(incident.localCoreEvents.isEmpty)
+        let after = [event(2), TunnelCheckpoint.coreBoundary, "new volatile event"]
+        let filtered = TunnelCheckpoint.afterClear([event(0), event(1, stage: "ready")] + after,
+                                                   cutoff: epoch.addingTimeInterval(1))
+        XCTAssertEqual(filtered, after)
+        XCTAssertTrue(TunnelCheckpoint.afterClear([event(0)], cutoff: epoch).isEmpty)
     }
 }

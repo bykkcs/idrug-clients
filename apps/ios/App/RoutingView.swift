@@ -6,7 +6,7 @@ enum RoutingSectionTab: Int, CaseIterable, Identifiable {
     case rules = 1
 
     var id: Int { rawValue }
-    var title: String {
+    var title: LocalizedStringKey {
         switch self {
         case .basics: "Базовые"
         case .rules: "Правила"
@@ -19,7 +19,7 @@ enum RulesEditorMode: Int, CaseIterable, Identifiable {
     case text = 1
 
     var id: Int { rawValue }
-    var title: String {
+    var title: LocalizedStringKey {
         switch self {
         case .list: "Список"
         case .text: "Текст"
@@ -28,6 +28,7 @@ enum RulesEditorMode: Int, CaseIterable, Identifiable {
 }
 
 struct RoutingView: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     @ObservedObject var client: Client
 
     @AppStorage("globalSites") private var globalSites = false
@@ -43,28 +44,29 @@ struct RoutingView: View {
     @State private var editorMode = RulesEditorMode.list
     @State private var addingTarget: RuleTarget?
     @State private var newDomain = ""
-    @State private var domainError: String?
+    @State private var domainError: LocalizedStringKey?
     @State private var customDnsDraft = ""
-    @FocusState private var dnsFieldFocused: Bool
+    private enum Field: Hashable { case dns, direct, proxy }
+    @FocusState private var field: Field?
+    @State private var clearingRules = false
 
     enum RuleTarget: String, Identifiable {
         case direct, proxy
         var id: String { rawValue }
-        var title: String { self == .direct ? "Напрямую (без VPN)" : "Всегда через VPN" }
+        var title: LocalizedStringKey { self == .direct ? "Напрямую (без VPN)" : "Всегда через VPN" }
     }
 
     private struct DnsPreset: Identifiable {
         let id: String
         let name: String
         let primary: String
-        let subtitle: String
     }
 
     private let dnsPresets: [DnsPreset] = [
-        DnsPreset(id: "1.1.1.1", name: "Cloudflare", primary: "1.1.1.1", subtitle: "1.1.1.1 · 1.0.0.1"),
-        DnsPreset(id: "8.8.8.8", name: "Google", primary: "8.8.8.8", subtitle: "8.8.8.8 · 8.8.4.4"),
-        DnsPreset(id: "9.9.9.9", name: "Quad9", primary: "9.9.9.9", subtitle: "9.9.9.9 · защита от фишинга"),
-        DnsPreset(id: "94.140.14.14", name: "AdGuard DNS", primary: "94.140.14.14", subtitle: "94.140.14.14 · фильтрация рекламы")
+        DnsPreset(id: "1.1.1.1", name: "Cloudflare", primary: "1.1.1.1"),
+        DnsPreset(id: "8.8.8.8", name: "Google", primary: "8.8.8.8"),
+        DnsPreset(id: "9.9.9.9", name: "Quad9", primary: "9.9.9.9"),
+        DnsPreset(id: "94.140.14.14", name: "AdGuard DNS", primary: "94.140.14.14")
     ]
 
     private var dnsValid: Bool {
@@ -92,12 +94,11 @@ struct RoutingView: View {
                         Text(tab.title).tag(tab)
                     }
                 }
-                .pickerStyle(.segmented)
+                .adaptivePickerStyle(compact: typeSize < .xxLarge)
                 .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
             }
 
-            if client.status == .connected {
+            if client.vpnLoaded && !client.inactive {
                 Section {
                     Label {
                         Text("Изменения маршрутизации и DNS вступят в силу при следующем подключении.")
@@ -122,7 +123,7 @@ struct RoutingView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Маршруты")
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarTitleDisplayMode(.large)
         .toolbar {
             if activeTab == .rules && !globalSites {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -131,7 +132,7 @@ struct RoutingView: View {
             }
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
-                Button("Готово") { dnsFieldFocused = false }
+                Button("Готово") { field = nil }
             }
         }
         .sheet(item: $addingTarget) { target in
@@ -142,22 +143,24 @@ struct RoutingView: View {
         }
     }
 
-    // MARK: - Website Routing Mode (1:1 Android WebsiteRoutingPicker)
+    // MARK: - Website routing
 
     private var websiteModeSection: some View {
         Section {
             Picker("Режим сайтов", selection: $globalSites) {
-                Text("Smart / По профилю").tag(false)
+                Text("По профилю").tag(false)
                 Text("Всё через VPN").tag(true)
             }
-            .pickerStyle(.segmented)
+            .pickerStyle(.inline)
             .adaptiveSelectionHaptic(trigger: globalSites)
         } header: {
             Text("Маршрутизация сайтов")
         } footer: {
-            Text(globalSites
-                 ? "Весь трафик идёт через VPN, прямые правила профиля отключаются (балансировка сохраняется)."
-                 : "Используются Smart-правила выбранного профиля и ваши пользовательские домены с приоритетом.")
+            if globalSites {
+                Text("Весь трафик идёт через VPN, прямые правила профиля отключаются (балансировка сохраняется).")
+            } else {
+                Text("Используются Smart-правила выбранного профиля и ваши пользовательские домены с приоритетом.")
+            }
         }
     }
 
@@ -175,7 +178,7 @@ struct RoutingView: View {
                             Text(preset.name)
                                 .font(.body)
                                 .foregroundStyle(.primary)
-                            Text(preset.subtitle)
+                            Text(preset.primary)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -183,32 +186,34 @@ struct RoutingView: View {
                         if dns.trimmingCharacters(in: .whitespacesAndNewlines) == preset.primary {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(Color.drugLeaf)
+                                .accessibilityHidden(true)
                         }
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .adaptiveSelectionHaptic(trigger: dns)
+                .accessibilityAddTraits(dns.trimmingCharacters(in: .whitespacesAndNewlines) == preset.primary ? .isSelected : [])
             }
 
-            HStack(spacing: 10) {
-                Text("Свой DNS")
-                Spacer()
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Свой DNS").font(.subheadline)
                 TextField("1.1.1.1", text: $customDnsDraft)
-                    .multilineTextAlignment(.trailing)
-                    .keyboardType(.numbersAndPunctuation)
+                    .keyboardType(.asciiCapable)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
-                    .focused($dnsFieldFocused)
+                    .focused($field, equals: .dns)
+                    .accessibilityLabel("Свой DNS")
+                    .privacySensitive()
                     .onChange(of: customDnsDraft) { next in
                         let cleaned = next.trimmingCharacters(in: .whitespacesAndNewlines)
                         if IPv4Address(cleaned) != nil || IPv6Address(cleaned) != nil {
                             dns = cleaned
                         }
                     }
-                Image(systemName: dnsValid && customDnsDraft.trimmingCharacters(in: .whitespacesAndNewlines) == dns ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(dnsValid && customDnsDraft.trimmingCharacters(in: .whitespacesAndNewlines) == dns ? Color.drugMint : Color.orange)
+                if !dnsValid || customDnsDraft.trimmingCharacters(in: .whitespacesAndNewlines) != dns {
+                    Label("Адрес не сохранён. Проверьте формат IPv4 или IPv6.", systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                }
             }
         } header: {
             Text("DNS-сервер")
@@ -247,14 +252,17 @@ struct RoutingView: View {
             Button {
                 Task { await client.refreshGeo(manual: true) }
             } label: {
-                Label(client.geoBusy ? "Обновление…" : "Обновить базы Smart", systemImage: "arrow.triangle.2.circlepath")
+                if client.geoBusy {
+                    ProgressView("Обновление…")
+                } else {
+                    Label("Обновить базы Smart", systemImage: "arrow.triangle.2.circlepath")
+                }
             }
             .disabled(client.geoBusy)
 
             if let failure = client.geoFailure {
-                Text(failure)
+                Label(failure, systemImage: "exclamationmark.triangle")
                     .font(.footnote)
-                    .foregroundStyle(.orange)
             }
         } header: {
             Text("Smart · GeoIP и GeoSite")
@@ -263,15 +271,15 @@ struct RoutingView: View {
         }
     }
 
-    // MARK: - Rules Tab (1:1 Android TrafficRules List / Raw + Presets)
+    // MARK: - Rules
 
     @ViewBuilder private var rulesTabSections: some View {
         if globalSites {
             Section {
                 EmptyStateView(
-                    "Режим «Всё через VPN»",
-                    systemImage: "globe.badge.chevron.backward",
-                    description: "Переключите режим на «Smart / По профилю» выше, чтобы управлять списками доменов напрямую и через VPN."
+                    String(localized: "Режим «Всё через VPN»"),
+                    systemImage: "globe",
+                    description: String(localized: "Выберите «По профилю», чтобы настроить списки доменов.")
                 )
             }
         } else {
@@ -281,27 +289,27 @@ struct RoutingView: View {
                         Text(mode.title).tag(mode)
                     }
                 }
-                .pickerStyle(.segmented)
+                .adaptivePickerStyle(compact: typeSize < .xxLarge)
                 .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
             }
 
             if editorMode == .list {
                 domainListSection(
                     title: "Напрямую (без VPN)",
-                    tone: .accent,
                     items: directList,
                     target: .direct
                 )
                 domainListSection(
                     title: "Всегда через VPN",
-                    tone: .success,
                     items: proxyList,
                     target: .proxy
                 )
             } else {
                 Section("Напрямую (по одному в строке)") {
                     TextEditor(text: $directSites)
+                        .focused($field, equals: .direct)
+                        .accessibilityLabel("Домены без VPN")
+                        .privacySensitive()
                         .font(.callout.monospaced())
                         .frame(minHeight: 110)
                         .autocorrectionDisabled()
@@ -309,6 +317,9 @@ struct RoutingView: View {
                 }
                 Section("Всегда через VPN (по одному в строке)") {
                     TextEditor(text: $proxySites)
+                        .focused($field, equals: .proxy)
+                        .accessibilityLabel("Домены через VPN")
+                        .privacySensitive()
                         .font(.callout.monospaced())
                         .frame(minHeight: 110)
                         .autocorrectionDisabled()
@@ -325,7 +336,7 @@ struct RoutingView: View {
         }
     }
 
-    private func domainListSection(title: String, tone: StatusTone, items: [String], target: RuleTarget) -> some View {
+    private func domainListSection(title: LocalizedStringKey, items: [String], target: RuleTarget) -> some View {
         Section {
             if items.isEmpty {
                 Text("Нет пользовательских доменов")
@@ -333,19 +344,16 @@ struct RoutingView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(items, id: \.self) { domain in
-                    HStack {
-                        Text(domain)
-                            .font(.body.monospaced())
-                        Spacer()
-                        ContentBadgePill(target == .direct ? "Напрямую" : "VPN", tone: tone)
-                    }
-                    .swipeActions(edge: .trailing) {
-                        Button(role: .destructive) {
-                            removeDomain(domain, from: target)
-                        } label: {
-                            Label("Удалить", systemImage: "trash")
+                    Text(domain)
+                        .font(.body.monospaced())
+                        .privacySensitive()
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                removeDomain(domain, from: target)
+                            } label: {
+                                Label("Удалить", systemImage: "trash")
+                            }
                         }
-                    }
                 }
             }
             Button {
@@ -360,15 +368,17 @@ struct RoutingView: View {
                 Text(title)
                 Spacer()
                 if !items.isEmpty {
-                    Text("\(items.count)")
+                    Text(verbatim: items.count.formatted())
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
             }
         } footer: {
-            Text(target == .direct
-                 ? "Указанные домены и их поддомены пойдут напрямую мимо VPN."
-                 : "При совпадении списков приоритет всегда у «Всегда через VPN».")
+            if target == .direct {
+                Text("Указанные домены и их поддомены пойдут напрямую мимо VPN.")
+            } else {
+                Text("При совпадении списков приоритет всегда у «Всегда через VPN».")
+            }
         }
     }
 
@@ -388,11 +398,19 @@ struct RoutingView: View {
             }
             Divider()
             Button("Очистить оба списка", systemImage: "trash", role: .destructive) {
-                directSites = ""
-                proxySites = ""
+                clearingRules = true
             }
         } label: {
             Label("Пресеты", systemImage: "wand.and.stars")
+        }
+        .confirmationDialog("Очистить оба списка?", isPresented: $clearingRules, titleVisibility: .visible) {
+            Button("Очистить", role: .destructive) {
+                directSites = ""
+                proxySites = ""
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Будут удалены все добавленные вручную домены. Правила профиля сохранятся.")
         }
     }
 
@@ -402,6 +420,8 @@ struct RoutingView: View {
                 Section {
                     TextField("example.com", text: $newDomain)
                         .keyboardType(.asciiCapable)
+                        .accessibilityLabel("Домен")
+                        .privacySensitive()
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                 } header: {
@@ -411,7 +431,7 @@ struct RoutingView: View {
                 }
                 if let domainError {
                     Section {
-                        Text(domainError)
+                        Label(domainError, systemImage: "exclamationmark.triangle")
                             .font(.footnote)
                             .foregroundStyle(.red)
                     }
@@ -443,7 +463,7 @@ struct RoutingView: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }
 

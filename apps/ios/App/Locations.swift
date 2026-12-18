@@ -17,33 +17,34 @@ extension Server {
         return (0x1F1E6...0x1F1FF).contains(first.value)
     }
 
+    private static let flags: [(String, String)] = [
+        ("Лучший", "🇪🇺"), ("Европа", "🇪🇺"), ("Германия", "🇩🇪"), ("Берлин", "🇩🇪"), ("Франкфурт", "🇩🇪"),
+        ("Germany", "🇩🇪"), ("Нидерланды", "🇳🇱"), ("Амстердам", "🇳🇱"), ("Netherlands", "🇳🇱"),
+        ("Финляндия", "🇫🇮"), ("Хельсинки", "🇫🇮"), ("Finland", "🇫🇮"),
+        ("Швейцария", "🇨🇭"), ("Цюрих", "🇨🇭"), ("Switzerland", "🇨🇭"),
+        ("Норвегия", "🇳🇴"), ("Осло", "🇳🇴"), ("Norway", "🇳🇴"),
+        ("Великобритания", "🇬🇧"), ("Лондон", "🇬🇧"), ("United Kingdom", "🇬🇧"), ("London", "🇬🇧"),
+        ("Болгария", "🇧🇬"), ("София", "🇧🇬"), ("Bulgaria", "🇧🇬"),
+        ("Польша", "🇵🇱"), ("Варшава", "🇵🇱"), ("Poland", "🇵🇱"),
+        ("Чехия", "🇨🇿"), ("Прага", "🇨🇿"), ("Czech", "🇨🇿"),
+        ("Испания", "🇪🇸"), ("Мадрид", "🇪🇸"), ("Spain", "🇪🇸"),
+        ("Франция", "🇫🇷"), ("Париж", "🇫🇷"), ("France", "🇫🇷"),
+        ("Швеция", "🇸🇪"), ("Стокгольм", "🇸🇪"), ("Sweden", "🇸🇪"),
+        ("Австрия", "🇦🇹"), ("Вена", "🇦🇹"), ("Austria", "🇦🇹"),
+        ("Италия", "🇮🇹"), ("Милан", "🇮🇹"), ("Italy", "🇮🇹"),
+        ("Латвия", "🇱🇻"), ("Эстония", "🇪🇪"),
+        ("Россия", "🇷🇺"), ("Москва", "🇷🇺"), ("Russia", "🇷🇺"),
+        ("Турция", "🇹🇷"), ("Стамбул", "🇹🇷"), ("Turkey", "🇹🇷"),
+        ("США", "🇺🇸"), ("USA", "🇺🇸"), ("Канада", "🇨🇦"),
+        ("Япония", "🇯🇵"), ("Сингапур", "🇸🇬"), ("Казахстан", "🇰🇿")
+    ]
+
     var flagEmoji: String {
         let cleaned = strippedName
         if Self.startsWithRegionalFlag(cleaned), let first = cleaned.first {
             return String(first)
         }
-        let flags: [(String, String)] = [
-            ("Лучший", "🇪🇺"), ("Европа", "🇪🇺"), ("Германия", "🇩🇪"), ("Берлин", "🇩🇪"), ("Франкфурт", "🇩🇪"),
-            ("Germany", "🇩🇪"), ("Нидерланды", "🇳🇱"), ("Амстердам", "🇳🇱"), ("Netherlands", "🇳🇱"),
-            ("Финляндия", "🇫🇮"), ("Хельсинки", "🇫🇮"), ("Finland", "🇫🇮"),
-            ("Швейцария", "🇨🇭"), ("Цюрих", "🇨🇭"), ("Switzerland", "🇨🇭"),
-            ("Норвегия", "🇳🇴"), ("Осло", "🇳🇴"), ("Norway", "🇳🇴"),
-            ("Великобритания", "🇬🇧"), ("Лондон", "🇬🇧"), ("United Kingdom", "🇬🇧"), ("London", "🇬🇧"),
-            ("Болгария", "🇧🇬"), ("София", "🇧🇬"), ("Bulgaria", "🇧🇬"),
-            ("Польша", "🇵🇱"), ("Варшава", "🇵🇱"), ("Poland", "🇵🇱"),
-            ("Чехия", "🇨🇿"), ("Прага", "🇨🇿"), ("Czech", "🇨🇿"),
-            ("Испания", "🇪🇸"), ("Мадрид", "🇪🇸"), ("Spain", "🇪🇸"),
-            ("Франция", "🇫🇷"), ("Париж", "🇫🇷"), ("France", "🇫🇷"),
-            ("Швеция", "🇸🇪"), ("Стокгольм", "🇸🇪"), ("Sweden", "🇸🇪"),
-            ("Австрия", "🇦🇹"), ("Вена", "🇦🇹"), ("Austria", "🇦🇹"),
-            ("Италия", "🇮🇹"), ("Милан", "🇮🇹"), ("Italy", "🇮🇹"),
-            ("Латвия", "🇱🇻"), ("Эстония", "🇪🇪"),
-            ("Россия", "🇷🇺"), ("Москва", "🇷🇺"), ("Russia", "🇷🇺"),
-            ("Турция", "🇹🇷"), ("Стамбул", "🇹🇷"), ("Turkey", "🇹🇷"),
-            ("США", "🇺🇸"), ("USA", "🇺🇸"), ("Канада", "🇨🇦"),
-            ("Япония", "🇯🇵"), ("Сингапур", "🇸🇬"), ("Казахстан", "🇰🇿")
-        ]
-        for (keyword, flag) in flags where cleaned.localizedCaseInsensitiveContains(keyword) {
+        for (keyword, flag) in Self.flags where cleaned.localizedCaseInsensitiveContains(keyword) {
             return flag
         }
         return isSmart ? "🧠" : "🌐"
@@ -86,104 +87,172 @@ extension Server {
     }
 }
 
-extension Root {
-    var home: some View {
-        homeScrollContent
-        .navigationTitle("iDrug")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if !client.library.servers.isEmpty {
-                ToolbarItem(placement: .topBarLeading) {
-                    locationsMenu
+private enum LocationFilter: Hashable {
+    case all, smart, favorites
+}
+
+struct ConnectionScreen: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var phase
+    @ObservedObject var client: Client
+    @Binding var tab: SectionTab
+    @Binding var importing: Bool
+    @AppStorage("locationsGrid") private var locationsGrid = false
+    @AppStorage("dns") private var dns = "1.1.1.1"
+    @AppStorage("killSwitch") private var killSwitch = false
+    @State private var scanningQR = false
+    @State private var heroVisible = true
+    @State private var inspectingServer: Server?
+    @State private var filter = LocationFilter.all
+    @State private var query = ""
+    @State private var expanded = false
+    @State private var deletionID: String?
+    @State private var latency = [String: Int]()
+    @State private var latencyTask: Task<Void, Never>?
+
+    private var testing: Bool { latencyTask != nil }
+    private var connected: Bool { client.status == .connected && client.vpnIssue == nil }
+    private var cannotEditLocations: Bool { client.locationChangesBlocked }
+    private var useGrid: Bool { locationsGrid && !dynamicTypeSize.isAccessibilitySize }
+    private var expired: Bool { client.library.servers.isExpiryNotice }
+    private var missingSelection: Bool { client.current == nil && !client.library.servers.isEmpty && !cannotEditLocations }
+    private var waiting: Bool { !client.vpnLoaded || client.vpnBusy || client.status == .disconnecting }
+    private var actionTitle: String {
+        if waiting && client.vpnLoaded { return String(localized: "Подождите…") }
+        if missingSelection && client.vpnLoaded { return String(localized: "Выбрать сервер") }
+        return client.vpnActionTitle
+    }
+
+    var body: some View {
+        ScrollViewReader { reader in
+            List {
+                if !expired || !client.inactive || !client.vpnLoaded {
+                    Section {
+                        connectionHero(reader)
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets())
+                            .onAppear { heroVisible = true }
+                            .onDisappear { heroVisible = false }
+                    }
+                }
+                if let issue = client.vpnIssue ?? client.vpnError {
+                    Section {
+                        Label(issue, systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if client.vpnIssue != nil {
+                            Button("Проверить настройки") { tab = .settings }
+                        }
+                    }
+                }
+                if expired {
+                    expiredSection
+                } else if client.library.servers.isEmpty {
+                    emptyLocationsSection
+                } else {
+                    if client.library.source != nil { subscriptionSection }
+                    catalogue
                 }
             }
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if !heroVisible, client.current != nil, !client.library.servers.isExpiryNotice {
-                    compactToolbarConnectButton
+            .listStyle(.insetGrouped)
+            .scrollDismissesKeyboard(.interactively)
+            .refreshable { await client.pullToRefresh() }
+            .navigationTitle("Подключение")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if !heroVisible, !expired, client.current != nil {
+                        Button { performAction(reader) } label: {
+                            if waiting {
+                                ProgressView()
+                            } else {
+                                Image(systemName: connected ? "power.circle.fill" : "power.circle")
+                            }
+                        }
+                        .disabled(!client.canToggleVPN)
+                        .accessibilityLabel(actionTitle)
+                    }
+                    if client.busy { ProgressView().accessibilityLabel("Обновление…") }
+                    importMenu
                 }
-                if client.busy {
-                    ProgressView()
-                }
-                importMenu
             }
         }
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic),
+                    prompt: "Страна, город или протокол")
         .sheet(isPresented: $scanningQR) {
             LiveQRScannerSheet { scanned in
                 scanningQR = false
-                client.run { try await client.install(scanned) }
+                Task { @MainActor in
+                    await client.restoreVPN()
+                    guard !cannotEditLocations else {
+                        client.warning = String(localized: "Импорт сейчас недоступен. Проверьте состояние VPN и повторите сканирование.")
+                        return
+                    }
+                    client.run { try await client.install(scanned) }
+                }
             }
         }
         .sheet(item: $inspectingServer) { server in
             ServerInspectorSheet(server: server)
         }
         .onChange(of: client.library.servers.map(\.id)) { ids in
+            latencyTask?.cancel()
+            deletionID = nil
             let existing = Set(ids)
             latency = latency.filter { existing.contains($0.key) }
+            if ids.isEmpty {
+                query = ""
+                expanded = false
+            }
             sanitizeActiveFilter()
         }
-        .onChange(of: client.library.servers.map(\.favorite)) { _ in
-            sanitizeActiveFilter()
+        .onChange(of: client.library.servers.map(\.favorite)) { _ in sanitizeActiveFilter() }
+        .onChange(of: phase) { if $0 != .active { latencyTask?.cancel() } }
+        .onDisappear { latencyTask?.cancel() }
+    }
+
+    private var expiredSection: some View {
+        Section {
+            Label("Подписка закончилась", systemImage: "clock.badge.exclamationmark")
+                .font(.headline)
+            Button("Продлить в профиле") { tab = .account }
+            if client.library.source != nil {
+                Button("Обновить после продления") { client.run { try await client.reload() } }
+                    .disabled(cannotEditLocations)
+            }
+            RemoveLibraryButton(client: client)
         }
     }
 
-    @ViewBuilder private var homeScrollContent: some View {
-        List {
-            if client.library.servers.isExpiryNotice {
-                Section {
-                    Label("Подписка закончилась", systemImage: "clock.badge.exclamationmark")
-                        .font(.headline)
-                    if client.library.source != nil {
-                        Button("Обновить после продления") {
-                            client.run { try await client.reload() }
-                        }
-                        .disabled(cannotEditLocations)
+    @ViewBuilder private var catalogue: some View {
+        let list = filteredServers
+        locationsControlBarSection(available: list.contains { !$0.wire })
+        filterSection
+        if list.isEmpty {
+            Section {
+                EmptyStateView(String(localized: "Нет совпадений"), systemImage: "magnifyingglass",
+                               description: String(localized: "Попробуйте другое название или снимите фильтр.")) {
+                    Button("Сбросить поиск") {
+                        query = ""
+                        filter = .all
                     }
-                    Button("Продлить в профиле") {
-                        tab = .account
-                    }
-                    Button("Удалить с iPhone", role: .destructive) {
-                        confirmation = .removeAllLocations
-                    }
-                    .disabled(cannotEditLocations)
                 }
-            } else {
+                .listRowBackground(Color.clear)
+            }
+        } else {
+            let smart = list.filter(\.isSmart)
+            let direct = Dictionary(grouping: list.filter { !$0.isSmart }, by: \.family)
+            if !smart.isEmpty {
                 Section {
-                    connectionHero
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets())
-                        .onAppear { heroVisible = true }
-                        .onDisappear { heroVisible = false }
-                }
-
-                if client.library.servers.isEmpty {
-                    emptyLocationsSection
-                } else {
-                    if client.library.source != nil {
-                        subscriptionSection
-                    }
-                    locationsControlBarSection
-                    filterSection
-                    if filteredServers.isEmpty {
-                        Section {
-                            EmptyStateView(
-                                filter == .favorites ? "Нет избранных локаций" : "Нет локаций",
-                                systemImage: filter == .favorites ? "star" : "globe",
-                                description: "Переключите фильтр выше."
-                            )
-                            .listRowBackground(Color.clear)
-                        }
-                    } else if locationsGrid && !dynamicTypeSize.isAccessibilitySize {
-                        groupedLocationsGridSections
-                    } else {
-                        groupedLocationsListSections
-                    }
+                    serverGroup(smart)
+                } header: {
+                    Label("Умная маршрутизация", systemImage: "sparkles")
                 }
             }
-
-        }
-        .listStyle(.insetGrouped)
-        .refreshable {
-            await client.pullToRefresh()
+            ForEach(direct.keys.sorted(), id: \.self) { family in
+                Section(family) { serverGroup(direct[family] ?? []) }
+            }
         }
     }
 
@@ -195,36 +264,30 @@ extension Root {
         }
     }
 
-    // MARK: - Compact Connection Action in Toolbar (1:1 Android CompactConnectionAction)
-
-    private var compactToolbarConnectButton: some View {
-        let connected = client.status == .connected
-        let transitioning = client.vpnBusy || (!client.inactive && !connected)
-        return Button {
-            latencyTask?.cancel()
-            client.runVPN {
-                try await client.toggle(dns: dns, killSwitch: killSwitch)
-            }
-        } label: {
-            if transitioning {
-                ProgressView().controlSize(.small)
-            } else {
-                Image(systemName: connected ? "power.circle.fill" : "power.circle")
-                    .foregroundStyle(connected ? Color.drugLime : Color.drugLeaf)
-            }
+    private func showServers(_ reader: ScrollViewProxy) {
+        withAnimation(reduceMotion ? nil : .default) {
+            reader.scrollTo("locations", anchor: .top)
         }
-        .disabled(client.vpnBusy || client.status == .disconnecting)
-        .accessibilityLabel(connected ? "Отключить VPN" : "Подключить VPN")
     }
 
-    // MARK: - Import and location controls
+    private func performAction(_ reader: ScrollViewProxy) {
+        guard client.canToggleVPN else { return }
+        latencyTask?.cancel()
+        if missingSelection {
+            showServers(reader)
+        } else if client.current == nil && !cannotEditLocations {
+            importing = true
+        } else {
+            client.runVPN { try await client.toggle(dns: dns, killSwitch: killSwitch) }
+        }
+    }
 
     private var importMenu: some View {
         Menu {
             Button("Вставить из буфера", systemImage: "doc.on.clipboard") {
                 let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if clip.isEmpty {
-                    client.warning = "Буфер обмена пуст. Скопируйте ссылку подписки или конфиг."
+                    client.warning = String(localized: "Буфер обмена пуст. Скопируйте ссылку подписки или конфиг.")
                 } else {
                     client.run { try await client.install(clip) }
                 }
@@ -244,7 +307,7 @@ extension Root {
         .accessibilityLabel("Добавить подписку")
     }
 
-    private var locationsControlBarSection: some View {
+    private func locationsControlBarSection(available: Bool) -> some View {
         Section {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
@@ -252,23 +315,24 @@ extension Root {
                         .font(.title2.weight(.bold))
                         .fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: 4)
-                    locationControls
+                    locationControls(available: available)
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Локации")
                         .font(.title2.weight(.bold))
-                    HStack { Spacer(); locationControls }
+                    HStack { Spacer(); locationControls(available: available) }
                 }
             }
             .listRowBackground(Color.clear)
+            .id("locations")
             .listRowInsets(EdgeInsets(top: 2, leading: 4, bottom: 2, trailing: 4))
         }
     }
 
-    private var locationControls: some View {
+    private func locationControls(available: Bool) -> some View {
         HStack(spacing: 2) {
             Button {
-                if testing { latencyTask?.cancel() } else { measureAll() }
+                if testing { latencyTask?.cancel() } else { measure(filteredServers) }
             } label: {
                 Image(systemName: testing ? "stop.circle.fill" : "speedometer")
                     .font(.body.weight(.medium))
@@ -277,7 +341,7 @@ extension Root {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
-            .disabled(!testing && filteredServers.isEmpty)
+            .disabled(!testing && !available)
             .accessibilityLabel(testing ? "Остановить замер задержки" : "Измерить задержку")
 
             Button {
@@ -311,33 +375,20 @@ extension Root {
         }
     }
 
-    private var locationsMenu: some View {
-        Menu {
-            Button("Удалить подписку и локации", systemImage: "trash", role: .destructive) {
-                confirmation = .removeAllLocations
-            }
-            .disabled(cannotEditLocations)
-        } label: {
-            Label("Действия", systemImage: "ellipsis.circle")
-        }
-        .accessibilityLabel("Действия")
-    }
-
     // MARK: - Parallel Latency Measurement
 
-    func measureAll() {
+    private func measure(_ servers: [Server]) {
         guard !testing else { return }
-        let targets = filteredServers
+        let targets = servers.filter { !$0.wire }
         guard !targets.isEmpty else { return }
-        testing = true
-        latencyTask?.cancel()
         latencyTask = Task {
             defer {
-                testing = false
                 latencyTask = nil
             }
             let maxConcurrency = 5
             var iterator = targets.makeIterator()
+            var results = [String: Int]()
+            var lastUpdate = ContinuousClock.now
             await withTaskGroup(of: (String, Int).self) { group in
                 for _ in 0..<maxConcurrency {
                     if let next = iterator.next() {
@@ -352,8 +403,12 @@ extension Root {
                         group.cancelAll()
                         break
                     }
-                    if client.library.servers.contains(where: { $0.id == id }) {
-                        latency[id] = ms
+                    results[id] = ms
+                    // One state change per batch keeps fast TCP results from rebuilding the list for every row.
+                    if lastUpdate.duration(to: .now) >= .milliseconds(150) {
+                        latency.merge(results) { _, new in new }
+                        results.removeAll(keepingCapacity: true)
+                        lastUpdate = .now
                     }
                     if !Task.isCancelled, let next = iterator.next() {
                         group.addTask {
@@ -363,6 +418,9 @@ extension Root {
                     }
                 }
             }
+            if !Task.isCancelled, !results.isEmpty {
+                latency.merge(results) { _, new in new }
+            }
         }
     }
 
@@ -370,94 +428,62 @@ extension Root {
     // Status and statistics are content. Only the interactive circular button
     // receives the system's Liquid Glass button style on iOS 26.
 
-    private var connectionHero: some View {
-        let connected = client.status == .connected
-        let transitioning = client.vpnBusy || (!client.inactive && !connected)
-        let actionTitle: String = {
-            if client.current == nil && client.inactive { return "Добавить профиль" }
-            if client.inactive { return "Подключить" }
-            if client.status == .connecting { return "Отмена" }
-            return "Отключить"
-        }()
-
-        return VStack(spacing: 12) {
-            Label(client.label, systemImage: connected ? "checkmark.shield.fill" : transitioning ? "arrow.triangle.2.circlepath" : "shield")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(connected ? Color.drugLime : Color.secondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    connected ? Color.drugLeaf.opacity(0.12) : Color(uiColor: .tertiarySystemFill),
-                    in: Capsule()
-                )
+    private func connectionHero(_ reader: ScrollViewProxy) -> some View {
+        VStack(spacing: 12) {
+            Label(client.label, systemImage: connected ? "checkmark.shield.fill" : "shield")
+                .font(.title2.bold())
+                .foregroundStyle(connected ? Color.drugMint : Color.primary)
+                .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("vpn.state")
 
-            Button {
-                latencyTask?.cancel()
-                if client.current == nil && client.inactive {
-                    importing = true
-                } else {
-                    client.runVPN {
-                        try await client.toggle(dns: dns, killSwitch: killSwitch)
-                    }
-                }
-            } label: {
+            Button { performAction(reader) } label: {
                 ZStack {
-                    if transitioning {
+                    if waiting {
                         ProgressView().controlSize(.large)
                     } else {
-                        Image(systemName: "power")
-                            .font(.system(size: 46, weight: .semibold))
+                        Image(systemName: client.vpnIssue != nil ? "arrow.clockwise" : client.current == nil && client.inactive ? "plus" : "power")
+                            .font(.largeTitle.weight(.semibold))
                     }
                 }
-                .frame(width: 112, height: 112)
+                .frame(minWidth: 96, minHeight: 96)
             }
             .connectionButtonStyle(connected: connected)
-            .disabled(client.vpnBusy || client.status == .disconnecting)
-            .adaptiveImpactHaptic(trigger: client.status)
+            .disabled(!client.canToggleVPN)
+            .adaptiveImpactHaptic(trigger: connected)
             .accessibilityLabel(actionTitle)
-            .accessibilityValue(client.current?.title ?? "Локация не выбрана")
-            .accessibilityHint(connected ? "Отключает VPN" : "Подключает VPN")
+            .accessibilityValue(client.label)
             .accessibilityIdentifier("vpn.power")
 
-            if let server = client.current {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        Text(server.title)
-                            .font(.headline)
-                            .fixedSize(horizontal: true, vertical: false)
-                        if server.isSmart {
-                            ContentBadgePill("Smart", symbol: "sparkles", tone: .accent)
-                        }
-                    }
-                    VStack(spacing: 4) {
-                        Text(server.title)
-                            .font(.headline)
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if server.isSmart {
-                            ContentBadgePill("Smart", symbol: "sparkles", tone: .accent)
-                        }
-                    }
-                }
-                Text(transitioning ? client.label : connected ? "Нажмите, чтобы отключиться" : "Нажмите, чтобы подключиться")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            } else {
-                Text("Добавьте подписку, чтобы начать")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-
+            Text(actionTitle)
+                .font(.headline)
+                .accessibilityHidden(true)
             if connected, let start = client.started {
                 SessionMetrics(start: start, traffic: client.traffic)
             }
+            if connected, let id = client.activeServerID,
+               let active = client.library.servers.first(where: { $0.id == id }) {
+                Text("Подключено через \(active.title)")
+                    .font(.subheadline)
+            }
+            if !expired, let server = client.current {
+                Button { showServers(reader) } label: {
+                    VStack(spacing: 3) {
+                        if !connected || client.activeServerID != server.id {
+                            Text("Выбрано · \(server.title)").font(.body.weight(.medium))
+                        }
+                        Label("Сменить сервер", systemImage: "globe")
+                            .font(.subheadline)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("vpn.servers")
+            }
         }
+        .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
-        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
     }
 
     // MARK: - Empty State & Subscription Usage
@@ -465,15 +491,10 @@ extension Root {
     private var emptyLocationsSection: some View {
         Section {
             VStack(spacing: 14) {
-                Image(systemName: "network.badge.shield.half.filled")
-                    .font(.system(size: 40))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(Color.drugLeaf)
-
                 VStack(spacing: 4) {
                     Text("Нет добавленных локаций")
                         .font(.headline)
-                    Text("Войдите в аккаунт iDrug или нажмите «+» в панели навигации, чтобы вставить ссылку или отсканировать QR.")
+                    Text("Войдите или добавьте подписку по ссылке, из файла или QR-кода. При первом подключении iOS запросит разрешение на создание профиля VPN.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -492,11 +513,21 @@ extension Root {
                     )
                     .frame(maxWidth: .infinity)
                 }
-                .contentPrimaryButton()
+                .contentSecondaryButton()
                 .disabled(client.signedIn && cannotEditLocations)
             }
             .padding(.vertical, 10)
+        } footer: {
+            Text("При обновлении подписки приложение обращается к её поставщику. Передачу идентификатора устройства можно настроить в разделе «Конфиденциальность».")
         }
+    }
+
+    private func usageText(_ used: Int64, total: Int64?) -> String {
+        let transferred = Usage.displayBytes(used)
+        if let total {
+            return String(localized: "\(transferred) из \(Usage.displayBytes(total))")
+        }
+        return String(localized: "\(transferred) · без лимита")
     }
 
     private var subscriptionSection: some View {
@@ -504,17 +535,21 @@ extension Root {
         return Section {
             DisclosureGroup(isExpanded: $expanded) {
                 if let date = usage?.until {
-                    LabeledContent("Действует до", value: formatRuDate(date))
+                    LabeledContent("Действует до", value: date.formatted(date: .abbreviated, time: .omitted))
                 } else if client.library.official, !client.expiry.isEmpty {
-                    LabeledContent("Действует до", value: formatISODate(client.expiry))
+                    LabeledContent("Действует до", value: subscriptionDate(client.expiry))
                 }
-                if let host = client.library.source?.host {
-                    LabeledContent("Источник", value: host)
+                if let last = UserDefaults.standard.object(forKey: "lastRefresh") as? Date {
+                    LabeledContent("Обновлено", value: last.formatted(date: .abbreviated, time: .shortened))
+                }
+                if let server = client.current {
+                    NavigationLink("Выбранный профиль") { ServerDetails(server: server) }
                 }
                 Button("Обновить сейчас", systemImage: "arrow.clockwise") {
                     client.run { try await client.reload() }
                 }
                 .disabled(cannotEditLocations)
+                RemoveLibraryButton(client: client)
             } label: {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -522,12 +557,12 @@ extension Root {
                             .font(.subheadline.weight(.semibold))
                             .symbolRenderingMode(.hierarchical)
                         Spacer()
-                        Text("\(client.library.servers.count) лок.")
+                        Text("\(client.library.servers.count.formatted()) лок.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     if let used = usage?.used {
-                        Text(Usage.formatBytes(used) + (usage?.total.map { " из " + Usage.formatBytes($0) } ?? " · без лимита"))
+                        Text(usageText(used, total: usage?.total))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         if let total = usage?.total, total > 0 {
@@ -557,70 +592,53 @@ extension Root {
                         Text("Избранные").tag(LocationFilter.favorites)
                     }
                 }
-                .pickerStyle(.segmented)
+                .adaptivePickerStyle(compact: dynamicTypeSize < .xxLarge)
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
             }
         }
     }
 
-    var filteredServers: [Server] {
-        client.library.servers.filter { item in
-            switch filter {
-            case .all: true
-            case .smart: item.isSmart
-            case .favorites: item.favorite
+    private var filteredServers: [Server] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return client.library.servers.filter { item in
+            if filter == .smart && !item.isSmart { return false }
+            if filter == .favorites && !item.favorite { return false }
+            return term.isEmpty || item.name.localizedStandardContains(term)
+                || item.kind.localizedStandardContains(term)
+        }
+    }
+
+    @ViewBuilder private func serverGroup(_ servers: [Server]) -> some View {
+        if useGrid {
+            let columns = [GridItem(.adaptive(minimum: 152), spacing: 10)]
+            LazyVGrid(columns: servers.count == 1 ? [GridItem(.flexible())] : columns, spacing: 10) {
+                ForEach(servers) { item in
+                    serverGridCard(item).modifier(removal(for: item))
+                }
+            }
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+        } else {
+            ForEach(servers) { item in
+                serverRow(item).modifier(removal(for: item))
             }
         }
     }
 
-    @ViewBuilder private var groupedLocationsGridSections: some View {
-        let list = filteredServers
-        let smartItems = list.filter(\.isSmart)
-        let directItems = list.filter { !$0.isSmart }
-        let columns = [GridItem(.adaptive(minimum: 152), spacing: 10)]
-
-        if !smartItems.isEmpty {
-            Section {
-                LazyVGrid(columns: smartItems.count == 1 ? [GridItem(.flexible())] : columns, spacing: 10) {
-                    ForEach(smartItems) { item in
-                        serverGridCard(item)
-                    }
-                }
-                .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-            } header: {
-                Label("Умная маршрутизация", systemImage: "sparkles")
-                    .font(.footnote.weight(.semibold))
-            }
-        }
-
-        if !directItems.isEmpty {
-            let grouped = Dictionary(grouping: directItems, by: \.family)
-            ForEach(grouped.keys.sorted(), id: \.self) { family in
-                Section {
-                    LazyVGrid(columns: columns, spacing: 10) {
-                        ForEach(grouped[family] ?? []) { item in
-                            serverGridCard(item)
-                        }
-                    }
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                } header: {
-                    Text(family)
-                }
-            }
-        }
+    private func removal(for server: Server) -> ServerRemoval {
+        ServerRemoval(client: client, id: server.id, title: server.title, deletionID: $deletionID)
     }
 
     private func serverGridCard(_ item: Server) -> some View {
         let selected = item.id == client.library.selected
-        let connectedHere = selected && client.status == .connected
+        let connectedHere = connected && client.activeServerID == item.id
         let accent = connectedHere ? Color.drugLime : Color.drugLeaf
 
         return ZStack(alignment: .topTrailing) {
             Button {
-                guard !client.vpnBusy else { return }
+                guard client.canSelectServer else { return }
+                latencyTask?.cancel()
                 client.selectServer(item.id, dns: dns, killSwitch: killSwitch)
             } label: {
                 VStack(alignment: .leading, spacing: 8) {
@@ -639,14 +657,14 @@ extension Root {
                             Image(systemName: "star.fill")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
-                                .accessibilityHidden(true)
+                                .accessibilityLabel("Избранное")
                         }
                         Spacer(minLength: 0)
                     }
                     .frame(minHeight: 30)
-                    .padding(.trailing, 36)
+                    .padding(.trailing, 44)
 
-                    Text(item.displayNameWithoutFlag)
+                    Text(item.displayNameWithoutFlag.isEmpty ? item.title : item.displayNameWithoutFlag)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.leading)
@@ -671,7 +689,7 @@ extension Root {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if selected {
+                    if selected || connectedHere {
                         Label(connectedHere ? "Подключено" : "Выбрано", systemImage: "checkmark.circle.fill")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(accent)
@@ -682,12 +700,11 @@ extension Root {
                 .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
             .buttonStyle(.plain)
-            .disabled(client.vpnBusy)
+            .disabled(!client.canSelectServer)
             .background(
                 selected ? Color.drugLeaf.opacity(0.12) : Color(uiColor: .secondarySystemGroupedBackground),
                 in: RoundedRectangle(cornerRadius: 18, style: .continuous)
             )
-            .adaptiveSelectionHaptic(trigger: selected)
             .accessibilityAddTraits(selected ? .isSelected : [])
             .contextMenu { serverMenuButtons(item) }
 
@@ -700,101 +717,52 @@ extension Root {
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
-            .accessibilityLabel("Действия: \(item.displayNameWithoutFlag)")
-        }
-    }
-
-    @ViewBuilder private var groupedLocationsListSections: some View {
-        let list = filteredServers
-        let smartItems = list.filter(\.isSmart)
-        let directItems = list.filter { !$0.isSmart }
-
-        if !smartItems.isEmpty {
-            Section {
-                ForEach(smartItems) { item in
-                    serverRow(item)
-                }
-            } header: {
-                Label("Умная маршрутизация", systemImage: "sparkles")
-                    .font(.footnote.weight(.semibold))
-            }
-        }
-
-        if !directItems.isEmpty {
-            let grouped = Dictionary(grouping: directItems, by: \.family)
-            ForEach(grouped.keys.sorted(), id: \.self) { family in
-                Section {
-                    ForEach(grouped[family] ?? []) { item in
-                        serverRow(item)
-                    }
-                } header: {
-                    Text(family)
-                }
-            }
+            .accessibilityLabel("Действия для \(item.title)")
         }
     }
 
     private func serverRow(_ item: Server) -> some View {
         let selected = item.id == client.library.selected
-        let connectedHere = selected && client.status == .connected
+        let connectedHere = connected && client.activeServerID == item.id
         let accent: Color = connectedHere ? .drugLime : .drugLeaf
 
         return Button {
-            guard !client.vpnBusy else { return }
+            guard client.canSelectServer else { return }
+            latencyTask?.cancel()
             client.selectServer(item.id, dns: dns, killSwitch: killSwitch)
         } label: {
-            HStack(spacing: 12) {
-                Text(item.flagEmoji)
-                    .font(.title3)
-                    .frame(width: 34, height: 34)
-                    .background(
-                        selected ? accent.opacity(0.18) : Color(uiColor: .tertiarySystemFill),
-                        in: Circle()
-                    )
-                    .accessibilityHidden(true)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(item.displayNameWithoutFlag)
-                            .font(.body.weight(selected ? .semibold : .regular))
-                            .foregroundStyle(selected ? accent : Color.primary)
-                            .multilineTextAlignment(.leading)
-
-                        if item.favorite {
-                            Image(systemName: "star.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.yellow)
-                        }
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Text(item.flagEmoji).font(.title3).accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.displayNameWithoutFlag.isEmpty ? item.title : item.displayNameWithoutFlag)
+                        .font(.body.weight(selected ? .semibold : .regular))
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text([item.isSmart ? "Smart" : nil, item.family, item.metadataDetail]
+                        .compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if selected || connectedHere {
+                        Label(connectedHere ? "Подключено" : "Выбрано",
+                              systemImage: connectedHere ? "checkmark.shield.fill" : "checkmark.circle.fill")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(accent)
                     }
-
-                    HStack(spacing: 6) {
-                        if item.isSmart {
-                            Text("Smart")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Color.drugMint)
-                            Text("·").foregroundStyle(.tertiary)
-                        }
-                        Text(item.family)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        if let detail = item.metadataDetail {
-                            Text("·").foregroundStyle(.tertiary)
-                            Text(detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                    if dynamicTypeSize.isAccessibilitySize, let ms = latency[item.id] {
+                        latencyBadge(ms)
                     }
                 }
-
-                Spacer(minLength: 4)
-
-                if let ms = latency[item.id] {
+                Spacer(minLength: 0)
+                if item.favorite {
+                    Image(systemName: "star.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                        .accessibilityLabel("Избранное")
+                }
+                if !dynamicTypeSize.isAccessibilitySize, let ms = latency[item.id] {
                     latencyBadge(ms)
-                }
-                if selected {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(accent)
-                        .accessibilityLabel(connectedHere ? "Подключено" : "Выбрано")
                 }
             }
             .padding(.vertical, 3)
@@ -807,8 +775,8 @@ extension Root {
                 ? accent.opacity(connectedHere ? 0.16 : 0.11)
                 : Color(uiColor: .secondarySystemGroupedBackground)
         )
-        .adaptiveSelectionHaptic(trigger: selected)
         .accessibilityAddTraits(selected ? .isSelected : [])
+        .disabled(!client.canSelectServer)
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
                 toggleFavorite(item)
@@ -819,18 +787,19 @@ extension Root {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
-                confirmation = .deleteServer(item)
+                deletionID = item.id
             } label: {
                 Label("Удалить", systemImage: "trash")
             }
-            .disabled(cannotEditLocations)
+            .disabled(client.locationRemovalBlocked)
 
             Button {
-                Task { latency[item.id] = (try? await item.measure()) ?? -1 }
+                measure([item])
             } label: {
                 Label("Пинг", systemImage: "speedometer")
             }
             .tint(.drugLeaf)
+            .disabled(testing || item.wire)
         }
         .contextMenu {
             serverMenuButtons(item)
@@ -845,10 +814,11 @@ extension Root {
         }
 
         Button {
-            Task { latency[item.id] = (try? await item.measure()) ?? -1 }
+            measure([item])
         } label: {
             Label("Проверить задержку", systemImage: "speedometer")
         }
+        .disabled(testing || item.wire)
 
         Button {
             inspectingServer = item
@@ -859,11 +829,11 @@ extension Root {
         Divider()
 
         Button(role: .destructive) {
-            confirmation = .deleteServer(item)
+            deletionID = item.id
         } label: {
             Label("Удалить локацию", systemImage: "trash")
         }
-        .disabled(cannotEditLocations)
+        .disabled(client.locationRemovalBlocked)
     }
 
     private func toggleFavorite(_ item: Server) {
@@ -876,84 +846,107 @@ extension Root {
 
     @ViewBuilder private func latencyBadge(_ ms: Int) -> some View {
         let color: Color = ms < 0 ? .secondary : ms < 120 ? .drugMint : ms < 260 ? .orange : .red
-        Text(ms < 0 ? "—" : "\(ms) мс")
+        Text(ms < 0 ? "—" : String(localized: "\(ms.formatted()) мс"))
             .font(.caption2.monospacedDigit().weight(.semibold))
             .foregroundStyle(color)
+            .accessibilityLabel(ms < 0 ? Text("Нет ответа TCP") : Text("Задержка \(ms.formatted()) мс"))
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(color.opacity(0.13), in: Capsule())
     }
 
-    func formatRuDate(_ date: Date) -> String {
-        date.formatted(.dateTime.day().month(.abbreviated).year().locale(Locale(identifier: "ru_RU")))
-    }
+}
 
-    func formatISODate(_ raw: String) -> String {
-        let prefix = String(raw.prefix(10))
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.dateFormat = "yyyy-MM-dd"
-        if let date = fmt.date(from: prefix) {
-            return formatRuDate(date)
-        }
-        return prefix
-    }
+private struct ServerRemoval: ViewModifier {
+    let client: Client
+    let id: String
+    let title: String
+    @Binding var deletionID: String?
 
-    func formatBytes<T: BinaryInteger>(_ count: T) -> String {
-        if count == 0 { return "0 Б" }
-        var n = Double(count), i = 0
-        let units = ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"]
-        while n >= 1024 && i < units.count - 1 {
-            n /= 1024
-            i += 1
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            "Удалить «\(title)»?",
+            isPresented: Binding(
+                get: { deletionID == id },
+                set: { if !$0 && deletionID == id { deletionID = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Удалить", role: .destructive) {
+                guard !client.locationRemovalBlocked, client.library.servers.contains(where: { $0.id == id }) else { return }
+                if client.library.servers.count == 1 {
+                    client.run { try await client.removeAllLocations() }
+                } else {
+                    client.edit { lib in
+                        lib.servers.removeAll { $0.id == id }
+                        if lib.selected == id { lib.selected = lib.servers.first?.id ?? "" }
+                    }
+                }
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            if client.library.servers.count == 1 {
+                Text("Это последняя локация. Ссылка подписки и профиль VPN также будут удалены с iPhone.")
+            } else {
+                Text("Локация будет удалена с iPhone. При обновлении подписки она может вернуться.")
+            }
         }
-        return n.formatted(
-            .number
-                .locale(Locale(identifier: "ru_RU"))
-                .precision(.fractionLength(i == 0 ? 0 : 1))
-        ) + " " + units[i]
     }
+}
+
+private func subscriptionDate(_ raw: String) -> String {
+    let prefix = String(raw.prefix(10))
+    let format = Date.ISO8601FormatStyle().year().month().day()
+    guard let date = try? format.parse(prefix) else { return prefix }
+    var display = Date.FormatStyle.dateTime.day().month(.abbreviated).year()
+    display.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+    return date.formatted(display)
+}
+
+extension Root {
+    func formatISODate(_ raw: String) -> String { subscriptionDate(raw) }
 }
 
 struct ServerInspectorSheet: View {
     let server: Server
     @Environment(\.dismiss) private var dismiss
 
-    private var endpointText: String {
-        if let ep = server.endpointAddress() {
-            return "\(ep.host):\(ep.port)"
-        }
-        return "Встроенная конфигурация"
-    }
-
     var body: some View {
         NavigationStack {
-            List {
-                Section("Основное") {
-                    LabeledContent("Название", value: server.title)
-                    LabeledContent("Протокол", value: server.family)
-                    if let transport = server.metadataDetail {
-                        LabeledContent("Транспорт", value: transport)
+            ServerDetails(server: server)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Готово") { dismiss() }
                     }
-                    LabeledContent("Режим", value: server.isSmart ? "Smart-маршрутизация" : "Прямой туннель")
-                    LabeledContent("Узел", value: endpointText)
-                    LabeledContent("Размер профиля", value: "\(max(1, server.config.count / 1024)) КиБ")
                 }
-                Section {
-                    Text("Секретные ключи, UUID и пароли скрыты из предпросмотра для безопасности.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .navigationTitle("Параметры профиля")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Готово") { dismiss() }
-                }
-            }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+    }
+}
+
+private struct ServerDetails: View {
+    let server: Server
+
+    var body: some View {
+        List {
+            Section("Основное") {
+                LabeledContent("Название", value: server.title)
+                LabeledContent("Протокол", value: server.family)
+                if let transport = server.metadataDetail {
+                    LabeledContent("Транспорт", value: transport)
+                }
+                LabeledContent("Режим", value: server.isSmart ? String(localized: "Smart-маршрутизация") : String(localized: "Прямой туннель"))
+                LabeledContent("Размер профиля", value: String(localized: "\(max(1, server.config.count / 1024).formatted()) КиБ"))
+            }
+            Section {
+                Text("Секретные ключи, UUID и пароли скрыты из предпросмотра для безопасности.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .privacySensitive()
+        .navigationTitle("Параметры профиля")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

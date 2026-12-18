@@ -2,349 +2,378 @@ import SwiftUI
 
 struct SupportChat: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var draft = ""
-    @State private var category = "connection"
-    @State private var ticket: SupportTicket?
-    @State private var waiting = false
-    @State private var notice = ""
-    @State private var noticeIsError = false
-    @State private var guest: String?
-    @State private var owner = Vault.token
-    @State private var confirmDiscard = false
 
-    private struct TopicOption: Identifiable {
+    private enum Request: Equatable {
+        case refresh
+        case send
+    }
+
+    private enum ScrollTarget: Hashable {
+        case message(UInt64)
+        case topic
+        case error
+        case sent
+    }
+
+    private struct Topic: Identifiable {
         let id: String
-        let title: String
+        let title: LocalizedStringKey
         let symbol: String
     }
 
-    private let topics: [TopicOption] = [
-        TopicOption(id: "connection", title: "Подключение", symbol: "bolt.shield"),
-        TopicOption(id: "payment", title: "Оплата", symbol: "creditcard"),
-        TopicOption(id: "devices", title: "Устройства", symbol: "laptopcomputer.and.iphone"),
-        TopicOption(id: "account", title: "Аккаунт", symbol: "person.crop.circle"),
-        TopicOption(id: "other", title: "Другое", symbol: "ellipsis.bubble")
+    private static let topics = [
+        Topic(id: "connection", title: "Подключение", symbol: "bolt.shield"),
+        Topic(id: "payment", title: "Оплата", symbol: "creditcard"),
+        Topic(id: "devices", title: "Устройства", symbol: "laptopcomputer.and.iphone"),
+        Topic(id: "account", title: "Аккаунт", symbol: "person.crop.circle"),
+        Topic(id: "other", title: "Другое", symbol: "ellipsis.bubble")
     ]
 
-    private var count: Int {
-        draft.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count
+    @State private var draft = ""
+    @State private var category = "connection"
+    @State private var ticket: SupportTicket?
+    @State private var pending: Request? = .refresh
+    @State private var errorMessage: String?
+    @State private var sentWithoutHistory = false
+    @State private var guest: String?
+    // A sheet belongs to the identity that opened it, including anonymous guests.
+    @State private var owner = Vault.token
+    @State private var invalidSession = false
+    @State private var confirmDiscard = false
+
+    private var hasActiveTicket: Bool { ticket?.status == "open" }
+    private var shouldPoll: Bool {
+        scenePhase == .active && pending == nil && hasActiveTicket && !invalidSession
     }
 
-    private var categoryTitle: String {
-        topics.first(where: { $0.id == category })?.title ?? "Другое"
-    }
-
-    private var hasActiveTicket: Bool {
-        ticket?.status == "open"
-    }
-
-    @MainActor private func sync(post: Bool = false, silent: Bool = false) async {
-        guard !waiting else { return }
-        if !silent {
-            waiting = true
-            notice = ""
-            noticeIsError = false
-        }
-        defer { if !silent { waiting = false } }
-        let api = ApiClient.shared
-        do {
-            guard owner == Vault.token else { throw ApiError.stale }
-            if owner == nil && guest == nil {
-                let previous = Vault.read("guest").flatMap { String(data: $0, encoding: .utf8) }
-                let fresh: String
-                do {
-                    fresh = try await api.getSupportGuestSession(previous: previous)
-                } catch ApiError.expired where previous != nil {
-                    fresh = try await api.getSupportGuestSession(previous: nil)
-                }
-                guard owner == Vault.token else { throw ApiError.stale }
-                try Vault.save("guest", Data(fresh.utf8))
-                guest = fresh
-            }
-            guard owner == Vault.token else { throw ApiError.stale }
-            let next: SupportTicket?
-            if post {
-                let active = ticket?.status == "open" ? ticket?.id : nil
-                next = try await api.send(draft, category: category, token: owner, guest: guest, current: active)
-                guard owner == Vault.token else { throw ApiError.stale }
-                draft = ""
-                if next == nil {
-                    notice = "Сообщение отправлено. Обновляем чат…"
-                    noticeIsError = false
-                    if let updated = try? await api.conversation(owner, guest), owner == Vault.token {
-                        ticket = updated
-                    }
-                    return
-                }
-            } else {
-                next = try await api.conversation(owner, guest)
-            }
-            guard owner == Vault.token else { throw ApiError.stale }
-            ticket = next
-            if let cat = next?.category, !cat.isEmpty {
-                category = cat
-            }
-        } catch ApiError.stale {
-            ticket = nil
-            guest = nil
-            notice = "Аккаунт изменился. Откройте поддержку заново."
-            noticeIsError = true
-        } catch is CancellationError {
-            return
-        } catch ApiError.expired where owner == nil {
-            guest = nil
-            if !silent {
-                notice = "Гостевая сессия истекла. Нажмите «Обновить»."
-                noticeIsError = true
-            }
-        } catch {
-            if !silent {
-                notice = error.localizedDescription
-                noticeIsError = true
-            }
-        }
+    private var scrollTarget: ScrollTarget? {
+        if errorMessage != nil { return .error }
+        if sentWithoutHistory { return .sent }
+        if !hasActiveTicket { return .topic }
+        return ticket?.messages.last.map { .message($0.id) }
     }
 
     var body: some View {
         NavigationStack {
             ScrollViewReader { reader in
                 ScrollView {
-                    LazyVStack(spacing: 12) {
-                        if ticket?.messages.isEmpty != false {
-                            if waiting {
-                                ProgressView("Загрузка чата…")
-                                    .padding(.top, 56)
-                            } else {
-                                topicOnboardingCard
-                            }
-                        } else {
-                            if let status = ticket?.status, !status.isEmpty {
-                                ContentBadgePill(
-                                    status == "open" ? "Диалог открыт · \(categoryTitle)" : "Обращение закрыто",
-                                    symbol: status == "open" ? "bubble.left.and.bubble.right.fill" : "checkmark.seal",
-                                    tone: status == "open" ? .accent : .neutral
-                                )
-                                .padding(.top, 4)
-                            }
-                            ForEach(ticket?.messages ?? []) { entry in
-                                messageBubble(entry)
-                                    .id(entry.id)
-                            }
+                    LazyVStack(spacing: 16) {
+                        if hasActiveTicket { conversationHeader }
+                        ForEach(ticket?.messages ?? []) { entry in
+                            SupportMessage(entry: entry)
+                                .id(ScrollTarget.message(entry.id))
+                        }
+                        if !hasActiveTicket { conversationHeader.id(ScrollTarget.topic) }
+                        if let errorMessage {
+                            Label(errorMessage, systemImage: "exclamationmark.triangle")
+                                .font(.callout)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .id(ScrollTarget.error)
+                        } else if sentWithoutHistory {
+                            Text("Сообщение отправлено. Обновите чат, чтобы увидеть его.")
+                                .id(ScrollTarget.sent)
+                                .font(.callout)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                    .padding()
                 }
-                .onChange(of: ticket?.messages.last?.id) { last in
-                    if let last {
-                        if reduceMotion {
-                            reader.scrollTo(last, anchor: .bottom)
-                        } else {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                reader.scrollTo(last, anchor: .bottom)
-                            }
-                        }
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: scrollTarget) { target in
+                    guard let target else { return }
+                    withAnimation(reduceMotion ? nil : .default) {
+                        reader.scrollTo(target, anchor: .bottom)
                     }
                 }
             }
             .background(Color(uiColor: .systemGroupedBackground))
-            .scrollDismissesKeyboard(.interactively)
-            .safeAreaInset(edge: .bottom) { composerBar }
+            .safeAreaInset(edge: .bottom) {
+                SupportComposer(
+                    draft: $draft, sending: pending == .send,
+                    canSubmit: pending == nil && !invalidSession,
+                    send: { request(.send) }
+                )
+            }
             .navigationTitle("Поддержка")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Закрыть") {
-                        if count > 0 {
-                            confirmDiscard = true
-                        } else {
-                            dismiss()
-                        }
+                        if draft.isEmpty { dismiss() } else { confirmDiscard = true }
                     }
-                    .disabled(waiting)
+                    .disabled(pending == .send)
+                    .confirmationDialog("Сбросить черновик?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                        Button("Закрыть без отправки", role: .destructive) { dismiss() }
+                        Button("Продолжить редактирование", role: .cancel) {}
+                    } message: {
+                        Text("Неотправленное сообщение будет потеряно.")
+                    }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    if waiting {
-                        ProgressView()
+                    if pending == .refresh {
+                        ProgressView().accessibilityLabel("Обновление чата")
                     } else {
-                        Button("Обновить", systemImage: "arrow.clockwise") {
-                            Task { await sync() }
+                        Button { request(.refresh) } label: {
+                            Label("Обновить", systemImage: "arrow.clockwise")
                         }
+                        .disabled(pending != nil || invalidSession)
                     }
                 }
             }
-            .confirmationDialog("Сбросить черновик?", isPresented: $confirmDiscard, titleVisibility: .visible) {
-                Button("Закрыть без отправки", role: .destructive) { dismiss() }
-                Button("Продолжить", role: .cancel) {}
-            } message: {
-                Text("Неотправленное сообщение будет потеряно.")
+            .task(id: pending) { [pending] in
+                guard let pending else { return }
+                await sync(pending)
             }
-            .task { await sync() }
-            .task(id: hasActiveTicket) {
-                guard hasActiveTicket else { return }
-                while !Task.isCancelled {
+            .task(id: shouldPoll) {
+                while shouldPoll && !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(10)) } catch { return }
-                    await sync(post: false, silent: true)
+                    guard shouldPoll, !Task.isCancelled else { return }
+                    await sync(nil)
                 }
             }
         }
-        .interactiveDismissDisabled(waiting || count > 0)
+        .redacted(reason: scenePhase == .active ? [] : .privacy)
+        .onChange(of: scenePhase) { phase in
+            if phase == .active, owner != Vault.token { invalidateSession() }
+        }
+        .interactiveDismissDisabled(pending == .send || !draft.isEmpty)
     }
 
-    // MARK: - Topic Picker Onboarding (1:1 Android SupportSheet Topics)
-
-    private var topicOnboardingCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(spacing: 6) {
-                Image(systemName: "bubble.left.and.bubble.right.fill")
-                    .font(.system(size: 38))
-                    .symbolRenderingMode(.hierarchical)
+    @ViewBuilder private var conversationHeader: some View {
+        if hasActiveTicket {
+            let topic = Self.topics.first { $0.id == category }
+            VStack(spacing: 4) {
+                Label("Диалог открыт", systemImage: "bubble.left.and.bubble.right.fill")
+                    .font(.headline)
                     .foregroundStyle(Color.drugMint)
-                Text("Поддержка iDrug")
-                    .font(.title3.weight(.bold))
-                Text("Выберите тему и опишите вопрос — оператор ответит прямо здесь.")
+                Text(topic?.title ?? "Другое")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.top, 12)
-
-            Picker("Тема", selection: $category) {
-                ForEach(topics) { item in
-                    Label(item.title, systemImage: item.symbol).tag(item.id)
-                }
-            }
-            .pickerStyle(.menu)
-            .adaptiveSelectionHaptic(trigger: category)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        }
-        .padding(.vertical, 8)
-    }
-
-    // MARK: - Message Bubbles with Local Timestamps
-
-    private func messageBubble(_ entry: ChatMessage) -> some View {
-        let mine = ["user", "client"].contains(entry.sender)
-        let timeText = formatTimestamp(entry.createdAt)
-        return HStack {
-            if mine { Spacer(minLength: 48) }
-            VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(mine ? "Вы" : "Поддержка")
-                        .font(.caption2.weight(.semibold))
-                    if !timeText.isEmpty {
-                        Text(timeText)
-                            .font(.caption2.monospacedDigit())
-                    }
-                }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 4)
-
-                Text(entry.body)
-                    .font(.body)
-                    .foregroundStyle(mine ? Color.white : Color.primary)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(
-                        mine ? AnyShapeStyle(Color.drugForest) : AnyShapeStyle(Color(uiColor: .secondarySystemGroupedBackground)),
-                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    )
-            }
-            if !mine { Spacer(minLength: 48) }
-        }
-    }
-
-    private func formatTimestamp(_ raw: String) -> String {
-        guard !raw.isEmpty else { return "" }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let date = iso.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
-        guard let date else { return "" }
-        return date.formatted(date: .omitted, time: .shortened)
-    }
-
-    // MARK: - Single-Layer Liquid Glass Composer (ZERO Glass-on-Glass)
-
-    private var composerBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !notice.isEmpty {
-                Text(notice)
-                    .font(.caption)
-                    .foregroundStyle(noticeIsError ? .red : .secondary)
-                    .padding(.horizontal, 6)
-            }
-
-            HStack(spacing: 8) {
-                if hasActiveTicket {
-                    Label(categoryTitle, systemImage: "tag.fill")
-                        .font(.caption.weight(.medium))
+            .accessibilityElement(children: .combine)
+        } else if pending == .refresh && ticket == nil {
+            Text("Загрузка чата…").foregroundStyle(.secondary)
+        } else if !invalidSession {
+            VStack(spacing: 8) {
+                if ticket?.status == "closed" {
+                    Label("Обращение закрыто", systemImage: "checkmark.seal")
+                        .font(.headline)
+                    Text("Выберите тему для нового обращения.")
+                } else {
+                    Image(systemName: "bubble.left.and.bubble.right.fill")
+                        .font(.largeTitle)
+                        .foregroundStyle(Color.drugMint)
+                        .accessibilityHidden(true)
+                    Text("Чем мы можем помочь?")
+                        .font(.title2.bold())
+                        .accessibilityAddTraits(.isHeader)
+                    Text("Выберите тему и опишите вопрос. Ответ появится в этом чате.")
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
-                } else if ticket?.messages.isEmpty == false {
-                    Menu {
-                        Picker("Тема", selection: $category) {
-                            ForEach(topics) { item in
-                                Text(item.title).tag(item.id)
-                            }
-                        }
-                    } label: {
-                        Label(categoryTitle, systemImage: "tag")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                }
+                Picker("Тема", selection: $category) {
+                    ForEach(Self.topics) { item in
+                        Label(item.title, systemImage: item.symbol).tag(item.id)
                     }
                 }
-
-                Spacer()
-
-                if count > 3600 {
-                    Text("\(count) / 4000")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(count > 4000 ? .red : .secondary)
-                }
+                .pickerStyle(.menu)
+                .frame(minHeight: 44)
+                .adaptiveSelectionHaptic(trigger: category)
+                .disabled(pending != nil)
             }
+            .multilineTextAlignment(.center)
+        }
+    }
 
-            HStack(alignment: .bottom, spacing: 10) {
+    private func invalidateSession() {
+        invalidSession = true
+        ticket = nil
+        guest = nil
+        errorMessage = String(localized: "Аккаунт изменился. Откройте поддержку заново.")
+    }
+
+    private func request(_ action: Request) {
+        guard pending == nil, !invalidSession else { return }
+        errorMessage = nil
+        sentWithoutHistory = false
+        pending = action
+    }
+
+    // Reject a late poll even in the interval before SwiftUI cancels its task.
+    private func checkSession(_ action: Request?) throws {
+        try Task.checkCancellation()
+        guard pending == action, !invalidSession else { throw CancellationError() }
+        guard owner == Vault.token else { throw ApiError.stale }
+    }
+
+    private func prepareGuest(_ action: Request?) async throws {
+        guard owner == nil, guest == nil else { return }
+        let previous = Vault.read("guest").flatMap { String(data: $0, encoding: .utf8) }
+        let fresh: String
+        do {
+            fresh = try await ApiClient.shared.getSupportGuestSession(previous: previous)
+        } catch ApiError.expired where previous != nil {
+            try checkSession(action)
+            fresh = try await ApiClient.shared.getSupportGuestSession(previous: nil)
+        }
+        try checkSession(action)
+        try Vault.save("guest", Data(fresh.utf8))
+        guest = fresh
+    }
+
+    private func sync(_ action: Request?) async {
+        defer { if action != nil && pending == action { pending = nil } }
+        let api = ApiClient.shared
+        do {
+            try checkSession(action)
+            try await prepareGuest(action)
+            try checkSession(action)
+            var next: SupportTicket?
+            if action == .send {
+                let message = draft
+                let active = hasActiveTicket ? ticket?.id : nil
+                next = try await api.send(message, category: category, token: owner, guest: guest, current: active)
+                try checkSession(action)
+                if draft == message { draft = "" }
+                if next == nil {
+                    // A successful POST may have an empty body. Never resend it to fetch history.
+                    let history = try? await api.conversation(owner, guest)
+                    try checkSession(action)
+                    guard let history else {
+                        sentWithoutHistory = true
+                        return
+                    }
+                    next = history
+                }
+            } else {
+                next = try await api.conversation(owner, guest)
+                try checkSession(action)
+            }
+            ticket = next
+            if let next, next.status == "open" {
+                category = next.category.isEmpty ? "other" : next.category
+            } else if !Self.topics.contains(where: { $0.id == category }) {
+                category = "other"
+            }
+            if next != nil { sentWithoutHistory = false }
+        } catch {
+            guard !Task.isCancelled, pending == action, !(error is CancellationError) else { return }
+            if owner != Vault.token {
+                invalidateSession()
+            } else if case ApiError.expired = error {
+                ticket = nil
+                guest = nil
+                invalidSession = owner != nil
+                errorMessage = invalidSession
+                    ? String(localized: "Сессия истекла. Войдите снова.")
+                    : String(localized: "Гостевая сессия истекла. Нажмите «Обновить».")
+            } else if action != nil {
+                errorMessage = action == .send
+                    ? String(localized: "Отправка не подтверждена. Обновите чат перед повторной отправкой.")
+                    : String(localized: "Не удалось загрузить чат. Нажмите «Обновить».")
+            }
+        }
+    }
+}
+
+private struct SupportMessage: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let entry: ChatMessage
+
+    private var mine: Bool { entry.sender == "user" || entry.sender == "client" }
+
+    private var timestamp: Date? {
+        let raw = entry.createdAt
+        guard !raw.isEmpty else { return nil }
+        return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw))
+            ?? (try? Date.ISO8601FormatStyle().parse(raw))
+    }
+
+    var body: some View {
+        let time = timestamp
+        VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+                HStack { metadata(time) }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: mine ? .trailing : .leading, spacing: 2) { metadata(time) }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 4)
+
+            Text(verbatim: entry.body)
+                .textSelection(.enabled)
+                .privacySensitive()
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .foregroundStyle(mine ? Color.white : Color.primary)
+                .background(
+                    mine ? Color.drugForest : Color(uiColor: .secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                )
+        }
+        .padding(mine ? .leading : .trailing, typeSize.isAccessibilitySize ? 0 : 32)
+        .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private func metadata(_ timestamp: Date?) -> some View {
+        if mine { Text("Вы").bold() } else { Text("Поддержка").bold() }
+        if let timestamp {
+            Text(timestamp, format: .dateTime.hour().minute()).monospacedDigit()
+        }
+    }
+}
+
+private struct SupportComposer: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var height
+    @Binding var draft: String
+    let sending: Bool
+    let canSubmit: Bool
+    let send: () -> Void
+
+    var body: some View {
+        let count = draft.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count
+        let compact = height == .compact || typeSize.isAccessibilitySize
+        VStack(alignment: .leading, spacing: 4) {
+            if count > 3600 {
+                Text(verbatim: "\(count.formatted()) / \(4000.formatted())")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(count > 4000 ? Color.red : Color.secondary)
+                    .accessibilityLabel("Введено символов \(count) из 4000")
+            }
+            HStack(alignment: .bottom, spacing: 8) {
                 TextField("Сообщение…", text: $draft, axis: .vertical)
-                    .lineLimit(1...6)
+                    .lineLimit(1...(compact ? 2 : 5))
                     .textFieldStyle(.roundedBorder)
-                    .font(.body)
+                    .frame(minHeight: 44)
+                    .privacySensitive()
                     .accessibilityLabel("Сообщение")
+                    .disabled(sending)
 
-                if waiting {
+                if sending {
                     ProgressView()
                         .frame(width: 44, height: 44)
+                        .accessibilityLabel("Отправка сообщения")
                 } else {
-                    let canSend = (1...4000).contains(count)
-                    Button {
-                        Task { await sync(post: true) }
-                    } label: {
-                        Image(systemName: "arrow.up")
+                    Button(action: send) {
+                        Label("Отправить", systemImage: "arrow.up")
+                            .labelStyle(.iconOnly)
                             .font(.body.weight(.semibold))
                             .frame(minWidth: 30, minHeight: 30)
                     }
                     .buttonStyle(.borderedProminent)
                     .circularBorderShape()
                     .tint(Color.drugForest)
-                    .disabled(!canSend)
-                    .accessibilityLabel("Отправить")
+                    .frame(minWidth: 44, minHeight: 44)
+                    .disabled(!canSubmit || !(1...4000).contains(count))
                 }
             }
         }
-        .padding(12)
+        .padding(10)
         .chatComposerSurface()
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
-        .disabled(waiting)
     }
 }

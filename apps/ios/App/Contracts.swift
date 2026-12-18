@@ -59,6 +59,10 @@ struct Usage: Codable, Sendable {
     }
 
     nonisolated static func formatBytes<T: BinaryInteger>(_ value: T) -> String {
+        formatBytes(value, localizeUnit: { $0 })
+    }
+
+    nonisolated static func formatBytes<T: BinaryInteger>(_ value: T, localizeUnit: (String) -> String) -> String {
         let units = ["Б", "КБ", "МБ", "ГБ", "ТБ"]
         var n = Double(UInt64(clamping: value))
         var idx = 0
@@ -66,7 +70,8 @@ struct Usage: Codable, Sendable {
             n /= 1024
             idx += 1
         }
-        return idx == 0 ? "\(Int(n)) Б" : String(format: "%.1f %@", n, units[idx])
+        let unit = localizeUnit(units[idx])
+        return idx == 0 ? "\(Int(n)) \(unit)" : String(format: "%.1f %@", n, unit)
     }
 }
 
@@ -94,16 +99,21 @@ enum SubscriptionIdentity {
         return fields
     }
 
+    static let deviceLimit = NSLocalizedString("Достигнут лимит устройств. Отвяжите ненужное устройство в разделе «Профиль».", comment: "HWID limit")
+    static let deviceRevoked = NSLocalizedString("Сервер отозвал доступ для этого устройства.", comment: "HWID revoked")
+    static let deviceRequired = NSLocalizedString("Сервер не принял HWID. Для внешней подписки включите передачу HWID при импорте и обновите её.", comment: "HWID required")
+    static let messages = [deviceLimit, deviceRevoked, deviceRequired]
+
     static func problem(headers: [String], data: Data) -> String? {
         let snippet = String(decoding:data.prefix(8192),as:UTF8.self)
         let decoded = Data(base64Encoded:snippet.trimmingCharacters(in:.whitespacesAndNewlines)).map { String(decoding:$0,as:UTF8.self) } ?? ""
         let text = (headers + [snippet,decoded]).joined(separator:" ").lowercased()
         if ["device_limit","hwid_limit","device-limit","лимит устройств"].contains(where:text.contains) {
-            return "Достигнут лимит устройств. Отвяжите ненужное устройство в разделе «Аккаунт»."
+            return deviceLimit
         }
-        if text.contains("hwid_revoked") { return "Сервер отозвал доступ для этого устройства." }
+        if text.contains("hwid_revoked") { return deviceRevoked }
         if text.contains("hwid_required") || text.contains("hwid_header_required") || (text.contains("hwid") && text.contains("поддержк")) {
-            return "Сервер не принял HWID. Для внешней подписки включите передачу HWID при импорте и обновите её."
+            return deviceRequired
         }
         return nil
     }
@@ -134,5 +144,216 @@ enum SupportPayload {
             unique[mid] = ChatMessage(id:mid,sender:row["sender"] as? String ?? "",body:body,createdAt:row["created_at"] as? String ?? "")
         }
         return SupportTicket(id:id,status:root["status"] as? String ?? "",category:root["category"] as? String ?? "",messages:unique.values.sorted { $0.id < $1.id })
+    }
+}
+
+/// A provider checkpoint has a fixed prefix, followed by an optional error code and a private note.
+struct TunnelCheckpoint: Codable, Equatable {
+    static let coreBoundary = "--- Core (Xray/AWG) ---"
+    let attempt: Int
+    let name: String
+    let kib: UInt64
+    let peakBytes: UInt64?
+    let code: Int?
+
+    init?(_ line: String) {
+        let fields = line.split(separator: " ", maxSplits: 5)
+        guard fields.count >= 5, fields[1].first == "#",
+              let id = Int(fields[1].dropFirst()), id >= 0,
+              let stage = TunnelJournal.Stage(rawValue: String(fields[2])),
+              let value = UInt64(fields[3]), fields[4] == "KiB" else { return nil }
+        attempt = id
+        name = stage.rawValue
+        kib = value
+        var note = fields.count == 6 ? fields[5] : Substring()
+        if note.hasPrefix("code=") {
+            let prefix = note.prefix(while: { $0 != " " })
+            code = Int(prefix.dropFirst(5))
+            note = note.dropFirst(prefix.count + 1)
+        } else {
+            code = nil
+        }
+        let marker = "· peakBytes="
+        peakBytes = note.hasPrefix(marker) ? UInt64(note.dropFirst(marker.count).prefix(while: { $0 != " " })) : nil
+    }
+
+    var description: String {
+        let stage = TunnelJournal.Stage(rawValue: name)?.rawValue ?? "unknown"
+        let detail = code.map { " code=\($0)" } ?? ""
+        return "\(stage) \(kib) KiB" + detail
+    }
+
+    static func date(_ line: String) -> Date? {
+        guard let stamp = line.split(separator: " ", maxSplits: 1).first else { return nil }
+        return try? Date.ISO8601FormatStyle(includingFractionalSeconds: stamp.contains(".")).parse(String(stamp))
+    }
+
+    /// HTTP clears the in-process rings but cannot remove the extension's on-disk journal.
+    static func afterClear(_ lines: [String], cutoff: Date?) -> [String] {
+        guard let cutoff else { return lines }
+        let boundary = lines.firstIndex(of: coreBoundary) ?? lines.endIndex
+        let fresh = lines[..<boundary].filter { date($0).map { $0 > cutoff } == true }
+        return fresh + lines[boundary...]
+    }
+
+    /// A system reconnect can reuse the same provider configuration, including its attempt number.
+    static func latestRun(_ lines: [String], attempt: Int?, during window: ClosedRange<Date>? = nil) -> [Self] {
+        guard let attempt, attempt > 0 else { return [] }
+        var result = [Self]()
+        for line in lines {
+            if line == coreBoundary { break }
+            guard let item = Self(line) else { continue }
+            if let window {
+                guard let stamp = date(line), window.contains(stamp) else { continue }
+            }
+            if item.name == TunnelJournal.Stage.start.rawValue {
+                result = item.attempt == attempt ? [item] : []
+            } else if item.attempt == attempt, !result.isEmpty {
+                result.append(item)
+            }
+        }
+        return Array(result.suffix(12))
+    }
+}
+
+/// Only typed counters leave the journal. Never forward a free-form event, URL or provider note.
+struct DiagnosticSummary {
+    let events: Int
+    let peakBytes: UInt64?
+    let stages: [String]
+
+    init(_ lines: [String]) {
+        events = lines.count
+        var peak: UInt64?
+        var steps = [String]()
+        for line in lines {
+            if line == TunnelCheckpoint.coreBoundary { break }
+            if let item = TunnelCheckpoint(line) {
+                steps.append(item.description)
+                if let value = item.peakBytes { peak = max(peak ?? 0, value) }
+            } else if let range = line.range(of: " · peakBytes=", options: .backwards),
+                      let value = UInt64(line[range.upperBound...]) {
+                peak = max(peak ?? 0, value)
+            }
+        }
+        peakBytes = peak
+        stages = Array(steps.suffix(12))
+    }
+
+    var description: String {
+        var result = ["events=\(events)"]
+        if let peakBytes { result.append("peakBytes=\(peakBytes)") }
+        return (result + stages).joined(separator: "\n")
+    }
+}
+
+/// The previous sample remains useful after a disconnect. Never re-export a stored log string.
+struct TunnelMemorySnapshot: Codable {
+    let currentBytes: UInt64
+    let peakBytes: UInt64
+    let systemPeak: Bool
+    let heapBytes: UInt64?
+    let goroutines: Int?
+    let tcp: Int?
+    let udp: Int?
+    var dw: UInt64? = nil
+
+    var description: String {
+        var fields = ["currentBytes=\(currentBytes)", "peakBytes=\(peakBytes)", "systemPeak=\(systemPeak)"]
+        if let heapBytes { fields.append("heapBytes=\(heapBytes)") }
+        if let goroutines { fields.append("goroutines=\(goroutines)") }
+        if let tcp, let udp { fields.append("tcp=\(tcp) udp=\(udp)") }
+        if let dw { fields.append("dw=\(dw)") }
+        return fields.joined(separator: " ")
+    }
+}
+
+/// In-memory only. A provider configuration can be reused by On Demand, so the IPC token
+/// alone does not identify a launch. Do not copy the token into the saved incident.
+struct TunnelDiagnosticSession {
+    let id = UUID()
+    let token: String
+    let attempt: Int?
+    let requestedAt: Date?
+    var connectedAt: Date?
+    var phase: TunnelDisconnect.Phase = .connecting
+    var stopRequested = false
+    var memory: TunnelMemorySnapshot?
+    private(set) var checkpoints = [TunnelCheckpoint]()
+    private(set) var coreEvents = [String]()
+
+    init(token: String, attempt: Int?, requestedAt: Date? = nil) {
+        self.token = token
+        self.attempt = attempt
+        self.requestedAt = requestedAt
+    }
+
+    mutating func clear() {
+        memory = nil
+        checkpoints = []
+        coreEvents = []
+    }
+
+    /// The provider resets its volatile Go ring before each start. The disk journal spans launches.
+    /// Only call this for a live IPC response, never for a cached journal from UserDefaults.
+    mutating func capture(_ events: [String], receivedAt: Date) {
+        guard phase == .connected else { return }
+        let lowerBound = requestedAt ?? .distantPast
+        guard lowerBound <= receivedAt else { return }
+        let run = TunnelCheckpoint.latestRun(events, attempt: attempt, during: lowerBound...receivedAt)
+        if !run.isEmpty { checkpoints = run }
+        if let boundary = events.firstIndex(of: TunnelCheckpoint.coreBoundary) {
+            coreEvents = Array(events[(boundary + 1)...].suffix(90))
+        }
+    }
+
+    func incident(at end: Date, errorCode: Int? = nil) -> TunnelDisconnect? {
+        guard !stopRequested else { return nil }
+        let start = connectedAt ?? requestedAt
+        let elapsed = start.flatMap { $0 <= end ? Int(end.timeIntervalSince($0) * 1000) : nil }
+        return TunnelDisconnect(phase: phase, attempt: attempt, requestedAt: requestedAt, endedAt: end,
+                                elapsedMs: elapsed, memory: memory, checkpoints: checkpoints,
+                                errorCode: errorCode, localCoreEvents: coreEvents)
+    }
+}
+
+/// Persist a bounded incident even if the extension exited before the first IPC reply.
+/// Only 'lines' is shareable. The volatile core log is retained exclusively for local viewing.
+struct TunnelDisconnect: Codable {
+    enum Phase: String, Codable {
+        case connecting, connected, reasserting, disconnecting, startRejected, startUnconfirmed
+    }
+
+    let phase: Phase
+    let attempt: Int?
+    let requestedAt: Date?
+    let endedAt: Date
+    let elapsedMs: Int?
+    let memory: TunnelMemorySnapshot?
+    var checkpoints: [TunnelCheckpoint]
+    var errorCode: Int? = nil
+    var localCoreEvents: [String] = []
+
+    /// Only a known launch interval can disambiguate old checkpoints after a cold-start failure.
+    mutating func recover(from events: [String]) -> Bool {
+        guard let requestedAt, requestedAt <= endedAt else { return false }
+        let recovered = TunnelCheckpoint.latestRun(events, attempt: attempt, during: requestedAt...endedAt)
+        guard recovered.count > checkpoints.count, recovered.starts(with: checkpoints) else { return false }
+        checkpoints = recovered
+        return true
+    }
+
+    var lines: [String] {
+        var header = ["phase=\(phase.rawValue)", "errorCode=" + (errorCode.map(String.init) ?? "unavailable")]
+        if let attempt { header.append("attempt=\(attempt)") }
+        if let elapsedMs { header.append("elapsedMs=\(elapsedMs)") }
+        var result = [header.joined(separator: " ")]
+        if let memory { result.append(memory.description) }
+        let peak = checkpoints.compactMap(\.peakBytes).max()
+        if let peak, peak > (memory?.peakBytes ?? 0) { result.append("checkpointPeakBytes=\(peak)") }
+        if checkpoints.isEmpty { result.append("checkpoints=unavailable") }
+        if localCoreEvents.isEmpty { result.append("coreEvents=unavailable") }
+        if memory == nil && peak == nil { result.append("peakBytes=unavailable") }
+        return result + checkpoints.suffix(12).map(\.description)
     }
 }

@@ -21,7 +21,7 @@ extension Color {
     static let drugLime = leaf(dark: 0x89D27A, light: 0x26611B, darkHC: 0xA8F099, lightHC: 0x16460E)
     static let drugLeaf = leaf(dark: 0x77C985, light: 0x1F6533, darkHC: 0x99E8A7, lightHC: 0x114922)
     static let drugMint = leaf(dark: 0x62BE91, light: 0x145E3E, darkHC: 0x86E0B4, lightHC: 0x0B442B)
-    static let drugForest = leaf(dark: 0x1E6B42, light: 0x175E38, darkHC: 0x278855, lightHC: 0x0D4527)
+    static let drugForest = leaf(dark: 0x1E6B42, light: 0x175E38, darkHC: 0x155935, lightHC: 0x0D4527)
 }
 
 enum StatusTone {
@@ -41,6 +41,14 @@ enum StatusTone {
 // MARK: - System-provided chrome and controls
 
 extension View {
+    @ViewBuilder func adaptivePickerStyle(compact: Bool) -> some View {
+        if compact {
+            self.pickerStyle(.segmented)
+        } else {
+            self.pickerStyle(.menu)
+        }
+    }
+
     /// Circular border shape on iOS 17+, capsule fallback on iOS 16 (renders circular on square labels).
     @ViewBuilder func circularBorderShape() -> some View {
         if #available(iOS 17, *) {
@@ -191,7 +199,7 @@ struct EmptyStateView<Actions: View>: View {
         } else {
             VStack(spacing: 12) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 38))
+                    .font(.largeTitle)
                     .foregroundStyle(.secondary)
                     .symbolRenderingMode(.hierarchical)
                 Text(title)
@@ -226,16 +234,15 @@ struct SettingsBadge: View {
 
     var body: some View {
         Image(systemName: symbol)
-            .font(.system(size: 14, weight: .semibold))
+            .font(.callout.weight(.medium))
             .foregroundStyle(color)
-            .frame(width: 28, height: 28)
-            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .frame(minWidth: 24, minHeight: 24)
             .accessibilityHidden(true)
     }
 }
 
 struct SettingsLabel: View {
-    let title: String
+    let title: LocalizedStringKey
     let symbol: String
     let color: Color
 
@@ -271,7 +278,13 @@ struct ContentBadgePill: View {
         .foregroundStyle(tone.color)
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .background(tone.color.opacity(0.14), in: Capsule())
+        .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+extension Usage {
+    nonisolated static func displayBytes<T: BinaryInteger>(_ value: T) -> String {
+        formatBytes(value) { NSLocalizedString($0, comment: "Traffic unit") }
     }
 }
 
@@ -284,7 +297,7 @@ struct ContentBadgePill: View {
     func update(_ next: [UInt64]) {
         guard bytes != next else { return }
         bytes = next
-        labels = next.count == 2 ? next.map(Usage.formatBytes) : []
+        labels = next.count == 2 ? next.map(Usage.displayBytes) : []
     }
 }
 
@@ -295,7 +308,7 @@ struct SessionMetrics: View {
 
     @ViewBuilder private var values: some View {
         Label {
-            Text(start, style: .timer).fixedSize()
+            Text(start, style: .timer).fixedSize(horizontal: false, vertical: true)
         } icon: { Image(systemName: "clock") }
         .accessibilityLabel("Время подключения")
         .accessibilityValue(Text(start, style: .timer))
@@ -315,9 +328,8 @@ struct SessionMetrics: View {
             VStack(alignment: .leading, spacing: 8) { values }
                 .padding(.horizontal, 4)
         }
-        .font(.caption.monospacedDigit())
+        .font(.subheadline.monospacedDigit())
         .foregroundStyle(.secondary)
         .numericTextTransition(reduceMotion: reduceMotion)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: traffic.labels)
     }
 }

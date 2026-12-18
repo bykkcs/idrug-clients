@@ -67,7 +67,7 @@ extension Client {
         guard let config = FirebaseApp.app()?.options,
               let id = config.clientID, !id.isEmpty else {
             record("Firebase: GoogleService-Info.plist не настроен или отсутствует CLIENT_ID")
-            warning = "Firebase не настроен в сборке. Проверьте GoogleService-Info.plist."
+            warning = String(localized: "Firebase не настроен в сборке. Проверьте GoogleService-Info.plist.")
             return
         }
         let actualBundleID = Bundle.main.bundleIdentifier ?? ""
@@ -84,7 +84,7 @@ extension Client {
             ?? scenes.flatMap(\.windows).first
         guard let controller = keyWindow?.rootViewController else {
             record("Google Sign-In: не найден rootViewController")
-            warning = "Не удалось открыть окно Google. Повторите вход."
+            warning = String(localized: "Не удалось открыть окно Google. Повторите вход.")
             return
         }
         var presenter = controller

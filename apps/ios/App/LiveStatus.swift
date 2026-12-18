@@ -5,6 +5,7 @@ import UIKit
     private var last: Date?
     private var pending: Task<Void, Never>?
     private var cleaned = false
+    private var revision = 0
 
     @available(iOS 16.2, *)
     private nonisolated static func dismiss(_ id: String) async {
@@ -16,11 +17,16 @@ import UIKit
     func sync(start: Date?, enabled: Bool, force: Bool = false) {
         guard #available(iOS 16.2, *) else { return }
         let session = enabled ? start : nil
-        guard !cleaned || last != session || force else { return }
+        guard !cleaned || last != session || (force && pending == nil) else { return }
         cleaned = true
         last = session
+        revision += 1
+        let request = revision
         pending?.cancel()
-        pending = Task {
+        pending = Task { [weak self] in
+            defer {
+                if self?.revision == request { self?.pending = nil }
+            }
             for item in Activity<VPNActivity>.activities {
                 if Task.isCancelled { return }
                 if item.content.state.started != session || item.content.state.started.addingTimeInterval(10) <= Date() {
@@ -40,13 +46,15 @@ import UIKit
                 activityID = created.id
             }
             let background = UIApplication.shared.beginBackgroundTask(withName: "VPN confirmation") { [weak self] in
-                Task { @MainActor in self?.pending?.cancel() }
+                Task { @MainActor in
+                    if self?.revision == request { self?.pending?.cancel() }
+                }
             }
             defer {
                 if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
             }
             try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
-            if !Task.isCancelled || self.last != session || Date() >= deadline {
+            if !Task.isCancelled || self?.revision == request || self?.last != session || Date() >= deadline {
                 await Self.dismiss(activityID)
             }
         }

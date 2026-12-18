@@ -9,36 +9,36 @@ struct AboutView: View {
         return "\(short) (\(build))"
     }
 
-    private var licenseText: String {
-        guard let url = Bundle.main.url(forResource: "AmneziaLicense", withExtension: "txt"),
-              let text = try? String(contentsOf: url, encoding: .utf8) else {
-            return "AmneziaWG Go — MIT License."
-        }
-        return text
-    }
-
     var body: some View {
         List {
             Section {
                 HStack(spacing: 14) {
                     Image("VPNMark")
                         .resizable()
+                        .scaledToFit()
                         .frame(width: 48, height: 48)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("iDrug Connections")
-                            .font(.headline)
+                            .font(.title2.weight(.semibold))
                         Text("Версия \(appVersion)")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.vertical, 4)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
+                .textSelection(.enabled)
 
                 LabeledContent("Xray-core", value: "26.10.21")
                 LabeledContent("AmneziaWG", value: "3.1.20260814")
-            } header: {
-                Text("Приложение и ядра")
+                Button {
+                    showLicense = true
+                } label: {
+                    SettingsLabel(title: "Лицензия AmneziaWG", symbol: "scroll.fill", color: .gray)
+                }
             }
 
             Section("Конфиденциальность и аккаунт") {
@@ -50,11 +50,6 @@ struct AboutView: View {
                 }
                 Link(destination: URL(string: "https://idrug.pw/account-deletion")!) {
                     SettingsLabel(title: "Запрос удаления аккаунта", symbol: "person.crop.circle.badge.xmark", color: .orange)
-                }
-                Button {
-                    showLicense = true
-                } label: {
-                    SettingsLabel(title: "Лицензия AmneziaWG", symbol: "scroll.fill", color: .gray)
                 }
             }
 
@@ -71,20 +66,41 @@ struct AboutView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("О приложении")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showLicense) {
-            NavigationStack {
-                ScrollView {
-                    Text(licenseText)
-                        .font(.caption.monospaced())
+        .sheet(isPresented: $showLicense) { LicenseSheet() }
+    }
+}
+
+private struct LicenseSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var license: String?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                if let license {
+                    Text(license)
+                        .font(.callout.monospaced())
                         .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding()
+                } else {
+                    ProgressView("Загрузка лицензии…")
                 }
-                .navigationTitle("Лицензия AmneziaWG")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Готово") { showLicense = false }
-                    }
+            }
+            .navigationTitle("Лицензия AmneziaWG")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { dismiss() }
+                }
+            }
+            .task {
+                guard license == nil else { return }
+                if let url = Bundle.main.url(forResource: "AmneziaLicense", withExtension: "txt"),
+                   let text = try? String(contentsOf: url, encoding: .utf8) {
+                    license = text
+                } else {
+                    license = String(localized: "Не удалось открыть текст лицензии AmneziaWG.")
                 }
             }
         }

@@ -4,6 +4,13 @@ void *DrugGeoTables(const void *, int, const void *, int, int *);
 void *DrugCompile(const void *, int, int *);
 void *DrugCompilePackage(const void *, int, const void *, int, int *);
 int DrugStart(const void *, int, int);
+// Reserve a unique epoch before the last Swift admission check. Cancellation
+// invalidates both a blocked DNS lookup and packet callbacks from that session.
+uint64_t DrugStartEpoch(void);
+void DrugCancelStart(void);
+int DrugStartAtEpoch(const void *, int, int, uint64_t);
+int DrugFeedAtEpoch(const void *, int, uint64_t);
+int DrugReadBatchAtEpoch(void *, int, uint16_t *, int, uint64_t);
 void DrugStop(void);
 int DrugFeed(const void *, int);
 int DrugRead(void *, int);
@@ -17,7 +24,7 @@ void DrugSetIPC(int port, const char *token);
 void DrugSetLogLevel(int verbose);
 void DrugAppendTunnelEvent(const char *line);
 void DrugRecordMemoryBeat(int force);
-int DrugReadCoreStatsJSON(void *buf, int capBytes);
+int DrugReadCoreStatsJSON(void *buf, int capBytes, uint64_t sent, uint64_t received);
 
 #include <mach/mach.h>
 void DrugMemoryPressure(int active);

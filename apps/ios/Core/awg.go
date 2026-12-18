@@ -26,10 +26,10 @@ type applePort struct {
 	mtu    int
 }
 
-func (p *applePort) File() *os.File         { return nil }
-func (p *applePort) MTU() (int, error)      { return p.mtu, nil }
+func (p *applePort) File() *os.File          { return nil }
+func (p *applePort) MTU() (int, error)       { return p.mtu, nil }
 func (p *applePort) Events() <-chan wg.Event { return p.events }
-func (p *applePort) BatchSize() int         { return 1 }
+func (p *applePort) BatchSize() int          { return 1 }
 
 func (p *applePort) Close() error {
 	p.once.Do(func() {
@@ -74,6 +74,7 @@ var (
 	resolveMu     sync.Mutex
 	resolveCancel context.CancelFunc
 	resolveGen    uint64
+	rebindCancel  context.CancelFunc // guarded by mu
 )
 
 type wireConfig struct {
@@ -217,23 +218,75 @@ func startPreparedWire(pw *preparedWire) error {
 	return nil
 }
 
+func cancelRebindLocked() {
+	if rebindCancel != nil {
+		rebindCancel()
+		rebindCancel = nil
+	}
+}
+
+// A failed BindUpdate can leave the device without any open socket.
+// Retry once after a path transition, never after cancellation or sleep.
+func retryWireBind(ctx context.Context, delay time.Duration, bind func() error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := bind(); err == nil || errors.Is(err, context.Canceled) {
+		return err
+	}
+	appendDiag("wire rebind failed, retrying once")
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return bind()
+}
+
 func rebindWire() {
 	mu.Lock()
+	cancelRebindLocked()
 	d := wire
-	eps := append([]wireEndpoint(nil), wireEndpoints...)
+	if d == nil || !netAvailable.Load() || devSleeping.Load() {
+		mu.Unlock()
+		return
+	}
+	eps := wireEndpoints // immutable since startPreparedWire
+	gen := startGen.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	rebindCancel = cancel
 	mu.Unlock()
-	if d == nil {
-		return
-	}
-	_ = d.BindUpdate()
-	if len(eps) == 0 {
-		return
-	}
 	go func(target *device.Device, items []wireEndpoint) {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
+		// Serialize socket changes with stop and the next path notification.
+		// Never hold mu over a timer or DNS lookup.
+		current := func() bool {
+			return wire == target && gen == startGen.Load() && ctx.Err() == nil && netAvailable.Load() && !devSleeping.Load()
+		}
+		err := retryWireBind(ctx, 500*time.Millisecond, func() error {
+			mu.Lock()
+			defer mu.Unlock()
+			if !current() {
+				return context.Canceled
+			}
+			return target.BindUpdate()
+		})
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				appendDiag("wire rebind unavailable")
+			}
+			return
+		}
 		var updates []string
 		for _, ep := range items {
+			if ctx.Err() != nil {
+				return
+			}
 			if resolved, err := resolveEndpoint(ctx, ep.host); err == nil {
 				updates = append(updates, "public_key="+ep.pubHex, "endpoint="+resolved)
 			}
@@ -242,7 +295,7 @@ func rebindWire() {
 			return
 		}
 		mu.Lock()
-		if wire == target {
+		if current() {
 			_ = target.IpcSet(strings.Join(updates, "\n") + "\n")
 		}
 		mu.Unlock()

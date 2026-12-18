@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -47,7 +48,13 @@ func TestMobileDiagnostics(t *testing.T) {
 	if !strings.Contains(request("/logs", "wrong", 0), "403") || !strings.Contains(request("/logs", token, 10), "403") {
 		t.Fatal("invalid authentication accepted")
 	}
-	if !strings.Contains(request("/stats", token, 0), `"heap":`) {
+	_, fast, _ := strings.Cut(request("/stats?traffic=1", token, 0), "\r\n\r\n")
+	var traffic []uint64
+	if json.Unmarshal([]byte(fast), &traffic) != nil || len(traffic) != 5 {
+		t.Fatal("invalid lightweight traffic counters")
+	}
+	stats := request("/stats", token, 0)
+	if !strings.Contains(stats, `"heap":`) || !strings.Contains(stats, `"dw":`) {
 		t.Fatal("missing stats")
 	}
 	if !strings.Contains(request("/loglevel?verbose=1", token, 0), `"verbose":true`) {

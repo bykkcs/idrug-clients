@@ -6,8 +6,14 @@ struct TunnelJournal: Sendable {
     enum Stage: String {
         case start, invalidConfig, checksumFailed, readFailed
         case loaded, coreStart, coreFailed, coreReady, settingsStart, settingsFailed
-        case ready, cancelled, outputStopped, stop
+        case ready, memoryPressure, memoryEmergency, cancelled, outputStopped, stop
     }
+    // Selecting only .time(...) omits the calendar day and zone. A new
+    // session can reuse an attempt number after midnight or On Demand.
+    static func timestamp(_ date: Date) -> String {
+        Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(date)
+    }
+
     let file: URL
     private static let lock = NSLock()
     static let capacity = 60
@@ -37,7 +43,7 @@ struct TunnelJournal: Sendable {
         Self.lock.lock()
         defer { Self.lock.unlock() }
         var events = readLinesUnlocked()
-        let timestamp = Date().formatted(.iso8601.time(includingFractionalSeconds: true))
+        let timestamp = Self.timestamp(Date())
         let detail = code.map { " code=\($0)" } ?? ""
         let extra: String
         if let rawNote = note {

@@ -116,8 +116,8 @@ func DrugMemoryPressure(active C.int) {
 			hasXray := instance != nil
 			mu.Unlock()
 			if hasXray {
-				splithttp.RetireRuntimeDialers()
-				grpc.RetireRuntimeDialers()
+				splithttp.TrimIdleRuntimeDialers()
+				grpc.TrimIdleRuntimeDialers()
 			}
 			appendDiag("pressure L2: retired idle dialers")
 		}
@@ -138,8 +138,10 @@ func resetSleepState() {
 	sleepSeq++
 	cancelPendingSleepLocked()
 	sleepStartedAt = time.Time{}
-	sleepMu.Unlock()
+	lastSleepRetire = time.Time{}
+	lastEmergency = time.Time{}
 	devSleeping.Store(false)
+	sleepMu.Unlock()
 	darkWakeCount.Store(0)
 	tun.SetMobilePressure(false)
 }
@@ -161,8 +163,29 @@ func payloadFormatTag(raw []byte) string {
 	}
 }
 
+//export DrugStartEpoch
+func DrugStartEpoch() C.uint64_t {
+	return C.uint64_t(startGen.Add(1))
+}
+
+//export DrugCancelStart
+func DrugCancelStart() {
+	// Never wait for lifecycle or mu here: the serial Swift queue may be
+	// blocked in a resolver that only the stop callback can cancel.
+	invalidateStarts()
+}
+
 //export DrugStart
 func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
+	return DrugStartAtEpoch(data, n, isWire, DrugStartEpoch())
+}
+
+//export DrugStartAtEpoch
+func DrugStartAtEpoch(data unsafe.Pointer, n C.int, isWire C.int, epoch C.uint64_t) C.int {
+	gen := uint64(epoch)
+	if gen == 0 || gen != startGen.Load() {
+		return -1
+	}
 	clearLastError()
 	if n <= 0 || data == nil {
 		setLastError(errors.New("empty launch payload"))
@@ -176,7 +199,6 @@ func DrugStart(data unsafe.Pointer, n C.int, isWire C.int) C.int {
 	if isWire == 0 {
 		kind = payloadFormatTag(raw)
 	}
-	gen := startGen.Add(1)
 	var pw *preparedWire
 	if isWire != 0 {
 		var err error
@@ -265,6 +287,7 @@ func DrugStop() {
 
 	mu.Lock()
 	idrugpath.Physical.Set(false)
+	cancelRebindLocked()
 	w := wire
 	wire = nil
 	wireEndpoints = nil
@@ -298,6 +321,7 @@ func DrugStop() {
 //export DrugNetworkChanged
 func DrugNetworkChanged(available C.int) {
 	isUp := available != 0
+	sleepMu.Lock()
 	netAvailable.Store(isUp)
 	if isUp {
 		appendDiag("net up")
@@ -309,7 +333,9 @@ func DrugNetworkChanged(available C.int) {
 	if isUp && !devSleeping.Load() {
 		idrugpath.Physical.Set(true)
 	}
+	sleepMu.Unlock()
 	mu.Lock()
+	cancelRebindLocked()
 	hasXray := instance != nil
 	mu.Unlock()
 	if hasXray {
@@ -318,7 +344,7 @@ func DrugNetworkChanged(available C.int) {
 		splithttp.CloseRuntimeDialers()
 		grpc.CloseRuntimeDialers()
 	}
-	if isUp {
+	if isUp && !devSleeping.Load() {
 		rebindWire()
 	}
 	debug.FreeOSMemory()
@@ -361,6 +387,9 @@ func setMobileSleep(asleep bool, grace time.Duration) {
 		slept = time.Since(sleepStartedAt).Round(time.Second)
 	}
 	sleepStartedAt = time.Time{}
+	if wasDeep {
+		updatePhysicalGate()
+	}
 	sleepMu.Unlock()
 
 	if !wasDeep {
@@ -377,7 +406,6 @@ func setMobileSleep(asleep bool, grace time.Duration) {
 	} else {
 		appendDiag(fmt.Sprintf("wake (after %s)", slept))
 	}
-	updatePhysicalGate()
 	if netAvailable.Load() {
 		// Keep healthy HTTP/2 connections intact on same physical path; NWPathMonitor
 		// calls DrugNetworkChanged if the physical interface actually changed.
@@ -386,6 +414,9 @@ func setMobileSleep(asleep bool, grace time.Duration) {
 }
 
 func enterDeepSleep(gen, seq uint64) {
+	// A timer already in flight must not retire the replacement core's pools.
+	lifecycle.Lock()
+	defer lifecycle.Unlock()
 	sleepMu.Lock()
 	if sleepSeq != seq || startGen.Load() != gen {
 		sleepMu.Unlock()
@@ -401,27 +432,40 @@ func enterDeepSleep(gen, seq uint64) {
 	if shouldRetire {
 		lastSleepRetire = sleepStartedAt
 	}
+	updatePhysicalGate()
 	sleepMu.Unlock()
 
 	appendDiag("sleep (deep)")
-	updatePhysicalGate()
+	mu.Lock()
+	// Wake can run between updating the path gate and acquiring mu. Never
+	// cancel a newly scheduled rebind for the now-awake device.
+	if !devSleeping.Load() {
+		mu.Unlock()
+		return
+	}
+	cancelRebindLocked()
+	hasXray := instance != nil
+	mu.Unlock()
 	if !shouldRetire {
 		return
 	}
-	mu.Lock()
-	hasXray := instance != nil
-	mu.Unlock()
 	if hasXray {
-		splithttp.RetireRuntimeDialers()
-		grpc.RetireRuntimeDialers()
+		splithttp.TrimIdleRuntimeDialers()
+		grpc.TrimIdleRuntimeDialers()
 	}
 	debug.FreeOSMemory()
 }
 
 //export DrugFeed
 func DrugFeed(data unsafe.Pointer, n C.int) C.int {
+	return DrugFeedAtEpoch(data, n, C.uint64_t(startGen.Load()))
+}
+
+//export DrugFeedAtEpoch
+func DrugFeedAtEpoch(data unsafe.Pointer, n C.int, epoch C.uint64_t) C.int {
+	// Capture the port BEFORE comparing epochs. Never reload Active after checking.
 	p := tun.Active.Load()
-	if p == nil || data == nil || n < 1 || n > 65535 {
+	if uint64(epoch) != startGen.Load() || p == nil || data == nil || n < 1 || n > 65535 {
 		return -1
 	}
 	err := p.FeedPacket(unsafe.Slice((*byte)(data), int(n)))
@@ -453,13 +497,21 @@ func DrugRead(data unsafe.Pointer, n C.int) C.int {
 
 //export DrugReadBatch
 func DrugReadBatch(data unsafe.Pointer, capBytes C.int, sizes *C.uint16_t, maxPackets C.int) C.int {
+	return DrugReadBatchAtEpoch(data, capBytes, sizes, maxPackets, C.uint64_t(startGen.Load()))
+}
+
+//export DrugReadBatchAtEpoch
+func DrugReadBatchAtEpoch(data unsafe.Pointer, capBytes C.int, sizes *C.uint16_t, maxPackets C.int, epoch C.uint64_t) C.int {
 	p := tun.Active.Load()
-	if p == nil || data == nil || sizes == nil || capBytes <= 0 || maxPackets <= 0 {
+	if uint64(epoch) != startGen.Load() || p == nil || data == nil || sizes == nil || capBytes <= 0 || maxPackets <= 0 {
 		return -1
 	}
 	dst := unsafe.Slice((*byte)(data), int(capBytes))
 	lens := unsafe.Slice((*uint16)(unsafe.Pointer(sizes)), int(maxPackets))
 	count := p.ReadBatch(dst, lens)
+	if uint64(epoch) != startGen.Load() {
+		return -1
+	}
 	if count > 0 {
 		var total uint64
 		for i := 0; i < count; i++ {

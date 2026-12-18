@@ -36,13 +36,11 @@ replace_once("udp_fullcone.go", "\tconn, found = u.udpConns[src]", """
 	}
 	conn, found = u.udpConns[src]""")
 replace_once("stack.go", "\ts.sockets = nil\n\ts.mu.Unlock()", """	s.sockets = nil
-	activeTCPFlows.Store(0)
 	s.mu.Unlock()
 	if u := s.udp; u != nil {
 		u.Lock()
 		flows := u.udpConns
 		u.udpConns = nil
-		activeUDPFlows.Store(0)
 		u.Unlock()
 		for _, flow := range flows {
 			flow.queue.close()
@@ -68,31 +66,32 @@ replace_once("handler.go", "\tsource := net.DestinationFromAddr(conn.RemoteAddr(
 replace_once("udp_fullcone.go", "if q.closed || len(q.items) >= q.limit {",
              "if q.closed || len(q.items) >= q.limit || !reserveUDP(b.Cap(), len(q.items) == 0) {")
 replace_once("udp_fullcone.go", "b := q.items[0]", "b := q.items[0]\n\t\t\treleaseUDP(b.Cap())")
-replace_once("udp_fullcone.go", "\t\tu.udpConns[src] = conn", """\t\tif !u.evictIfFull(dst.Port == 53) {
+replace_once("udp_fullcone.go", """\t\tconn = &udpConn{handler: u, queue: newPacketQueue(udpQueueLimit), src: src, dst: dst}
+		u.udpConns[src] = conn
+
+		go u.handleConnection(conn, dst)""", """\t\tisDNS := dst.Port == 53
+		if !reserveUDPHandler(isDNS) {
 			data.Release()
 			return
 		}
+		conn = &udpConn{handler: u, queue: newPacketQueue(udpQueueLimit), src: src, dst: dst}
 		conn.trackDNS(data, len(u.udpConns))
 		if !conn.queue.push(data) {
+			releaseUDPHandler(isDNS)
 			data.Release()
 			return
 		}
 		u.udpConns[src] = conn
-		activeUDPFlows.Store(int32(len(u.udpConns)))""")
-replace_once("udp_fullcone.go", """\tif u.udpConns[conn.src] == conn {
-\t\tdelete(u.udpConns, conn.src)
-\t\tconn.queue.close()
-\t}""", """\tif u.udpConns[conn.src] == conn {
-\t\tdelete(u.udpConns, conn.src)
-\t\tactiveUDPFlows.Store(int32(len(u.udpConns)))
-\t\tconn.queue.discard()
-\t}""")
-replace_once("udp_fullcone.go", "\t\tgo u.handleConnection(conn, dst)",
-             "\t\tgo u.handleConnection(conn, dst)\n\t\treturn")
+		go func() {
+			defer releaseUDPHandler(isDNS)
+			u.handleConnection(conn, dst)
+		}()
+		return""")
+replace_once("udp_fullcone.go", "conn.queue.close()", "conn.queue.discard()")
 replace_once("stack.go", "flow.queue.close()", "flow.queue.discard()")
 replace_once("stack.go", "u.queue.close()\n\t}", "u.queue.discard()\n\t}")
 replace_once("stack.go", "u.queue.close()\n\treturn nil", "u.queue.discard()\n\treturn nil")
-for source in ("udp_mobile.go", "udp_budget_test.go", "tcp_load_test.go"):
+for source in ("udp_mobile.go", "udp_budget_test.go", "udp_admission_test.go", "tcp_load_test.go"):
     shutil.copyfile(Path(__file__).with_name(source), Path("proxy/tun", source))
 
 # 5. Retire one-shot DNS flows above the tiny hot set immediately on reply.
@@ -126,11 +125,12 @@ replace_once("stack.go", """\tif s.opening.Load() >= tcpOpening {
 \t\treturn
 \t}
 \ts.conns[f] = c
-\ts.mu.Unlock()""", """\tif !isMobileIPCAddr(f.dst) {
-\t\tif s.opening.Load() >= tcpOpening || int(activeTCPFlows.Load()) >= mobileTCPCap() {
-\t\t\ts.refuse(f, seg)
-\t\t\treturn
-\t\t}
+\ts.mu.Unlock()
+\ts.opening.Add(1)
+\tc.mu.Lock()""", """\tipc := isMobileIPCAddr(f.dst)
+\tif !ipc && (s.opening.Load() >= tcpOpening || int(activeTCPFlows.Load()) >= mobileTCPCap()) {
+\t\ts.refuse(f, seg)
+\t\treturn
 \t}
 \tc = newTCPConn(s, f)
 \tc.synchronize(seg)
@@ -139,26 +139,27 @@ replace_once("stack.go", """\tif s.opening.Load() >= tcpOpening {
 \t\ts.mu.Unlock()
 \t\treturn
 \t}
-\tif !isMobileIPCAddr(f.dst) && len(s.conns) >= mobileTCPCap() {
+\tif s.conns[f] != nil {
+\t\ts.mu.Unlock()
+\t\treturn
+\t}
+\tif (!ipc && s.opening.Load() >= tcpOpening) || !reserveMobileTCP(ipc) {
 \t\ts.mu.Unlock()
 \t\ts.refuse(f, seg)
 \t\treturn
 \t}
+\t// Lock the unpublished connection before exposing it to Close or RST.
+\tc.mu.Lock()
+\tc.mobileRefs = 1
+\ts.opening.Add(1)
 \ts.conns[f] = c
-\tactiveTCPFlows.Store(int32(len(s.conns)))
 \ts.mu.Unlock()""")
-replace_once("stack.go", """\tif s.conns[c.flow] == c {
-\t\tdelete(s.conns, c.flow)
-\t}
-\ts.mu.Unlock()""", """\tif s.conns[c.flow] == c {
-\t\tdelete(s.conns, c.flow)
-\t\tactiveTCPFlows.Store(int32(len(s.conns)))
-\t}
-\ts.mu.Unlock()""")
-replace_once("tcp_lightweight.go", """\ts.conns[f] = c
-\ts.mu.Unlock()""", """\ts.conns[f] = c
-\tactiveTCPFlows.Store(int32(len(s.conns)))
-\ts.mu.Unlock()""")
+# Only inbound flows own a slot. An RST may remove the connection before
+# its dispatch returns, or a FIN may outlive the dispatch. Account for both.
+replace_once("tcp_lightweight.go", "\testablished bool", "\testablished bool\n\tmobileRefs uint8")
+replace_once("tcp_lightweight.go", "\t\tgo c.stack.handle(c, c.dst)",
+             "\t\tc.mobileRefs++\n\t\tgo c.handleMobileTCP()")
+replace_once("tcp_lightweight.go", "\tc.stack.remove(c)", "\tc.stack.remove(c)\n\tc.releaseMobileTCP()")
 replace_once("tcp_lightweight.go", """\t\tc.sndQueue[0].Release()
 \t\tc.sndQueue[0] = nil
 \t\tc.sndQueue = c.sndQueue[1:]
@@ -331,7 +332,103 @@ replace_exact("transport/internet/splithttp/mux.go", """func NewXmuxManager(xmux
 \t\txmuxClients: make([]*XmuxClient, 0),
 \t}
 }""")
-# Close live sockets immediately before bounded pending-dial wait so stopTunnel never hits iOS watchdog.
+# Reclaim only truly idle pools on pressure/sleep. Detaching a busy client
+# would leave its existing streams alive AND allocate a second pool on reuse.
+split_runtime = "transport/internet/splithttp/idrug_runtime.go"
+grpc_runtime = "transport/internet/grpc/idrug_runtime.go"
+replace_exact(split_runtime, "func RetireRuntimeDialers() int {", """func RetireRuntimeDialers() int {
+	return retireRuntimeDialers(false)
+}
+
+func TrimIdleRuntimeDialers() int {
+	return retireRuntimeDialers(true)
+}
+
+func retireRuntimeDialers(idleOnly bool) int {""")
+replace_exact(split_runtime, """	for _, manager := range globalDialerMap {
+		for _, client := range manager.xmuxClients {
+			client.NotUsed.Store(true)
+			clients = append(clients, client)
+		}
+		manager.xmuxClients = nil
+	}
+	globalDialerMap = nil""", """	for key, manager := range globalDialerMap {
+		kept := manager.xmuxClients[:0]
+		for _, client := range manager.xmuxClients {
+			if idleOnly && client.Running.Load() > 0 {
+				kept = append(kept, client)
+				continue
+			}
+			client.NotUsed.Store(true)
+			clients = append(clients, client)
+		}
+		clear(manager.xmuxClients[len(kept):])
+		manager.xmuxClients = kept
+		if len(kept) == 0 { delete(globalDialerMap, key) }
+	}""")
+replace_exact(split_runtime, "\t// A new acquisition now uses a new manager. Existing leases can only",
+              "\t// Detached clients cannot be acquired again. Existing leases can only")
+replace_exact(grpc_runtime, "func RetireRuntimeDialers() int {", """func RetireRuntimeDialers() int {
+	return retireRuntimeDialers(false)
+}
+
+func TrimIdleRuntimeDialers() int {
+	return retireRuntimeDialers(true)
+}
+
+func retireRuntimeDialers(idleOnly bool) int {""")
+replace_exact(grpc_runtime, """	count := len(globalDialerMap)
+	for _, client := range globalDialerMap {
+		if lifetime := runtimeDialers[client]; lifetime != nil {""", """	count := 0
+	for key, client := range globalDialerMap {
+		lifetime := runtimeDialers[client]
+		if idleOnly && (lifetime == nil || lifetime.streams != 0) { continue }
+		delete(globalDialerMap, key)
+		count++
+		if lifetime != nil {""")
+replace_exact(grpc_runtime, "\tglobalDialerMap = nil\n\tglobalDialerAccess.Unlock()\n\tfor client, lifetime := range idle {",
+              "\tglobalDialerAccess.Unlock()\n\tfor client, lifetime := range idle {")
+# Bound the extra gRPC dial join too. Release the pool lock before waiting.
+replace_exact(grpc_runtime, '\t"sync"', '\t"sync"\n\t"time"')
+replace_exact(grpc_runtime, "pending sync.WaitGroup", "pending int\n\tdrained chan struct{}")
+replace_exact(grpc_runtime, "r.pending.Add(1)", "r.pending++")
+replace_exact("transport/internet/grpc/dial.go", "defer lifetime.pending.Done()", "defer lifetime.finishDial()")
+replace_exact(grpc_runtime, "func closeRuntimeClient(", """func (r *runtimeDialer) finishDial() {
+    r.mu.Lock()
+    r.pending--
+    if r.pending == 0 && r.drained != nil { close(r.drained) }
+    r.mu.Unlock()
+}
+
+func (r *runtimeDialer) waitForDials() {
+    r.mu.Lock()
+    if r.pending == 0 {
+        r.mu.Unlock()
+        return
+    }
+    if r.drained == nil { r.drained = make(chan struct{}) }
+    done := r.drained
+    r.mu.Unlock()
+    timer := time.NewTimer(750 * time.Millisecond)
+    defer timer.Stop()
+    select {
+    case <-done:
+    case <-timer.C:
+    }
+}
+
+func closeRuntimeClient(""")
+replace_exact(grpc_runtime, "lifetime.pending.Wait()", "lifetime.waitForDials()")
+for transport in ("splithttp", "grpc"):
+    source = f"mobile_{transport}_test.go"
+    shutil.copyfile(Path(__file__).with_name(source), Path("transport/internet", transport, source))
+
+# A stuck dial must not retain an additional Wait goroutine after timeout.
+# Register the completion under the same lock as dial admission, allocating
+# nothing on close when no dial is pending.
+replace_exact(split_runtime, "pending     sync.WaitGroup", "pending     int\n\tdrained     chan struct{}")
+replace_exact(split_runtime, "lifetime.pending.Add(1)", "lifetime.pending++")
+replace_exact(split_runtime, "defer lifetime.pending.Done()", "defer lifetime.finishDial()")
 replace_exact("transport/internet/splithttp/idrug_runtime.go", """func (l *runtimeLifetime) Close() {
 \tl.mu.Lock()
 \tl.closed = true
@@ -347,27 +444,40 @@ replace_exact("transport/internet/splithttp/idrug_runtime.go", """func (l *runti
 \tfor conn := range connections {
 \t\t_ = conn.Close()
 \t}
-}""", """func (l *runtimeLifetime) Close() {
-\tl.mu.Lock()
-\tl.closed = true
-\tl.cancel()
-\tconnections := l.connections
-\tl.connections = make(map[io.Closer]struct{})
-\tl.mu.Unlock()
-\tfor conn := range connections {
-\t\t_ = conn.Close()
-\t}
-\tdone := make(chan struct{})
-\tgo func() {
-\t\tl.pending.Wait()
-\t\tclose(done)
-\t}()
-\ttimer := time.NewTimer(750 * time.Millisecond)
-\tdefer timer.Stop()
-\tselect {
-\tcase <-done:
-\tcase <-timer.C:
-\t}
+}""", """func (l *runtimeLifetime) finishDial() {
+	l.mu.Lock()
+	l.pending--
+	if l.pending == 0 && l.drained != nil {
+		close(l.drained)
+	}
+	l.mu.Unlock()
+}
+
+func (l *runtimeLifetime) Close() {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
+	l.closed = true
+	l.cancel()
+	connections := l.connections
+	l.connections = nil
+	if l.pending > 0 {
+		l.drained = make(chan struct{})
+	}
+	done := l.drained
+	l.mu.Unlock()
+	for conn := range connections {
+		_ = conn.Close()
+	}
+	if done == nil { return }
+	timer := time.NewTimer(750 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
 }""")
 Path("transport/internet/splithttp/mobile_h2.go").write_text("""package splithttp
 
@@ -581,6 +691,16 @@ replace_exact("app/dns/cache_controller.go", "Interval: 300 * time.Second,", "In
 
 # 12. Bound proxy/dns idle timeout (10s), cap concurrent hijacked IP lookups (24),
 # skip spawning response goroutine unless upstream conn is actually used, and fix error return.
+shutil.copyfile(Path(__file__).with_name("mobile_dns_test.go"), "proxy/dns/mobile_dns_test.go")
+replace_exact("proxy/dns/dns.go", """func (c *outboundConn) Close() error {
+\tc.access.Lock()
+\tc.closed = true""", """func (c *outboundConn) Close() error {
+\tc.access.Lock()
+\tif c.closed {
+\t\tc.access.Unlock()
+\t\treturn nil
+\t}
+\tc.closed = true""")
 replace_exact("proxy/dns/dns.go", """type Handler struct {""", """var mobileDNSSem = make(chan struct{}, 24)
 
 type Handler struct {""")
@@ -693,10 +813,8 @@ replace_exact("proxy/dns/dns.go", """\trequest := func() error {
 \tvar startResponseOnce sync.Once
 \tstartResponse := func() {
 \t\tstartResponseOnce.Do(func() {
-\t\t\tgo func() {
-\t\t\t\tdefer terminate()
-\t\t\t\t_ = response()
-\t\t\t}()
+\t\t\t// response retires the shared inactivity timer, which calls terminate once.
+\t\t\tgo response()
 \t\t})
 \t}
 
@@ -892,27 +1010,36 @@ replace_exact("app/observatory/observer.go", """\thttpTransport := http.Transpor
 # 18. Route access/DNS through the mobile handler only during opt-in diagnostics.
 replace_exact("app/log/log.go", "switch msg := msg.(type) {", """switch msg.(type) {
     case *log.AccessMessage, *log.DNSLog:
-        if g.errorLogger != nil && g.Severity() >= log.Severity_Info {
+        if g.errorLogger != nil && g.severityLocked() >= log.Severity_Info {
             g.errorLogger.Handle(Msg)
         }
         return
     }
     switch msg := msg.(type) {""")
-# 18. Allow dynamic live verbosity switching (warning <-> info) without restarting Xray.
+# GetSeverity may run during start/stop on a packet reader. Handle already
+# owns RLock, and recursive RLock can deadlock behind a waiting writer.
 replace_exact("app/log/log.go", """\tcase *log.GeneralMessage:
 \t\tif g.errorLogger != nil && msg.Severity <= g.config.ErrorLogLevel {
 \t\t\tg.errorLogger.Handle(Msg)
 \t\t}""", """\tcase *log.GeneralMessage:
-\t\tif g.errorLogger != nil && msg.Severity <= g.Severity() {
+\t\tif g.errorLogger != nil && msg.Severity <= g.severityLocked() {
 \t\t\tg.errorLogger.Handle(Msg)
 \t\t}""")
 replace_exact("app/log/log.go", """func (g *Instance) Severity() log.Severity {
 \treturn g.config.ErrorLogLevel
 }""", """func (g *Instance) Severity() log.Severity {
-\tlevel := g.config.ErrorLogLevel
-\tif sl, ok := g.errorLogger.(log.SeverityLogger); ok && sl.Severity() > level {
-\t\treturn sl.Severity()
-\t}
+    g.RLock()
+    defer g.RUnlock()
+    return g.severityLocked()
+}
+
+func (g *Instance) severityLocked() log.Severity {
+    level := g.config.ErrorLogLevel
+    if sl, ok := g.errorLogger.(log.SeverityLogger); ok {
+        if severity := sl.Severity(); severity > level {
+            return severity
+        }
+    }
 \treturn level
 }""")
 

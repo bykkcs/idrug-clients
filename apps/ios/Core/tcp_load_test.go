@@ -9,7 +9,9 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xtls/xray-core/app/dispatcher"
@@ -283,4 +285,92 @@ func TestMobileTCPAdmissionCap(t *testing.T) {
 	if tcpN != 3 {
 		t.Fatalf("expected activeTCPFlows=3 (2 normal + 1 IPC), got %d", tcpN)
 	}
+}
+
+// The TUN peer can reset an established flow while routing/dial is still pending.
+func TestMobileTCPResetWhileDispatching(t *testing.T) {
+	defer SetMobileMaxTCPFlows(int(mobileMaxTCPFlows.Load()))
+	SetMobileMaxTCPFlows(2)
+	synctest.Test(t, func(t *testing.T) {
+		done := make(chan struct{})
+		defer close(done)
+		var calls atomic.Int32
+		p, l := newPeer(t, "198.18.0.1:31000", "192.0.2.1:443")
+		s, err := NewStack(t.Context(), StackOptions{Tun: l, MTU: 1400}, handler(func(c xnet.Conn, _ xnet.Destination) {
+			defer c.Close()
+			calls.Add(1)
+			<-done
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		for i := range uint16(8) {
+			p.src = netip.AddrPortFrom(p.src.Addr(), 31000+i)
+			p.ack = 0
+			s.Input(p.bytes(p.seq, tcpSyn, nil, nil))
+			reply := p.receive()
+			if reply.flags&tcpRst != 0 {
+				continue
+			}
+			if reply.flags != tcpSyn|tcpAck {
+				t.Fatalf("unexpected SYN reply %#x", reply.flags)
+			}
+			p.ack = reply.seq + 1
+			s.Input(p.bytes(p.seq+1, tcpAck, nil, nil))
+			s.Input(p.bytes(p.seq+1, tcpRst, nil, nil))
+		}
+		synctest.Wait()
+		tcp, _ := FlowCounts()
+		if calls.Load() != 2 || tcp != 2 {
+			t.Fatalf("live handlers=%d counted TCP=%d limit=2", calls.Load(), tcp)
+		}
+	})
+	if tcp, _ := FlowCounts(); tcp != 0 {
+		t.Fatalf("TCP leak after final callback: %d", tcp)
+	}
+}
+
+func TestMobileTCPStackIsolation(t *testing.T) {
+	defer SetMobileMaxTCPFlows(int(mobileMaxTCPFlows.Load()))
+	SetMobileMaxTCPFlows(1)
+	synctest.Test(t, func(t *testing.T) {
+		p, l := newPeer(t, "198.18.0.1:31000", "192.0.2.1:443")
+		stackForTest := func() Stack {
+			s, err := NewStack(t.Context(), StackOptions{Tun: l, MTU: 1400}, handler(func(c xnet.Conn, _ xnet.Destination) { _ = c.Close() }))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return s
+		}
+		owner := stackForTest()
+		defer owner.Close()
+		owner.Input(p.bytes(p.seq, tcpSyn, nil, nil))
+		reply := p.receive()
+		if reply.flags != tcpSyn|tcpAck {
+			t.Fatal("first SYN refused")
+		}
+		second := stackForTest()
+		second.Input(p.bytes(p.seq, tcpSyn, nil, nil))
+		if p.receive().flags&tcpRst == 0 {
+			t.Fatal("second stack bypassed the global cap")
+		}
+		second.Close()
+		if n, _ := FlowCounts(); n != 1 {
+			t.Fatalf("secondary close lost half-open slot: %d", n)
+		}
+		p.ack = reply.seq + 1
+		owner.Input(p.bytes(p.seq+1, tcpAck, nil, nil))
+		synctest.Wait()
+		if p.receive().flags&tcpFin == 0 {
+			t.Fatal("expected FIN after dispatch completed")
+		}
+		if n, _ := FlowCounts(); n != 1 {
+			t.Fatalf("lost slot before TCP close: %d", n)
+		}
+		owner.Close()
+		if n, _ := FlowCounts(); n != 0 {
+			t.Fatalf("leaked slot after close: %d", n)
+		}
+	})
 }

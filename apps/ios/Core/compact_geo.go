@@ -30,9 +30,10 @@ type CompactDomainSet struct {
 // CompactIPSet stores coalesced IPv4 ranges as packed (start<<32 | end) uint64s
 // and exact IPv6 ranges. Whole /64 blocks need only their high words.
 type CompactIPSet struct {
-	V4     []uint64
-	V6     [][4]uint64
-	v6High [][2]uint64
+	V4       []uint64
+	V6       [][4]uint64
+	v6High   [][2]uint64
+	v6Single []uint64
 }
 
 type CompactGeo struct {
@@ -147,13 +148,19 @@ func (s *CompactIPSet) MatchIP(ip net.IP) bool {
 		}
 		return false
 	}
-	if len(ip) == 16 && (len(s.V6) > 0 || len(s.v6High) > 0) {
+	if len(ip) == 16 && (len(s.V6) > 0 || len(s.v6High) > 0 || len(s.v6Single) > 0) {
 		hi := binary.BigEndian.Uint64(ip[:8])
 		if len(s.v6High) != 0 {
 			idx := sort.Search(len(s.v6High), func(i int) bool { return s.v6High[i][1] >= hi })
 			if idx < len(s.v6High) && hi >= s.v6High[idx][0] {
 				return true
 			}
+		}
+		if containsU64(s.v6Single, hi) {
+			return true
+		}
+		if len(s.V6) == 0 {
+			return false
 		}
 		lo := binary.BigEndian.Uint64(ip[8:16])
 		idx := sort.Search(len(s.V6), func(i int) bool {
@@ -642,9 +649,11 @@ func loadCompactGeo(data []byte, inspect bool) (*CompactGeo, error) {
 
 // Most IPv6 ranges cover whole /64s. In that case the low start and end
 // words are always zero and all ones respectively, and need no storage.
+// A single /64 also has identical high words. Splitting the validated
+// ranges preserves sort order within each of the three slices.
 func (s *CompactIPSet) decodeV6(raw []byte, inspect bool) error {
 	word := binary.LittleEndian.Uint64
-	whole := 0
+	var whole, single int
 	var prevHi, prevLo uint64
 	for offset := 0; offset < len(raw); offset += 32 {
 		b := raw[offset:]
@@ -655,19 +664,26 @@ func (s *CompactIPSet) decodeV6(raw []byte, inspect bool) error {
 		prevHi, prevLo = endHi, endLo
 		if startLo == 0 && endLo == ^uint64(0) {
 			whole++
+			if startHi == endHi {
+				single++
+			}
 		}
 	}
 	if inspect {
 		return nil
 	}
-	s.v6High = make([][2]uint64, 0, whole)
+	s.v6Single = make([]uint64, 0, single)
+	s.v6High = make([][2]uint64, 0, whole-single)
 	s.V6 = make([][4]uint64, 0, len(raw)/32-whole)
 	for len(raw) > 0 {
 		startHi, startLo, endHi, endLo := word(raw), word(raw[8:]), word(raw[16:]), word(raw[24:])
-		if startLo == 0 && endLo == ^uint64(0) {
-			s.v6High = append(s.v6High, [2]uint64{startHi, endHi})
-		} else {
+		switch {
+		case startLo != 0 || endLo != ^uint64(0):
 			s.V6 = append(s.V6, [4]uint64{startHi, startLo, endHi, endLo})
+		case startHi == endHi:
+			s.v6Single = append(s.v6Single, startHi)
+		default:
+			s.v6High = append(s.v6High, [2]uint64{startHi, endHi})
 		}
 		raw = raw[32:]
 	}

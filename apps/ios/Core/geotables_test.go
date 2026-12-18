@@ -18,6 +18,7 @@ import (
 
 func TestGeoTables(t *testing.T) {
 	t.Run("CompactGeoPackage", testCompactGeoPackage)
+	t.Run("CompactIPv6", testCompactIPv6)
 	ips, sites := new(g.GeoIPList), new(g.GeoSiteList)
 	for _, name := range []string{"RU-DIRECT", "RU-PROXY", "PRIVATE", "RU-COUNTRY"} {
 		block := &g.GeoIP{Code: name}
@@ -99,6 +100,62 @@ func TestGeoTables(t *testing.T) {
 		if _, err := GeoTables(pair[0], pair[1]); err == nil {
 			t.Fatal("accepted invalid update")
 		}
+	}
+}
+
+func testCompactIPv6(t *testing.T) {
+	blob, err := g.CompileCompactGeoFromJSON([]byte(`{"ip":{
+		"single":["ffff:ffff:ffff:ffff::/64","2001:db8:0:1::/64","::/64"],
+		"mixed":["2001:db8:0:1::/64","2001:db8:0:4::/63","2001:db8:0:7:8000::/65","2001:db8:0:8::/65"],
+		"empty":[]
+	}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	geo, err := g.LoadCompactGeo(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(blob) // Loaded ranges must survive release of the source buffer.
+	for _, tc := range []struct {
+		group string
+		addr  string
+		want  bool
+	}{
+		{"single", "::", true},
+		{"single", "2001:db8::ffff:ffff:ffff:ffff", false},
+		{"single", "2001:db8:0:1::", true},
+		{"single", "2001:db8:0:1:ffff:ffff:ffff:ffff", true},
+		{"single", "2001:db8:0:2::", false},
+		{"single", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", true},
+		{"mixed", "2001:db8:0:1::1", true},
+		{"mixed", "2001:db8:0:3:ffff:ffff:ffff:ffff", false},
+		{"mixed", "2001:db8:0:4::", true},
+		{"mixed", "2001:db8:0:5:ffff:ffff:ffff:ffff", true},
+		{"mixed", "2001:db8:0:6::", false},
+		{"mixed", "2001:db8:0:7:7fff:ffff:ffff:ffff", false},
+		{"mixed", "2001:db8:0:7:8000::", true},
+		{"mixed", "2001:db8:0:8:7fff:ffff:ffff:ffff", true},
+		{"mixed", "2001:db8:0:8:8000::", false},
+		{"empty", "2001:db8:0:1::1", false},
+	} {
+		if got := geo.IPs[tc.group].MatchIP(net.ParseIP(tc.addr)); got != tc.want {
+			t.Errorf("%s IP %q matched=%t, want %t", tc.group, tc.addr, got, tc.want)
+		}
+	}
+
+	// Validation must catch overlap even across different storage classes.
+	bad, err := g.CompileCompactGeoFromJSON([]byte(`{"ip":{"x":["2001:db8:0:1::/64","2001:db8:0:4::/63"]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ranges := bad[len(bad)-2*32:]
+	copy(ranges[32:40], ranges[:8]) // Repeat the first start high word.
+	if _, err := g.InspectCompactGeo(bad); err == nil {
+		t.Error("inspect accepted overlapping IPv6 ranges")
+	}
+	if _, err := g.LoadCompactGeo(bad); err == nil {
+		t.Error("load accepted overlapping IPv6 ranges")
 	}
 }
 

@@ -3,6 +3,7 @@ package tun
 import (
 	"encoding/binary"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/buf"
@@ -11,10 +12,10 @@ import (
 // Limit retained UDP buffers and concurrent TCP/UDP flows across the 50 MiB iOS NE.
 // Leave space for new flows (including DNS) when existing flows are backlogged.
 const (
-	mobileUDPBudget          = 512_000
-	mobileUDPReserve         = 160_000
+	mobileUDPBudget  = 512_000
+	mobileUDPReserve = 160_000
 	// Beyond this small hot set, retire single-shot DNS flows immediately on reply.
-	mobileDNSHotFlows        = 8
+	mobileDNSHotFlows = 8
 	// Hard ceilings on concurrent flows so reconnect storms cannot spawn 1000+ goroutines.
 	mobileMaxUDPFlows        = 128
 	mobileDefaultMaxTCPFlows = 192
@@ -25,7 +26,10 @@ var (
 	mobilePressure    atomic.Bool
 	mobileMaxTCPFlows atomic.Int32
 	activeTCPFlows    atomic.Int32
-	activeUDPFlows    atomic.Int32
+	udpHandlers       struct {
+		sync.Mutex
+		live, nonDNS int
+	}
 )
 
 func init() {
@@ -45,7 +49,10 @@ func SetMobileMaxTCPFlows(limit int) {
 }
 
 func FlowCounts() (tcp, udp int) {
-	return int(activeTCPFlows.Load()), int(activeUDPFlows.Load())
+	udpHandlers.Lock()
+	udp = udpHandlers.live
+	udpHandlers.Unlock()
+	return int(activeTCPFlows.Load()), udp
 }
 
 func mobileTCPCap() int {
@@ -57,6 +64,41 @@ func mobileTCPCap() int {
 		return limit / 2
 	}
 	return limit
+}
+
+// Reserve an inbound slot across stack generations. Diagnostic IPC stays
+// reachable at the cap. Outgoing DialTCP sockets do not own inbound slots.
+func reserveMobileTCP(ipc bool) bool {
+	for {
+		n := activeTCPFlows.Load()
+		if !ipc && int(n) >= mobileTCPCap() {
+			return false
+		}
+		if activeTCPFlows.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+// c.mu is held. A slot has one reference until abort and a second one
+// from accept until the dispatch callback returns, in either order.
+func (c *tcpConn) releaseMobileTCP() {
+	if c.mobileRefs == 0 {
+		return
+	}
+	c.mobileRefs--
+	if c.mobileRefs == 0 {
+		activeTCPFlows.Add(-1)
+	}
+}
+
+func (c *tcpConn) handleMobileTCP() {
+	defer func() {
+		c.mu.Lock()
+		c.releaseMobileTCP()
+		c.mu.Unlock()
+	}()
+	c.stack.handle(c, c.dst)
 }
 
 func mobileUDPCap() int {
@@ -107,30 +149,29 @@ func (q *packetQueue) discard() {
 	}
 }
 
-// evictIfFull enforces mobileUDPCap() under u.Lock(), preferring DNS flows first.
-func (u *udpConnectionHandler) evictIfFull(isDNS bool) bool {
-	if len(u.udpConns) < mobileUDPCap() {
-		return true
+// A retired source can still be dispatching. Charge it until the callback exits,
+// even across stack shutdown. Keep room for DNS without evicting live sessions.
+func reserveUDPHandler(isDNS bool) bool {
+	udpHandlers.Lock()
+	defer udpHandlers.Unlock()
+	limit := mobileUDPCap()
+	if udpHandlers.live >= limit || (!isDNS && udpHandlers.nonDNS >= limit-mobileDNSHotFlows) {
+		return false
 	}
-	// First try to retire any single-shot DNS or idle DNS flow.
-	for k, existing := range u.udpConns {
-		if existing.singleDNS.Load() != 0 || existing.dst.Port == 53 {
-			delete(u.udpConns, k)
-			activeUDPFlows.Store(int32(len(u.udpConns)))
-			existing.queue.discard()
-			return true
-		}
+	udpHandlers.live++
+	if !isDNS {
+		udpHandlers.nonDNS++
 	}
-	// Reserve room for DNS queries by evicting one arbitrary non-DNS flow if needed.
-	if isDNS {
-		for k, existing := range u.udpConns {
-			delete(u.udpConns, k)
-			activeUDPFlows.Store(int32(len(u.udpConns)))
-			existing.queue.discard()
-			return true
-		}
+	return true
+}
+
+func releaseUDPHandler(isDNS bool) {
+	udpHandlers.Lock()
+	udpHandlers.live--
+	if !isDNS {
+		udpHandlers.nonDNS--
 	}
-	return false
+	udpHandlers.Unlock()
 }
 
 // Only one-shot requests above the reusable hot set qualify for early retirement.
@@ -158,7 +199,6 @@ func (c *udpConn) retireAnsweredDNS(b []byte) {
 	// datagram disarms retirement, including if it races this reply.
 	if u.udpConns[c.src] == c && c.singleDNS.Load() == token {
 		delete(u.udpConns, c.src)
-		activeUDPFlows.Store(int32(len(u.udpConns)))
 		c.queue.discard()
 	}
 	u.Unlock()

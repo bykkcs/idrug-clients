@@ -79,6 +79,7 @@ type ipcStatsPayload struct {
 	Goroutines int    `json:"goroutines"`
 	TCP        int    `json:"tcp"`
 	UDP        int    `json:"udp"`
+	DW         uint64 `json:"dw"`
 	Verbose    bool   `json:"verbose"`
 }
 
@@ -145,7 +146,7 @@ func startIPCServers() {
 		select {
 		case ipcSlots <- struct{}{}:
 			defer func() { <-ipcSlots }()
-			serveIPCConn(c)
+			serveTUNIPCConn(c, 2*time.Second)
 		default:
 			_ = c.Close()
 		}
@@ -196,6 +197,14 @@ func ipcMAC(key, input string) string {
 	mac := hmac.New(sha256.New, []byte(key))
 	mac.Write([]byte(input))
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// The lightweight TUN TCP connection accepts SetDeadline but does not enforce
+// it. Release the shared IPC slot even if an in-band client stops mid-request.
+func serveTUNIPCConn(conn net.Conn, timeout time.Duration) {
+	timer := time.AfterFunc(timeout, func() { _ = conn.Close() })
+	defer timer.Stop()
+	serveIPCConn(conn)
 }
 
 func serveIPCConn(conn net.Conn) {
@@ -260,24 +269,13 @@ func serveIPCConn(conn net.Conn) {
 	case "/ping":
 		reply("text/plain", []byte("ok"))
 	case "/stats":
-		cur, high, peak := readProcessMemory()
-		var ms runtime.MemStats
-		runtime.ReadMemStats(&ms)
-		tcpN, udpN := tun.FlowCounts()
-		payload := ipcStatsPayload{
-			Sent:       ipcSent.Load(),
-			Received:   ipcRecv.Load(),
-			Mem:        cur,
-			High:       high,
-			Peak:       peak,
-			Heap:       ms.HeapAlloc,
-			Inuse:      ms.HeapInuse,
-			Goroutines: runtime.NumGoroutine(),
-			TCP:        tcpN,
-			UDP:        udpN,
-			Verbose:    isCoreVerbose(),
+		var body []byte
+		if query == "traffic=1" {
+			cur, high, peak := readProcessMemory()
+			body, _ = json.Marshal([5]uint64{ipcSent.Load(), ipcRecv.Load(), cur, high, peak})
+		} else {
+			body, _ = json.Marshal(coreStats())
 		}
-		body, _ := json.Marshal(payload)
 		reply("application/json", body)
 	case "/logs":
 		if query != "" {
@@ -357,15 +355,12 @@ func DrugRecordMemoryBeat(force C.int) {
 	recordMemoryHeartbeat(force != 0)
 }
 
-//export DrugReadCoreStatsJSON
-func DrugReadCoreStatsJSON(buf unsafe.Pointer, capBytes C.int) C.int {
-	if buf == nil || capBytes <= 0 {
-		return 0
-	}
+func coreStats() ipcStatsPayload {
 	cur, high, peak := readProcessMemory()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	payload := ipcStatsPayload{
+	tcpN, udpN := tun.FlowCounts()
+	return ipcStatsPayload{
 		Sent:       ipcSent.Load(),
 		Received:   ipcRecv.Load(),
 		Mem:        cur,
@@ -374,9 +369,21 @@ func DrugReadCoreStatsJSON(buf unsafe.Pointer, capBytes C.int) C.int {
 		Heap:       ms.HeapAlloc,
 		Inuse:      ms.HeapInuse,
 		Goroutines: runtime.NumGoroutine(),
+		TCP:        tcpN,
+		UDP:        udpN,
+		DW:         darkWakeCount.Load(),
 		Verbose:    isCoreVerbose(),
 	}
-	body, err := json.Marshal(payload)
+}
+
+//export DrugReadCoreStatsJSON
+func DrugReadCoreStatsJSON(buf unsafe.Pointer, capBytes C.int, sent, received C.uint64_t) C.int {
+	if buf == nil || capBytes <= 0 {
+		return 0
+	}
+	stats := coreStats()
+	stats.Sent, stats.Received = uint64(sent), uint64(received)
+	body, err := json.Marshal(stats)
 	if err != nil || len(body) > int(capBytes) {
 		return 0
 	}

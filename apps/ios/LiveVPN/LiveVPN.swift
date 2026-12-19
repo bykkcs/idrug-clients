@@ -32,6 +32,7 @@ import WidgetKit
         } else {
             Text(context.state.started, style: .timer)
                 .monospacedDigit()
+                .lineLimit(1)
                 .accessibilityLabel("Время подключения")
                 .accessibilityValue(Text(context.state.started, style: .timer))
         }
@@ -39,21 +40,24 @@ import WidgetKit
 
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: VPNActivity.self) { context in
-            HStack(spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
                 mark.accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("iDrug VPN")
-                        .font(.subheadline.weight(.semibold))
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("iDrug VPN")
+                            .font(.headline)
+                        Spacer(minLength: 0)
+                        if !isStale(context) {
+                            elapsed(context)
+                                .font(.subheadline.weight(.semibold))
+                                .fixedSize()
+                        }
+                    }
                     status(context)
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-                if !isStale(context) {
-                    elapsed(context)
-                        .font(.subheadline.weight(.semibold))
-                        .fixedSize()
                 }
             }
             .accessibilityElement(children: .combine)
@@ -75,17 +79,20 @@ import WidgetKit
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     status(context)
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } compactLeading: {
                 mark
             } compactTrailing: {
                 elapsed(context)
                     .font(.caption2.weight(.semibold))
+                    .minimumScaleFactor(0.8)
                     .frame(maxWidth: 44)
             } minimal: {
                 mark
+                    .accessibilityValue(isStale(context) ? Text("Статус устарел") : Text("VPN подключён"))
             }
         }
     }

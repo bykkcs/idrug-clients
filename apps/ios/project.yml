@@ -124,7 +124,16 @@ targets:
       - App/Profile.swift
       - App/Direct.swift
       - App/Contracts.swift
-      - App/Loopback.swift
+      - App/Domain
+      - App/Features/Locations/LocationCatalog.swift
+      - App/Features/Locations/TrafficSampling.swift
+      - App/Infrastructure/Storage/LibraryStore.swift
+      - App/Infrastructure/Networking/GeoTransfer.swift
+      - PacketTunnel/PhysicalPathPolicy.swift
+      - PacketTunnel/PacketLifecycle.swift
+      - PacketTunnel/PacketBatch.swift
+      - PacketTunnel/PacketMemoryPolicy.swift
+      - App/Infrastructure/Account/Loopback.swift
       - ../macos/Sources/iDrug/Core/Models.swift
       - ../macos/Sources/iDrug/Core/ConfigParser.swift
       - ../macos/Sources/iDrug/Core/SubscriptionParser.swift

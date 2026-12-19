@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 #if canImport(CryptoKit)
 import CryptoKit
@@ -11,6 +12,7 @@ import Yams
 typealias ObjectMap = [String: Any]
 typealias ResourceTable = [String: [String: [String]]]
 typealias ResourceGroups = [String: Set<String>]
+typealias ResourceCounts = [String: [String: Int]]
 
 extension Dictionary where Key == String, Value == Set<String> {
     func covers(_ other: ResourceGroups) -> Bool {
@@ -18,40 +20,92 @@ extension Dictionary where Key == String, Value == Set<String> {
     }
 }
 
-/// Keep imported routing data packed while browsing, editing and saving the library.
-/// Only the encrypted library contains this archive. Old libraries migrate on the next save.
+/// Keep the resource manifest and the digest used by the compiled Geo cache.
+/// The encrypted archive itself can be evicted without changing its wire format.
 struct ResourceArchive: Codable, Sendable, Equatable {
-    let bytes: Data
     let groups: ResourceGroups
+    let digest: Data
+    let storedSize: Int
     private let compressed: Bool
+    private var bytes: Data
+    private var read: (@Sendable () throws -> ResourceArchive)?
+    var retainedSize: Int { bytes.count }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.storedSize == rhs.storedSize && lhs.compressed == rhs.compressed &&
+            lhs.digest == rhs.digest && lhs.groups == rhs.groups
+    }
+
+    private init(bytes: Data, groups: ResourceGroups, compressed: Bool) {
+        self.bytes = bytes
+        self.groups = groups
+        self.compressed = compressed
+        storedSize = bytes.count
+        digest = Data(SHA256.hash(data: bytes))
+    }
 
     init?(_ table: ResourceTable) throws {
         guard !table.isEmpty else { return nil }
-        groups = table.mapValues { Set($0.keys) }
+        let groups = table.mapValues { Set($0.keys) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let raw = try encoder.encode(table)
+        self.init(json: try encoder.encode(table), groups: groups)
+    }
+
+    init(index: GeoResourceIndex) {
+        self.init(json: index.json(), groups: index.groups)
+    }
+
+    private init(json raw: Data, groups: ResourceGroups) {
         #if os(iOS)
         if raw.count >= 4096,
            let packed = try? (raw as NSData).compressed(using: .lzfse) as Data, packed.count < raw.count {
-            bytes = packed
-            compressed = true
+            self.init(bytes: packed, groups: groups, compressed: true)
             return
         }
         #endif
-        bytes = raw
-        compressed = false
+        self.init(bytes: raw, groups: groups, compressed: false)
+    }
+
+    mutating func release(to reader: @escaping @Sendable () throws -> ResourceArchive) {
+        guard storedSize >= 32 * 1024 else { return }
+        read = reader
+        bytes = Data()
+    }
+
+    private func packed() throws -> Data {
+        guard let read else { return bytes }
+        let archive = try read()
+        guard archive == self, archive.bytes.count == storedSize else { throw SubscriptionError.invalid }
+        return archive.bytes
+    }
+
+    private enum CodingKeys: String, CodingKey { case bytes, groups, compressed }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(bytes: values.decode(Data.self, forKey: .bytes),
+                      groups: values.decode(ResourceGroups.self, forKey: .groups),
+                      compressed: values.decode(Bool.self, forKey: .compressed))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(packed(), forKey: .bytes)
+        try values.encode(groups, forKey: .groups)
+        try values.encode(compressed, forKey: .compressed)
     }
 
     func json() throws -> Data {
+        let data = try packed()
         if compressed {
             #if os(iOS)
-            return try (bytes as NSData).decompressed(using: .lzfse) as Data
+            return try (data as NSData).decompressed(using: .lzfse) as Data
             #else
             throw SubscriptionError.unsupported
             #endif
         }
-        return bytes
+        return data
     }
 
     func table() throws -> ResourceTable {
@@ -125,7 +179,7 @@ enum SubscriptionEditError: Error {
     case duplicate, invalid, stale
 }
 
-struct LibraryState: Codable, Equatable {
+struct LibraryState: Codable, Equatable, Sendable {
     struct Revision: Equatable {
         let generation: UUID?
         let count: Int
@@ -137,7 +191,7 @@ struct LibraryState: Codable, Equatable {
     var selected = ""
     var subscriptions = [StoredSubscription]()
     var removedLocally: Bool?
-    private var manualArchives = [UUID: ResourceArchive]()
+    var manualArchives = [UUID: ResourceArchive]()
 
     var accountSubscription: StoredSubscription? { subscriptions.first(where: \.official) }
     var manualServers: [Server] { servers.filter { $0.subscriptionID == nil } }
@@ -152,8 +206,8 @@ struct LibraryState: Codable, Equatable {
         return manualArchives[id]
     }
     var archiveBytes: Int {
-        let local = manualArchives.values.reduce(0) { $0 + $1.bytes.count }
-        return subscriptions.reduce(local) { $0 + ($1.resourceArchive?.bytes.count ?? 0) }
+        let local = manualArchives.values.reduce(0) { $0 + $1.storedSize }
+        return subscriptions.reduce(local) { $0 + ($1.resourceArchive?.storedSize ?? 0) }
     }
 
     var payloadBytes: Int { servers.reduce(archiveBytes) { $0 + $1.configSize } }
@@ -283,16 +337,25 @@ struct LibraryState: Codable, Equatable {
                 manualArchives.first { $0.value == archive }?.key ?? UUID()
             }
             if let archiveID { manualArchives[archiveID] = archive }
-            let old = Set(servers.lazy.filter { $0.subscriptionID == nil }.map(\.id))
+            // Keep the position of existing manual locations and leave identical
+            // imports untouched. A legacy manual ID may still lack the local/ prefix.
+            var positions = [String: Int]()
+            for index in servers.indices where servers[index].subscriptionID == nil {
+                positions[servers[index].id] = index
+            }
             for index in entries.indices {
                 entries[index].manualArchiveID = archiveID
-                if !old.contains(entries[index].id) { entries[index].scopeAsManual() }
+                if positions[entries[index].id] == nil { entries[index].scopeAsManual() }
+                let id = entries[index].id
+                if let existing = positions[id] {
+                    entries[index].favorite = servers[existing].favorite
+                    if servers[existing] != entries[index] { servers[existing] = entries[index] }
+                } else {
+                    entries[index].favorite = false
+                    positions[id] = servers.count
+                    servers.append(entries[index])
+                }
             }
-            let ids = Set(entries.lazy.map(\.id))
-            let favorites = Set(servers.lazy.filter { $0.subscriptionID == nil && $0.favorite }.map(\.id))
-            for index in entries.indices { entries[index].favorite = favorites.contains(entries[index].id) }
-            servers.removeAll { $0.subscriptionID == nil && ids.contains($0.id) }
-            servers.append(contentsOf: entries)
             trimManualArchives()
         }
         if !servers.contains(where: { $0.id == selected }) {
@@ -455,43 +518,101 @@ extension Server {
 }
 
 /// The UI needs no credentials, routing tables or packed configuration bytes.
+/// The offset is valid only in the library revision used to build this row.
 struct LocationRow: Identifiable {
     let id: String
+    let offset: Int
     let subscriptionID: UUID?
-    let favorite: Bool
+    var favorite: Bool
     let wire: Bool
     let family: String
     let protocolSummary: String
     let displayName: ServerDisplayName
 
-    init(_ server: Server) {
+    init(_ server: Server, at offset: Int) {
         id = server.id
+        self.offset = offset
         subscriptionID = server.subscriptionID
         favorite = server.favorite
         wire = server.wire
         family = server.family
-        protocolSummary = server.protocolSummary
+        protocolSummary = server.transport == nil ? family : server.kind
         displayName = server.displayName
     }
 }
 
 struct LocationCatalogue {
     struct Group {
-        let sections: [LocationSection]
+        var sections: [LocationSection]
         let expired: Bool
     }
-    let favoritesOnly: Bool
-    let hasFavorites: Bool
-    let canMeasure: Bool
-    let groups: [UUID?: Group]
+
+    private(set) var favoritesOnly: Bool
+    private(set) var canMeasure = false
+    private(set) var groups = [UUID?: Group]()
+    private var favoriteCount = 0
+    var hasFavorites: Bool { favoriteCount > 0 }
+    let allExpired: Bool
 
     init(_ servers: [Server], favoritesOnly: Bool) {
         self.favoritesOnly = favoritesOnly
-        hasFavorites = servers.contains(where: \.favorite)
-        canMeasure = servers.contains { !$0.wire && (!favoritesOnly || $0.favorite) }
-        groups = Dictionary(grouping: servers, by: \.subscriptionID).mapValues { list in
-            Group(sections: LocationSection.catalogue(list, favoritesOnly: favoritesOnly), expired: list.isExpiryNotice)
+        // Group offsets instead of copying every Server (including its config).
+        let offsets = Dictionary(grouping: servers.indices) { servers[$0].subscriptionID }
+        var available = false
+        for (owner, indices) in offsets {
+            if indices.count == 3, indices.map({ servers[$0] }).isExpiryNotice {
+                groups[owner] = Group(sections: [], expired: true)
+                continue
+            }
+            available = true
+            let sections = LocationSection.catalogue(servers, indices: indices, favoritesOnly: favoritesOnly)
+            groups[owner] = Group(sections: sections, expired: false)
+            for section in sections {
+                for row in section.servers {
+                    if row.favorite { favoriteCount += 1 }
+                    if !row.wire { canMeasure = true }
+                }
+            }
         }
+        allExpired = !servers.isEmpty && !available
+    }
+
+    func favorites() -> Self {
+        guard !favoritesOnly else { return self }
+        var copy = self
+        copy.favoritesOnly = true
+        copy.canMeasure = false
+        for (owner, group) in groups where !group.expired {
+            let filtered = group.sections.compactMap { section -> LocationSection? in
+                guard let first = section.servers.firstIndex(where: \.favorite) else { return nil }
+                if first == 0, section.servers.allSatisfy(\.favorite) { return section }
+                return LocationSection(id: section.id, servers: section.servers[first...].filter(\.favorite))
+            }.sorted(by: LocationSection.precedes)
+            copy.groups[owner] = Group(sections: filtered, expired: false)
+            if !copy.canMeasure {
+                copy.canMeasure = filtered.contains { $0.servers.contains { !$0.wire } }
+            }
+        }
+        return copy
+    }
+
+    // Only the affected section may need a new copy. No display names or
+    // protocol labels need formatting when the user changes a star.
+    mutating func updateFavorite(at offset: Int, in servers: [Server]) -> Bool {
+        guard !favoritesOnly, servers.indices.contains(offset) else { return false }
+        let server = servers[offset]
+        let owner = server.subscriptionID
+        guard let group = groups[owner] else { return false }
+        if group.expired { return true }
+        let key = server.locationKind.inSmartSection ? "Smart" : server.family
+        guard let section = group.sections.firstIndex(where: { $0.id == key }),
+              let row = group.sections[section].servers.firstIndex(where: { $0.offset == offset }),
+              group.sections[section].servers[row].id == server.id else { return false }
+        if group.sections[section].servers[row].favorite != server.favorite {
+            groups[owner]?.sections[section].servers[row].favorite = server.favorite
+            favoriteCount += server.favorite ? 1 : -1
+        }
+        return true
     }
 }
 
@@ -527,43 +648,126 @@ struct LocationSection: Identifiable {
     }
 
     static func catalogue(_ servers: [Server], favoritesOnly: Bool = false) -> [Self] {
+        catalogue(servers, indices: servers.indices, favoritesOnly: favoritesOnly)
+    }
+
+    fileprivate static func catalogue(_ servers: [Server], indices: some Sequence<Int>, favoritesOnly: Bool) -> [Self] {
         var groups = [Self]()
         var positions = [String: Int]()
-        for server in servers where !favoritesOnly || server.favorite {
-            let key = server.locationKind.inSmartSection ? "Smart" : server.family
+        for offset in indices where !favoritesOnly || servers[offset].favorite {
+            let server = servers[offset]
+            let row = LocationRow(server, at: offset)
+            let key = server.locationKind.inSmartSection ? "Smart" : row.family
             if positions[key] == nil {
                 positions[key] = groups.count
                 groups.append(Self(id: key, servers: []))
             }
             guard let index = positions[key] else { continue }
-            groups[index].servers.append(LocationRow(server))
+            groups[index].servers.append(row)
         }
-        // Stable sort preserves subscription order within a protocol or an equal priority.
-        groups.sort { $0.order < $1.order }
+        groups.sort(by: precedes)
         return groups
+    }
+
+    // After filtering, equal-priority sections follow the first *visible*
+    // server in source order. The first unfiltered row may have disappeared.
+    fileprivate static func precedes(_ lhs: Self, _ rhs: Self) -> Bool {
+        if lhs.order != rhs.order { return lhs.order < rhs.order }
+        return (lhs.servers.first?.offset ?? .max) < (rhs.servers.first?.offset ?? .max)
     }
 }
 
-// Keep large profiles compact while the user is browsing. The encrypted
-// library still encodes the original Data at "config", including for older releases.
-private struct StoredConfiguration: Codable, Equatable, Sendable {
-    let count: Int
-    let bytes: Data
+extension CodingUserInfoKey {
+    // Only the encrypted on-device pages use this codec. Never change the
+    // public JSON import/export format or make a normal export depend on LZ4.
+    static let packedProfile = CodingUserInfoKey(rawValue: "pw.idrug.library.packedProfile.v1")!
+}
 
-    init(_ raw: Data) {
+/// Take only the first TCP probe address used by the existing latency check.
+/// Credentials, paths and other outbound fields stay in the encrypted profile.
+struct LatencyEndpoint: Sendable, Codable, Equatable {
+    let host: String
+    let port: UInt16
+
+    init?(outbounds: [ObjectMap]) {
+        for outbound in outbounds {
+            guard let settings = outbound["settings"] as? ObjectMap,
+                  let endpoint = ((settings["vnext"] ?? settings["servers"]) as? [ObjectMap])?.first,
+                  let address = endpoint["address"] as? String, !address.isEmpty,
+                  let number = endpoint["port"] as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  let port = UInt16(exactly: number.doubleValue), port != 0 else { continue }
+            self.host = address
+            self.port = port
+            guard isValid else { return nil }
+            return
+        }
+        return nil
+    }
+
+    var isValid: Bool {
+        (1...255).contains(host.utf8.count) && port > 0 &&
+            !host.utf8.contains { $0 <= 32 || $0 == 127 || $0 == 47 || $0 == 64 }
+    }
+}
+
+private struct StoredConfiguration: Codable, Equatable, Sendable {
+    private struct External: Sendable {
+        let length: Int
+        let digest: Data
+        let read: @Sendable () throws -> Data
+    }
+
+    let count: Int
+    let endpoint: LatencyEndpoint?
+    private(set) var bytes: Data
+    private var external: External?
+    private var importDigest: Data?
+    var storedCount: Int { external?.length ?? bytes.count }
+
+    // Equality is used by list refreshes. Comparing a persisted profile must
+    // never initiate disk I/O or touch Keychain on the main actor.
+    private var digest: Data { external?.digest ?? importDigest ?? Data(SHA256.hash(data: bytes)) }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.count == rhs.count, lhs.storedCount == rhs.storedCount else { return false }
+        if lhs.external == nil, rhs.external == nil { return lhs.bytes == rhs.bytes }
+        return lhs.digest == rhs.digest
+    }
+
+    mutating func release(to reader: @escaping @Sendable () throws -> Data) {
+        external = External(length: storedCount, digest: digest, read: reader)
+        importDigest = nil
+        bytes = Data()
+    }
+
+    func packedBytes() throws -> Data {
+        guard let external else { return bytes }
+        let data = try external.read()
+        guard data.count == external.length, Data(SHA256.hash(data: data)) == external.digest else {
+            throw SubscriptionError.invalid
+        }
+        return data
+    }
+
+    init(_ raw: Data, endpoint: LatencyEndpoint? = nil) {
+        self.endpoint = endpoint
         count = raw.count
+        bytes = raw
         #if os(iOS)
         if raw.count >= 8 * 1024,
            let packed = autoreleasepool(invoking: { try? (raw as NSData).compressed(using: .lz4) as Data }),
            packed.count < raw.count - raw.count / 8 {
             bytes = packed
-            return
         }
         #endif
-        bytes = raw
+        // Parsing runs on ProfileWork. Compute once there instead of hashing
+        // the same imported config on every equality check in the UI.
+        if bytes.count >= Server.externalThreshold { importDigest = Data(SHA256.hash(data: bytes)) }
     }
 
     func unpack() throws -> Data {
+        let bytes = try packedBytes()
         guard bytes.count != count else { return bytes }
         #if os(iOS)
         let raw = try (bytes as NSData).decompressed(using: .lz4) as Data
@@ -574,23 +778,47 @@ private struct StoredConfiguration: Codable, Equatable, Sendable {
         #endif
     }
 
+    private struct Packed: Codable {
+        let count: Int
+        let bytes: Data
+        let endpoint: LatencyEndpoint?
+    }
+
+    private init(packed: Packed) throws {
+        guard packed.bytes.count <= packed.count, packed.count <= 48 * 1024 * 1024,
+              packed.count == 0 || !packed.bytes.isEmpty else { throw SubscriptionError.invalid }
+        count = packed.count
+        bytes = packed.bytes
+        endpoint = packed.endpoint?.isValid == true ? packed.endpoint : nil
+    }
+
     init(from decoder: Decoder) throws {
-        self.init(try decoder.singleValueContainer().decode(Data.self))
+        let container = try decoder.singleValueContainer()
+        if decoder.userInfo[.packedProfile] as? Bool == true {
+            try self.init(packed: container.decode(Packed.self))
+        } else {
+            self.init(try container.decode(Data.self))
+        }
     }
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
+        if encoder.userInfo[.packedProfile] as? Bool == true {
+            try container.encode(Packed(count: count, bytes: packedBytes(), endpoint: endpoint))
+            return
+        }
         #if os(iOS)
-        if bytes.count != count {
+        if storedCount != count {
             try autoreleasepool { try container.encode(unpack()) }
             return
         }
         #endif
-        try container.encode(bytes)
+        try container.encode(packedBytes())
     }
 }
 
 struct Server: Identifiable, Codable, Sendable, Equatable {
+    static let externalThreshold = 32 * 1024
     private(set) var id: String
     fileprivate(set) var subscriptionID: UUID?
     fileprivate(set) var manualArchiveID: UUID?
@@ -607,10 +835,25 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
 
     let name: String
     let kind: String
-    private let storedConfig: StoredConfiguration
+    private var storedConfig: StoredConfiguration
     var configSize: Int { storedConfig.count }
-    var storedConfigSize: Int { storedConfig.bytes.count }
+    var storedConfigSize: Int { storedConfig.storedCount }
+    var retainedConfigSize: Int { storedConfig.bytes.count }
+    var packedConfig: Data { get throws { try storedConfig.packedBytes() } }
+    mutating func releaseConfig(to reader: @escaping @Sendable () throws -> Data) {
+        storedConfig.release(to: reader)
+    }
     var config: Data { get throws { try storedConfig.unpack() } }
+    var latencyEndpoint: LatencyEndpoint? { wire ? nil : storedConfig.endpoint }
+
+    /// Old pages and plain JSON have no probe metadata. Read those on ProfileWork.
+    func resolveLatencyEndpoint() -> LatencyEndpoint? {
+        guard !wire else { return nil }
+        if let latencyEndpoint { return latencyEndpoint }
+        guard let doc = try? JSONSerialization.jsonObject(with: config) as? ObjectMap,
+              let outbounds = doc["outbounds"] as? [ObjectMap] else { return nil }
+        return LatencyEndpoint(outbounds: outbounds)
+    }
     var favorite = false
     var isSmart = false
     // Older encrypted libraries do not have this marker. Inspect just the selected
@@ -633,11 +876,11 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
     var wire: Bool { kind == "AmneziaWG" || kind == "WireGuard" }
 
     init(id: String, name: String, kind: String, config: Data, favorite: Bool = false, isSmart: Bool = false,
-         locationKind: LocationKind? = nil, supportsLocalSmart: Bool? = nil) {
+         locationKind: LocationKind? = nil, supportsLocalSmart: Bool? = nil, endpoint: LatencyEndpoint? = nil) {
         self.id = id
         self.name = name
         self.kind = kind
-        storedConfig = StoredConfiguration(config)
+        storedConfig = StoredConfiguration(config, endpoint: endpoint)
         self.favorite = favorite
         self.isSmart = isSmart
         self.supportsLocalSmart = supportsLocalSmart
@@ -688,6 +931,7 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
     }
 
     static func parseBundle(_ data: Data) throws -> ParsedSubscription {
+        try Task.checkCancellation()
         guard data.count <= SubscriptionParser.maxImportBytes else { throw SubscriptionError.tooLarge }
         let batch: SubscriptionBatch
         var extractedResources: ResourceTable = [:]
@@ -703,40 +947,70 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
             batch = try textBatch(data, resources: &extractedResources)
         }
 
-        var result = [Server]()
-        var seen = Set<String>()
-        var rejected = batch.rejected
-        var total = 0
+        var profiles = ProfileCollector(resources: extractedResources)
+        try profiles.consume(batch)
+        return try profiles.finish()
+    }
 
-        func add(_ item: Server?) throws {
-            guard let item else { rejected += 1; return }
-            if seen.insert(item.id).inserted {
-                total += item.configSize
-                guard result.count < 200, total <= 48 * 1024 * 1024 else { throw SubscriptionError.tooLarge }
-                result.append(item)
+    /// Convert one batch at a time. Never retain decoded JSON dictionaries
+    /// after a server has been converted into its packed representation.
+    struct ProfileCollector {
+        let resources: ResourceTable
+        let counts: ResourceCounts
+        private var servers = [Server]()
+        private var seen = Set<String>()
+        private var rejected = 0
+        private var total = 0
+
+        init(resources: ResourceTable, counts: ResourceCounts? = nil) {
+            self.resources = resources
+            self.counts = counts ?? resources.mapValues { $0.mapValues(\.count) }
+        }
+
+        mutating func consume(_ batch: SubscriptionBatch) throws {
+            rejected += batch.rejected
+            for profile in batch.profiles {
+                try Task.checkCancellation()
+                #if canImport(ObjectiveC)
+                try autoreleasepool { try convertProfile(profile) }
+                #else
+                try convertProfile(profile)
+                #endif
             }
         }
 
-        for item in batch.profiles {
-            switch item {
-            case .awg(let p):
-                try add(try? wireGuard(p))
-            case .json(let p):
-                if p.summary.engine == .xray {
-                    try add(try? xray(p, resources: extractedResources))
-                } else {
-                    for node in p.document["outbounds"] as? [ObjectMap] ?? [] {
-                        if ["selector", "urltest", "direct", "block", "dns"].contains(node["type"] as? String ?? "") {
-                            continue
-                        }
-                        try add(try? xray(convert(node), resources: extractedResources))
+        private mutating func convertProfile(_ profile: Profile) throws {
+            switch profile {
+            case .awg(let config):
+                try add(try? Server.wireGuard(config))
+            case .json(let source) where source.summary.engine == .xray:
+                try add(try? Server.xray(source, counts: counts))
+            case .json(let source):
+                for node in source.document["outbounds"] as? [ObjectMap] ?? [] {
+                    try Task.checkCancellation()
+                    if ["selector", "urltest", "direct", "block", "dns"].contains(node["type"] as? String ?? "") {
+                        continue
                     }
+                    try add(try? Server.xray(Server.convert(node), counts: counts))
                 }
             }
         }
 
-        guard !result.isEmpty else { throw SubscriptionError.unsupported }
-        return ParsedSubscription(servers: result, rejected: rejected, resources: extractedResources)
+        private mutating func add(_ item: Server?) throws {
+            guard let item else { rejected += 1; return }
+            guard seen.insert(item.id).inserted else { return }
+            total += item.configSize
+            guard servers.count < SubscriptionParser.maxProfiles, total <= 48 * 1024 * 1024 else {
+                throw SubscriptionError.tooLarge
+            }
+            servers.append(item)
+        }
+
+        func finish() throws -> ParsedSubscription {
+            try Task.checkCancellation()
+            guard !servers.isEmpty else { throw SubscriptionError.unsupported }
+            return ParsedSubscription(servers: servers, rejected: rejected, resources: resources)
+        }
     }
 
     private static func jsonBatch(_ object: Any, original: Data,
@@ -777,13 +1051,14 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
     }
 
     private static func textBatch(_ data: Data, resources: inout ResourceTable) throws -> SubscriptionBatch {
-        let raw = String(decoding: data, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\u{feff} \n\r\t"))
-        // JSON and INI cannot be Base64. Avoid five whole-string replacements on large subscriptions.
+        let padding = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{feff}"))
+        let raw = String(decoding: data, as: UTF8.self).trimmingCharacters(in: padding)
+        // JSON, INI and text with a colon (including YAML and URIs) cannot be Base64.
         let body: String
-        if raw.hasPrefix("{") || raw.hasPrefix("[") || raw.contains("://") {
+        if raw.hasPrefix("{") || raw.hasPrefix("[") || raw.contains(":") {
             body = raw
         } else {
-            body = SubscriptionParser.decodeBase64(raw).flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? raw
+            body = SubscriptionParser.decodeBase64(raw).flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: padding) ?? raw
         }
         var batch = SubscriptionBatch()
         if body.hasPrefix("[Interface]") || body.hasPrefix("[Device]") {
@@ -792,13 +1067,15 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
             let json = Data(body.utf8)
             guard let object = try? JSONSerialization.jsonObject(with: json) else { throw SubscriptionError.invalid }
             return try jsonBatch(object, original: json, resources: &resources)
-        } else if body.contains("proxies:") {
+        } else if body.contains("proxies:"), body.range(of: #"(?m)^[ \t]*proxies:"#,
+                                                       options: .regularExpression) != nil {
             #if canImport(Yams)
             guard data.count <= 2_097_152,
                   let map = try Yams.load(yaml: body) as? ObjectMap,
                   let nodes = map["proxies"] as? [ObjectMap],
-                  nodes.count <= 200 else { throw SubscriptionError.invalid }
+                  nodes.count <= SubscriptionParser.maxProfiles else { throw SubscriptionError.invalid }
             for node in nodes {
+                try Task.checkCancellation()
                 if let profile = try? convert(node) { batch.profiles.append(.json(profile)) }
                 else { batch.rejected += 1 }
             }
@@ -806,15 +1083,19 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
             throw SubscriptionError.unsupported
             #endif
         } else {
-            let lines = body.split(whereSeparator: \.isNewline)
-            guard lines.count <= 2000 else { throw SubscriptionError.tooLarge }
+            // Stop producing Substrings at the limit, even for an oversized list.
+            let maxLines = 2000
+            let lines = body.split(maxSplits: maxLines, whereSeparator: \.isNewline)
+            guard lines.count <= maxLines else { throw SubscriptionError.tooLarge }
             for row in lines {
+                try Task.checkCancellation()
                 var line = row.trimmingCharacters(in: .whitespaces)
-                for scheme in ["wg://", "wireguard://"] where line.lowercased().hasPrefix(scheme) {
+                if line.isEmpty || line.hasPrefix("#") { continue }
+                let prefix = line.prefix(12).lowercased()
+                if let scheme = ["wg://", "wireguard://"].first(where: { prefix.hasPrefix($0) }) {
                     line = "awg://" + line.dropFirst(scheme.count)
                 }
-                if line.isEmpty || line.hasPrefix("#") { continue }
-                if line.lowercased().hasPrefix("vmess://"),
+                if prefix.hasPrefix("vmess://"),
                    let bytes = SubscriptionParser.decodeBase64(String(line.dropFirst(8))),
                    var node = try? JSONSerialization.jsonObject(with: bytes) as? ObjectMap {
                     node["type"] = "vmess"
@@ -827,7 +1108,7 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
                 } else {
                     batch.rejected += 1
                 }
-                guard batch.profiles.count <= 200 else { throw SubscriptionError.tooLarge }
+                guard batch.profiles.count <= SubscriptionParser.maxProfiles else { throw SubscriptionError.tooLarge }
             }
         }
         return batch
@@ -864,7 +1145,7 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
         return true
     }
 
-    static func xray(_ profile: ImportedProfile, resources: ResourceTable = [:]) throws -> Server {
+    static func xray(_ profile: ImportedProfile, counts: ResourceCounts = [:]) throws -> Server {
         let src = profile.document
         guard var outs = src["outbounds"] as? [ObjectMap], outs.count <= 64,
               let primary = outs.first(where: { !["freedom", "blackhole", "dns", "loopback"].contains($0["protocol"] as? String ?? "") }),
@@ -919,7 +1200,7 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
 
         // Validate geoip/geosite references against envelope + bundled tables without bloating stored JSON.
         var validationCopy = doc
-        try Self.expand(&validationCopy, resources: resources, validateOnly: true)
+        try Self.expand(&validationCopy, resources: [:], validateOnly: true, counts: counts)
         guard safe(doc) else { throw SubscriptionError.unsupported }
 
         let stream = primary["streamSettings"] as? ObjectMap
@@ -932,7 +1213,8 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
             config: encoded,
             isSmart: smartDetected,
             locationKind: .classify(name: profile.summary.name, source: src),
-            supportsLocalSmart: Self.supportsLocalSmart(doc)
+            supportsLocalSmart: Self.supportsLocalSmart(doc),
+            endpoint: LatencyEndpoint(outbounds: outs)
         )
     }
 
@@ -951,7 +1233,10 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
             var user: ObjectMap = ["id": id]
             if method == "vless" {
                 user["encryption"] = "none"
-                user["flow"] = n["flow"]
+                if let flow = n["flow"], !(flow is NSNull) {
+                    guard let flow = flow as? String else { throw SubscriptionError.invalid }
+                    user["flow"] = flow
+                }
             } else {
                 user["security"] = n["scy"] as? String ?? "auto"
             }
@@ -960,7 +1245,10 @@ struct Server: Identifiable, Codable, Sendable, Equatable {
         case "trojan", "shadowsocks":
             guard let password = n["password"] as? String else { throw SubscriptionError.invalid }
             endpoint["password"] = password
-            endpoint["method"] = n["method"] ?? n["cipher"]
+            if let cipher = n["method"] ?? n["cipher"], !(cipher is NSNull) {
+                guard let cipher = cipher as? String else { throw SubscriptionError.invalid }
+                endpoint["method"] = cipher
+            }
             key = "servers"
         case "socks", "http":
             if let name = n["username"] as? String {

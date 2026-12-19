@@ -294,7 +294,10 @@ func rebindWire() {
 			if !current() {
 				return context.Canceled
 			}
-			_ = target.Up()
+			// BindUpdate reports success on a down device without opening a socket.
+			if err := target.Up(); err != nil {
+				return err
+			}
 			return target.BindUpdate()
 		})
 		if err != nil {

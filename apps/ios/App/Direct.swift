@@ -21,6 +21,133 @@ actor ProfileWork {
     }
 }
 
+/// A ResourceTable with whole, validated arrays of strings borrowed from its JSON.
+/// Only compact ASCII arrays are eligible. Noncanonical escapes, Unicode and
+/// other layouts use the normal Foundation decoder. No borrowed pointers escape.
+struct GeoResourceIndex {
+    private struct Rows {
+        let json: Data
+        let count: Int
+    }
+
+    private var table = [String: [String: Rows]]()
+    var counts: ResourceCounts { table.mapValues { $0.mapValues(\.count) } }
+    var groups: ResourceGroups { table.mapValues { Set($0.keys) } }
+    var isEmpty: Bool { table.isEmpty }
+
+    init?(_ source: Data) {
+        let parsed = source.withUnsafeBytes { bytes in
+            var reader = Reader(bytes: bytes)
+            return reader.read(source: source)
+        }
+        guard let parsed else { return nil }
+        table = parsed
+    }
+
+    mutating func overlay(_ newer: Self) {
+        for (kind, replacement) in newer.table {
+            table[kind, default: [:]].merge(replacement) { _, fresh in fresh }
+        }
+    }
+
+    /// Key order and array representation match ResourceArchive's sorted,
+    /// unescaped JSON. Append arrays in bulk, including any regexp escapes.
+    func json() -> Data {
+        var result = Data()
+        var size = 2
+        for (kind, groups) in table {
+            size += kind.utf8.count + 6
+            for (name, rows) in groups { size += name.utf8.count + rows.json.count + 4 }
+        }
+        result.reserveCapacity(size)
+        result.append(0x7b)
+        for (i, pair) in table.sorted(by: { $0.key < $1.key }).enumerated() {
+            if i != 0 { result.append(0x2c) }
+            result.append(contentsOf: "\"\(pair.key)\":{".utf8)
+            for (j, group) in pair.value.sorted(by: { $0.key < $1.key }).enumerated() {
+                if j != 0 { result.append(0x2c) }
+                result.append(contentsOf: "\"\(group.key)\":".utf8)
+                result.append(group.value.json)
+            }
+            result.append(0x7d)
+        }
+        result.append(0x7d)
+        return result
+    }
+
+    private struct Reader {
+        let bytes: UnsafeRawBufferPointer
+        var position = 0
+
+        mutating func take(_ byte: UInt8) -> Bool {
+            guard position < bytes.count, bytes[position] == byte else { return false }
+            position += 1
+            return true
+        }
+
+        mutating func key() -> String? {
+            guard take(0x22) else { return nil }
+            let start = position
+            while position < bytes.count, bytes[position] != 0x22 {
+                let b = bytes[position]
+                guard b >= 0x20, b < 0x7f, b != 0x5c, position - start < 128 else { return nil }
+                position += 1
+            }
+            let end = position
+            guard take(0x22), take(0x3a) else { return nil }
+            return String(decoding: bytes[start..<end], as: UTF8.self)
+        }
+
+        mutating func string() -> Bool {
+            guard take(0x22) else { return false }
+            while position < bytes.count {
+                let b = bytes[position]
+                position += 1
+                if b == 0x22 { return true }
+                guard b >= 0x20, b < 0x7f else { return false }
+                if b == 0x5c && !take(0x5c) && !take(0x22) { return false }
+            }
+            return false
+        }
+
+        mutating func rows(source: Data) -> Rows? {
+            let start = position
+            guard take(0x5b) else { return nil }
+            var count = 0
+            if !take(0x5d) {
+                repeat {
+                    guard string() else { return nil }
+                    count += 1
+                } while take(0x2c)
+                guard take(0x5d) else { return nil }
+            }
+            let base = source.startIndex
+            return Rows(json: source[(base + start)..<(base + position)], count: count)
+        }
+
+        mutating func read(source: Data) -> [String: [String: Rows]]? {
+            guard take(0x7b) else { return nil }
+            if take(0x7d) { return position == bytes.count ? [:] : nil }
+            var result = [String: [String: Rows]]()
+            var totalGroups = 0
+            repeat {
+                guard let kind = key(), result[kind] == nil, take(0x7b) else { return nil }
+                var groups = [String: Rows]()
+                repeat {
+                    guard totalGroups < 1024, let name = key(), groups[name] == nil,
+                          let group = rows(source: source) else { return nil }
+                    groups[name] = group
+                    totalGroups += 1
+                } while take(0x2c)
+                guard take(0x7d) else { return nil }
+                result[kind] = groups
+            } while take(0x2c)
+            guard take(0x7d), position == bytes.count else { return nil }
+            return result
+        }
+    }
+}
+
 enum SmartGeo {
     // v2 is still accepted when upgrading offline.
     struct Snapshot: Codable {
@@ -48,11 +175,12 @@ enum SmartGeo {
         let digest: Data
 
         init(ipHash: String, siteHash: String, json: Data) throws {
-            let index = try JSONDecoder().decode([String: [String: Group]].self, from: json)
+            let index = try GeoResourceIndex(json)?.counts ??
+                JSONDecoder().decode([String: [String: Group]].self, from: json).mapValues { $0.mapValues(\.count) }
             self.ipHash = ipHash
             self.siteHash = siteHash
             self.count = index.values.reduce(0) { total, groups in
-                total + groups.values.reduce(0) { $0 + $1.count }
+                total + groups.values.reduce(0, +)
             }
             self.groups = index.mapValues { Set($0.keys) }
             self.json = json
@@ -168,7 +296,7 @@ enum SmartGeo {
             var hash = SHA256()
             hash.update(data: Self.geoMagic)
             hash.update(data: bundle)
-            hash.update(data: Data(SHA256.hash(data: archive?.bytes ?? Data())))
+            hash.update(data: archive?.digest ?? Data(SHA256.hash(data: Data())))
             hash.update(data: source)
             return Data(hash.finalize())
         }
@@ -179,14 +307,31 @@ enum SmartGeo {
             guard let api = checked ?? api else {
                 if let archive, archive.groups.covers(Server.bundledGroups) { return try archive.json() }
                 if archive == nil, let bytes = Server.bundledBytes() { return bytes }
-                return try Server.compactResources(archive?.table() ?? [:])
+                return try merge(archive: archive, api: nil)
             }
             let replacesArchive = api.groups.covers(archive?.groups ?? [:])
             if replacesArchive && api.groups.covers(Server.bundledGroups) { return api.json }
-            var tables = replacesArchive ? [:] : try archive?.table() ?? [:]
-            let updated = try JSONDecoder().decode(ResourceTable.self, from: api.json)
-            for (kind, groups) in updated {
-                tables[kind, default: [:]].merge(groups) { _, fresh in fresh }
+            return try merge(archive: replacesArchive ? nil : archive, api: api)
+        }
+
+        private func merge(archive: ResourceArchive?, api: Asset?) throws -> Data {
+            let lower = try archive?.json()
+            let layers = [Server.bundledBytes(), lower, api?.json].compactMap { $0 }
+            if var result = layers.first.flatMap(GeoResourceIndex.init) {
+                var complete = true
+                for layer in layers.dropFirst() {
+                    try Task.checkCancellation()
+                    guard let update = GeoResourceIndex(layer) else { complete = false; break }
+                    result.overlay(update)
+                }
+                if complete { return result.json() }
+            }
+            var tables = try lower.map { try JSONDecoder().decode(ResourceTable.self, from: $0) } ?? [:]
+            if let api {
+                let updated = try JSONDecoder().decode(ResourceTable.self, from: api.json)
+                for (kind, groups) in updated {
+                    tables[kind, default: [:]].merge(groups) { _, fresh in fresh }
+                }
             }
             return try Server.compactResources(tables)
         }
@@ -322,19 +467,18 @@ extension Server {
         guard let raw = raw?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else {
             return "\(minimumSeconds)s"
         }
-        if raw.hasSuffix("ms"), let ms = Int(raw.dropLast(2)) {
-            return ms >= minimumSeconds * 1000 ? raw : "\(minimumSeconds)s"
-        }
-        if raw.hasSuffix("s"), let s = Int(raw.dropLast(1)) {
-            return s >= minimumSeconds ? raw : "\(minimumSeconds)s"
-        }
-        if raw.hasSuffix("m"), let m = Int(raw.dropLast(1)) {
-            return m * 60 >= minimumSeconds ? raw : "\(minimumSeconds)s"
-        }
-        if raw.hasSuffix("h"), let h = Int(raw.dropLast(1)), h > 0 {
-            return raw
-        }
-        return "\(minimumSeconds)s"
+        // Native time.Duration stores signed 64-bit nanoseconds. Compare unit
+        // counts before multiplying so an out-of-range provider value cannot trap.
+        let fallback = "\(minimumSeconds)s"
+        let nanoseconds: Int64
+        if raw.hasSuffix("ms") { nanoseconds = 1_000_000 }
+        else if raw.hasSuffix("s") { nanoseconds = 1_000_000_000 }
+        else if raw.hasSuffix("m") { nanoseconds = 60_000_000_000 }
+        else if raw.hasSuffix("h") { nanoseconds = 3_600_000_000_000 }
+        else { return fallback }
+        guard let value = Int64(raw.dropLast(raw.hasSuffix("ms") ? 2 : 1)),
+              value > 0, value <= Int64.max / nanoseconds else { return fallback }
+        return value * nanoseconds / 1_000_000_000 >= minimumSeconds ? raw : fallback
     }
 
     fileprivate static func bundledBytes() -> Data? {
@@ -348,6 +492,7 @@ extension Server {
     // bundled domain and CIDR just to count the entries of a referenced group.
     private static let bundledCounts: [String: [String: Int]] = {
         guard let data = bundledBytes() else { return [:] }
+        if let index = GeoResourceIndex(data) { return index.counts }
         if let index = try? JSONDecoder().decode([String: [String: SmartGeo.Group]].self, from: data) {
             return index.mapValues { $0.mapValues(\.count) }
         }
@@ -381,7 +526,8 @@ extension Server {
     static func releaseBundledGeo() { bundledGeo.cache.removeAllObjects() }
 
     static func expand(_ doc: inout ObjectMap, resources: ResourceTable, archive: ResourceArchive? = nil,
-                       allowUnresolvedWhenNoBundle: Bool = false, validateOnly: Bool = false) throws {
+                       allowUnresolvedWhenNoBundle: Bool = false, validateOnly: Bool = false,
+                       counts: ResourceCounts = [:]) throws {
         var budget = maxExpandedRuleEntries
         var loaded: ResourceTable? = archive == nil ? resources : nil
 
@@ -396,7 +542,8 @@ extension Server {
                     let alias = (kind == "ip" && code == "ru") ? "ru-country" : code
                     let supplied = loaded?[kind]?[code] ?? loaded?[kind]?[alias]
                     if validateOnly {
-                        if let count = supplied?.count ?? bundledCounts[kind]?[code] ?? bundledCounts[kind]?[alias] {
+                        let provided = counts[kind]?[code] ?? counts[kind]?[alias] ?? supplied?.count
+                        if let count = provided ?? bundledCounts[kind]?[code] ?? bundledCounts[kind]?[alias] {
                             guard count <= budget else { throw SubscriptionError.tooLarge }
                             budget -= count
                         } else if !allowUnresolvedWhenNoBundle || !bundledCounts.isEmpty {

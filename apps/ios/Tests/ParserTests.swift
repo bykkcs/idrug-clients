@@ -35,7 +35,7 @@ final class ParserTests: XCTestCase {
         XCTAssertEqual(state.subscriptions.map(\.id), [account.id, other.id, imported.id])
         XCTAssertEqual(state.selected, manualID)
         XCTAssertEqual(Set(state.servers.map(\.id)).count, 4)
-        XCTAssertEqual(state.archiveBytes, local.bytes.count + provider.bytes.count + custom.bytes.count)
+        XCTAssertEqual(state.archiveBytes, local.storedSize + provider.storedSize + custom.storedSize)
         XCTAssertTrue(imported.isCustom)
         XCTAssertFalse(account.isCustom)
 
@@ -204,6 +204,31 @@ final class ParserTests: XCTestCase {
         XCTAssertEqual(loaded.subscriptions.first?.name, "Другое")
     }
 
+    func testReimportUpdatesManualLocationInPlaceWithoutReorderingOrLosingFavorites() throws {
+        let own = try subscription("https://example.org/account", official: true)
+        let archive = try XCTUnwrap(ResourceArchive(["domain": ["manual": ["domain:m.test"]]]))
+        let first = fixtureLocation("a")
+        var state = LibraryState()
+        try state.install([first, fixtureLocation("b")], archive: archive, subscription: nil)
+        try state.install([first], archive: nil, subscription: own)
+        state.generation = UUID()
+        state.servers[0].favorite = true
+        let saved = state
+
+        try state.install([first], archive: archive, subscription: nil)
+        XCTAssertEqual(state.servers.map(\.id), saved.servers.map(\.id))
+        XCTAssertTrue(state == saved, "A duplicate must not cause a full vault rewrite")
+
+        try state.install([fixtureLocation("a", name: "Paris"), fixtureLocation("c")], archive: nil, subscription: nil)
+        XCTAssertEqual(state.manualServers.map(\.name), ["Paris", "Berlin", "Berlin"])
+        XCTAssertEqual(state.selected, saved.selected)
+        XCTAssertEqual(state.servers.filter(\.favorite).map(\.id), [state.selected])
+        XCTAssertNil(state.resourceArchive)
+        XCTAssertEqual(state.servers.first { $0.subscriptionID == own.id }, saved.servers.last)
+        state.selected = saved.servers[1].id
+        XCTAssertEqual(state.resourceArchive, archive)
+    }
+
     func testManualArchivesAreIndependentOfOtherImports() throws {
         let one = try XCTUnwrap(ResourceArchive(["domain": ["one": ["domain:a.test"]]]))
         let two = try XCTUnwrap(ResourceArchive(["domain": ["two": ["domain:b.test"]]]))
@@ -218,7 +243,7 @@ final class ParserTests: XCTestCase {
         state.selected = state.servers[2].id
         XCTAssertNil(state.resourceArchive)
         state.removeManual([state.servers[0].id])
-        XCTAssertEqual(state.archiveBytes, two.bytes.count)
+        XCTAssertEqual(state.archiveBytes, two.storedSize)
     }
 
     func testLightweightCatalogueSeparatesSourcesAndFiltersFavorites() throws {
@@ -238,6 +263,32 @@ final class ParserTests: XCTestCase {
         let starred = LocationCatalogue(state.servers, favoritesOnly: true)
         XCTAssertTrue(starred.groups[a.id]?.sections.isEmpty == true)
         XCTAssertEqual(starred.groups[b.id]?.sections.first?.servers.first?.id, row.id)
+    }
+
+    func testExpiredPlaceholdersNeverEnableMeasurementOrFavorites() throws {
+        let own = try subscription("https://example.org/account", official: true)
+        let active = try subscription("https://example.org/custom")
+        var state = LibraryState()
+        let messages = ["Подписка закончилась · idrug.pw", "Продлите подписку", "Обновите подписку"]
+        let expired = messages.map { fixtureLocation($0, name: $0) }
+        try state.install(expired, archive: nil, subscription: own)
+        state.servers[0].favorite = true
+        let alone = LocationCatalogue(state.servers, favoritesOnly: false)
+        XCTAssertEqual(alone.groups[own.id]?.expired, true)
+        XCTAssertEqual(alone.groups[own.id]?.sections.count, 0)
+        XCTAssertFalse(alone.hasFavorites)
+        XCTAssertFalse(alone.canMeasure)
+
+        try state.install([fixtureLocation()], archive: nil, subscription: active)
+        XCTAssertTrue(LocationCatalogue(state.servers, favoritesOnly: false).canMeasure)
+        let filtered = LocationCatalogue(state.servers, favoritesOnly: true)
+        XCTAssertFalse(filtered.hasFavorites)
+        XCTAssertFalse(filtered.canMeasure)
+        state.servers[3].favorite = true
+        let current = LocationCatalogue(state.servers, favoritesOnly: true)
+        XCTAssertTrue(current.hasFavorites)
+        XCTAssertTrue(current.canMeasure)
+        XCTAssertEqual(current.groups[active.id]?.sections.first?.servers.count, 1)
     }
 
     func testProviderTitleAcceptsPlainAndEncodedWithoutURL() {
@@ -469,7 +520,7 @@ final class ParserTests: XCTestCase {
         XCTAssertNil(try decoder.decode(LibraryState.self, from: Data("{}".utf8)).resourceArchive)
         XCTAssertNil(try ResourceArchive([:]))
         #if os(iOS)
-        XCTAssertLessThan(try XCTUnwrap(restored.accountSubscription?.resourceArchive).bytes.count, old.count)
+        XCTAssertLessThan(try XCTUnwrap(restored.accountSubscription?.resourceArchive).storedSize, old.count)
         #endif
     }
 
@@ -641,6 +692,24 @@ final class ExtendedTests: XCTestCase {
         XCTAssertEqual(burstPing["sampling"] as? Int, 2)
     }
 
+    func testProbeIntervalsFitNativeDurationAndRespectMinimum() throws {
+        for (input, expected) in [
+            ("4m", "300s"), ("5m", "5m"), ("1h", "1h"), ("360s", "360s"), ("300001ms", "300001ms"),
+            ("\(Int.max)m", "300s"), ("\(Int.min)m", "300s"), ("\(Int.max)h", "300s"),
+            ("\(Int.max)s", "300s"), ("\(Int.max)ms", "300s")
+        ] {
+            var doc: ObjectMap = [
+                "observatory": ["probeInterval": input],
+                "burstObservatory": ["pingConfig": ["interval": input]]
+            ]
+            Server.clampMobileObservatory(&doc)
+            let obs = try XCTUnwrap(doc["observatory"] as? ObjectMap)
+            let burst = try XCTUnwrap((doc["burstObservatory"] as? ObjectMap)?["pingConfig"] as? ObjectMap)
+            XCTAssertEqual(obs["probeInterval"] as? String, expected, input)
+            XCTAssertEqual(burst["interval"] as? String, expected, input)
+        }
+    }
+
     func testWire() throws {
         let key = Data(repeating: 1, count: 32).base64EncodedString()
         let ini = "[Interface]\nPrivateKey = \(key)\nAddress = 10.1.0.2/32\n[Peer]\nPublicKey = \(key)\nAllowedIPs = 0.0.0.0/1, 128.0.0.0/1\nEndpoint = 192.0.2.1:51820"
@@ -653,6 +722,55 @@ final class ExtendedTests: XCTestCase {
             XCTAssertEqual(try server.preparedConfig(dns: "1.1.1.1", policy: SitePolicy(smart: true)), try server.config)
             XCTAssertThrowsError(try server.compactConfig(dns: "1.1.1.1", policy: SitePolicy(smart: true)))
         }
+    }
+
+    func testSubscriptionTextDetectionKeepsURITitlesAndEncodedBOM() throws {
+        let link = "vless://11111111-1111-4111-8111-111111111111@example.org:443?security=tls#proxies:Berlin"
+        let direct = try Server.parseBundle(Data(link.utf8))
+        XCTAssertEqual(direct.servers.first?.name, "proxies:Berlin")
+        let json = #"{"outbounds":[{"type":"trojan","server":"example.org","server_port":443,"password":"test"}]}"#
+        let encoded = Data(("\u{feff}" + json).utf8).base64EncodedData()
+        XCTAssertEqual(try Server.parseBundle(encoded).servers, try Server.parseBundle(Data(json.utf8)).servers)
+    }
+
+    func testCancelledImportDoesNotContinueConversion() async throws {
+        try await Self.checkCancelledImport()
+    }
+
+    @MainActor private static func checkCancelledImport() async throws {
+        let data = Data("trojan://test@example.org:443".utf8)
+        let task = Task { @MainActor in try Server.parseBundle(data) }
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Cancelled work must never deliver a profile")
+        } catch is CancellationError {}
+    }
+
+    func testLineBudgetRejectsExtraRowsAndKeepsBoundary() throws {
+        let comments = String(repeating: "# ignored\r\n", count: 1999)
+        let link = "trojan://test@example.org:443"
+        XCTAssertEqual(try Server.parseBundle(Data((comments + link).utf8)).servers.count, 1)
+        XCTAssertThrowsError(try Server.parseBundle(Data((comments + link + "\n# extra").utf8))) { error in
+            guard case SubscriptionError.tooLarge = error else { return XCTFail("Unexpected error \(error)") }
+        }
+    }
+
+    func testMalformedConvertedNodeDoesNotDiscardOtherLocations() throws {
+        let yaml = """
+        proxies:
+          - {name: bad, type: vless, server: example.org, port: 443, uuid: test, flow: [invalid]}
+          - {name: broken, type: ss, server: example.org, port: 443, password: test, cipher: [invalid]}
+          - {name: optional, type: vless, server: example.org, port: 443, uuid: test, flow: null}
+          - {name: valid, type: trojan, server: example.org, port: 443, password: test}
+        """
+        #if canImport(Yams)
+        let parsed = try Server.parseBundle(Data(yaml.utf8))
+        XCTAssertEqual(parsed.rejected, 2)
+        XCTAssertEqual(parsed.servers.map(\.name), ["optional", "valid"])
+        #else
+        XCTAssertThrowsError(try Server.parseBundle(Data(yaml.utf8)))
+        #endif
     }
 
     func testFormats() throws {

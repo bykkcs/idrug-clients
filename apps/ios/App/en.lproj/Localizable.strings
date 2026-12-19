@@ -476,7 +476,6 @@
 "Весь трафик идёт через выбранный VPN без разделения по сайтам." = "All traffic uses the selected VPN without split routing.";
 "Для изменения подписки отключите VPN." = "Disconnect the VPN to change the subscription.";
 "Лимит %@" = "Limit %@";
-"Данные о трафике появятся после обновления" = "Traffic details will appear after refresh";
 "До %@" = "Expires %@";
 "Это последняя локация. Профиль VPN также будет удалён с iPhone." = "This is the last location. The VPN profile will also be removed from this iPhone.";
 "Локация будет удалена с iPhone." = "The location will be removed from this iPhone.";
@@ -494,3 +493,13 @@
 "Другие подписки" = "Other subscriptions";
 "Локации аккаунта будут удалены. Ваши подписки и импортированные локации останутся на этом iPhone." = "Account locations will be removed. Your custom subscriptions and imported locations will stay on this iPhone.";
 "С этого iPhone будут удалены только эта подписка и её локации. Остальные списки сохранятся." = "Only this subscription and its locations will be removed from this iPhone. Other lists will be kept.";
+"Изменения не сохранены. Проверьте формат доменов и лимиты списка (512 доменов, 32 КиБ)." = "Changes weren’t saved. Check the domain format and list limits (512 domains, 32 KiB).";
+"iOS не подтвердила автоподключение. Проверьте «Подключение по требованию» в настройках VPN." = "iOS didn’t confirm automatic reconnection. Check Connect On Demand in VPN settings.";
+"Проверить привязку Telegram" = "Check Telegram link";
+"На iPhone осталась подписка предыдущего аккаунта. Выйдите из него в профиле и повторите вход." = "A subscription from your previous account is still on this iPhone. Sign out in Profile and try again.";
+"Завершить прежний сеанс" = "End previous session";
+"На этом iPhone остались локации прежнего аккаунта. Перед входом в другой аккаунт завершите прежний сеанс." = "This iPhone still has locations from your previous account. End that session before signing in to another account.";
+"Последняя активность" = "Last active";
+"Нет импортированных локаций" = "No imported locations";
+"Не выбрано" = "None selected";
+"Сообщение провайдера" = "Provider message";

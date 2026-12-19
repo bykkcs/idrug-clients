@@ -7,9 +7,12 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
+	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
+	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	wg "github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	applog "github.com/xtls/xray-core/app/log"
 	"github.com/xtls/xray-core/common/buf"
@@ -138,6 +141,52 @@ func TestMobileIPCStats(t *testing.T) {
 	if DrugReadCoreStatsJSON(unsafe.Pointer(&data[0]), 1, 17, 29) != 0 {
 		t.Fatal("truncated stats returned")
 	}
+}
+
+// A failed Up leaves AmneziaWG down. BindUpdate on that device returns nil
+// without opening anything, so only the Up error can trigger the retry.
+type unavailableWireBind struct {
+	conn.Bind
+	attempts int
+}
+
+func (b *unavailableWireBind) Open(uint16) ([]conn.ReceiveFunc, uint16, error) {
+	b.attempts++
+	return nil, 0, net.ErrClosed
+}
+
+func (*unavailableWireBind) Close() error   { return nil }
+func (*unavailableWireBind) BatchSize() int { return 1 }
+
+func TestMobileRebindAfterUpFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		port, err := tun.NewTun(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := &applePort{PacketPort: port.(*tun.PacketPort), events: make(chan wg.Event), mtu: 1280}
+		bind := &unavailableWireBind{}
+		d := device.NewDevice(p, bind, device.NewLogger(device.LogLevelSilent, ""))
+		defer d.Close()
+		defer netAvailable.Store(netAvailable.Swap(true))
+		defer devSleeping.Store(devSleeping.Swap(false))
+		mu.Lock()
+		wire = d
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			cancelRebindLocked()
+			wire = nil
+			mu.Unlock()
+		}()
+
+		rebindWire()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if bind.attempts != 2 {
+			t.Fatalf("expected one retry after Up failed, got %d open attempts", bind.attempts)
+		}
+	})
 }
 
 func TestMobileRebindRetry(t *testing.T) {

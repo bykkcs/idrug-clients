@@ -112,11 +112,55 @@ struct Usage: Codable, Sendable, Equatable {
     }
 }
 
+extension LibraryState {
+    /// A valid absence and an unreadable library have different write policies.
+    static func load(read: (String) throws -> Data?) throws -> LibraryState {
+        guard let data = try read("library") else { return LibraryState() }
+        var state = try JSONDecoder().decode(LibraryState.self, from: data)
+        try state.restoreChoices(read: read)
+        return state
+    }
+
+    mutating func restoreChoices(read: (String) throws -> Data?) throws {
+        // Preserve the main database if an obsolete choices schema cannot
+        // be decoded. I/O errors still propagate and block writes.
+        if generation != nil, let bytes = try read("library-choices"),
+           let choices = try? JSONDecoder().decode(LibraryChoices.self, from: bytes) {
+            choices.apply(to: &self)
+        }
+    }
+}
+
 enum ProfileImportPolicy {
     // Failure to read NetworkExtension preferences alone is not a library lock.
     static func allows(vpnLoaded: Bool, restoring: Bool, inactive: Bool,
                        vpnBusy: Bool, managerInactive: Bool) -> Bool {
         vpnLoaded && !restoring && inactive && !vpnBusy && managerInactive
+    }
+
+    static func canRemoveProfiles(preferencesAvailable: Bool, hasManager: Bool,
+                                  inactive: Bool, hasFingerprint: @autoclosure () -> Bool) -> Bool {
+        preferencesAvailable || (!hasManager && inactive && !hasFingerprint())
+    }
+}
+
+/// One deferred On Demand write per Smart start. Do not consume the request
+/// until the system actually reports connected and the writer is running.
+struct DeferredOnDemand {
+    private(set) var pending: String?
+    private(set) var writing: String?
+
+    mutating func request(_ nonce: String?) { pending = nonce }
+
+    mutating func begin(nonce: String, connected: Bool, stopping: Bool) -> Bool {
+        guard connected, !stopping, !nonce.isEmpty, pending == nonce, writing == nil else { return false }
+        writing = nonce
+        pending = nil
+        return true
+    }
+
+    mutating func finish(nonce: String) {
+        if writing == nonce { writing = nil }
     }
 }
 
@@ -146,6 +190,7 @@ struct VPNStopIntent {
 
 /// Keep the URL used for consent identical to the one sent to the subscription client.
 struct SubscriptionInput: Sendable {
+    static let maxURLBytes = 8192
     let text: String
     let url: URL?
 
@@ -156,9 +201,11 @@ struct SubscriptionInput: Sendable {
         guard !value.isEmpty else { throw SubscriptionError.invalid }
         text = value
         if value.prefix(8).lowercased() == "https://" {
-            // Never encode another pasted line as part of a remote subscription URL.
-            guard !value.contains(where: \.isWhitespace), let link = URL(string: value),
-                  link.user == nil, link.password == nil, let host = link.host, !host.isEmpty else {
+            // Apply the URL editor’s limit before asking Foundation to encode
+            // the entire paste. Local configurations have a separate budget.
+            guard value.utf8.count <= Self.maxURLBytes,
+                  let link = AccountResponse.webURL(value),
+                  link.absoluteString.utf8.count <= Self.maxURLBytes else {
                 throw SubscriptionError.invalid
             }
             url = link
@@ -251,6 +298,38 @@ enum SubscriptionIdentity {
             return deviceRequired
         }
         return nil
+    }
+}
+
+enum AccountResponse {
+    // When an expired session leaves a local account list behind, never
+    // attach it to a new login without proof it belongs to that account.
+    static func canAdoptList(_ previous: StoredSubscription?, source: String?) -> Bool {
+        guard let previous else { return true }
+        guard let existing = previous.source, let source, let url = webURL(source) else { return false }
+        return existing == url
+    }
+
+    private struct Offer: Decodable {
+        struct Price: Decodable {
+            let final_price_rub: UInt64
+            let discount_rub: UInt64
+            let bonus_days: UInt64
+        }
+        let promo: Price
+    }
+
+    static func quote(_ data: Data, duration: UInt32, code: String) -> PromoQuote? {
+        guard let price = try? JSONDecoder().decode(Offer.self, from: data).promo else { return nil }
+        return PromoQuote(code: code, duration: duration, finalPriceRub: price.final_price_rub,
+                          discountRub: price.discount_rub, bonusDays: price.bonus_days)
+    }
+
+    static func webURL(_ text: String) -> URL? {
+        guard !text.contains(where: \.isWhitespace), let link = URL(string: text),
+              link.scheme?.lowercased() == "https", let host = link.host, !host.isEmpty,
+              link.user == nil, link.password == nil else { return nil }
+        return link
     }
 }
 

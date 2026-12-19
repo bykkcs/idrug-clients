@@ -97,15 +97,116 @@ final class ClientTests: XCTestCase {
         }
     }
 
+    @MainActor func testInvalidDNSDraftDoesNotReplaceSavedAddress() {
+        let app = XCUIApplication()
+        app.launchArguments += ["-AppleLanguages", "(ru)", "-AppleLocale", "ru_RU"]
+        app.launch()
+        let tab = app.tabBars.buttons["Маршруты"]
+        XCTAssertTrue(tab.waitForExistence(timeout: 20))
+        tab.tap()
+        let row = app.descendants(matching: .any).matching(identifier: "routes.dns").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        let field = app.textFields["routes.dns.custom"]
+        guard field.waitForExistence(timeout: 10), let initial = field.value as? String else {
+            XCTFail("Не найден текущий DNS-сервер")
+            return
+        }
+        field.tap()
+        // Two separate edits. With the default address the first is still
+        // valid and must not become the persisted DNS when the second fails.
+        field.typeText("9")
+        field.typeText("!")
+        XCTAssertTrue((field.value as? String)?.contains("!") == true)
+        goBack(app, from: "DNS-сервер", to: "Маршруты")
+        row.tap()
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        XCTAssertTrue((field.value as? String) == initial)
+    }
+
+    @MainActor private func checkRejectedDomainDraft(_ app: XCUIApplication) {
+        let textMode = app.segmentedControls.buttons["Текст"]
+        XCTAssertTrue(textMode.waitForExistence(timeout: 5))
+        textMode.tap()
+        let field = app.textViews["routes.domains.direct"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("!")
+        let warning = app.descendants(matching: .any).matching(identifier: "routes.domains.invalid").firstMatch
+        if !warning.exists { app.swipeUp() }
+        XCTAssertTrue(warning.waitForExistence(timeout: 5))
+        goBack(app, from: "Правила доменов", to: "Маршруты")
+        app.buttons["Правила доменов"].tap()
+        XCTAssertTrue(textMode.waitForExistence(timeout: 5))
+        textMode.tap()
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertFalse((field.value as? String ?? "").contains("!"))
+    }
+
+    @MainActor private func checkTileLayout(_ app: XCUIApplication) {
+        let tiles = app.buttons.matching(identifier: "locations.tile")
+        guard tiles.firstMatch.waitForExistence(timeout: 5) else {
+            XCTFail("Не найдены плитки локаций")
+            return
+        }
+        let visible = tiles.allElementsBoundByIndex.filter { $0.isHittable }.map { $0.frame }
+        guard let reference = visible.first else {
+            XCTFail("Ни одна плитка не доступна для касания")
+            return
+        }
+        for (index, frame) in visible.enumerated() {
+            XCTAssertGreaterThanOrEqual(frame.height, 44)
+            XCTAssertGreaterThanOrEqual(frame.width, 44)
+            XCTAssertLessThan(frame.width, app.frame.width / 2, "Одиночная плитка не должна занимать весь ряд")
+            XCTAssertEqual(frame.width, reference.width, accuracy: 2, "Неполный ряд не должен растягивать плитки")
+            XCTAssertGreaterThanOrEqual(frame.minX, app.frame.minX)
+            XCTAssertLessThanOrEqual(frame.maxX, app.frame.maxX)
+            for other in visible.dropFirst(index + 1) {
+                XCTAssertFalse(frame.intersects(other), "Плитки перекрывают друг друга")
+                if abs(frame.minY - other.minY) < 2 {
+                    XCTAssertEqual(frame.height, other.height, accuracy: 2, "В ряду разная высота плиток")
+                }
+            }
+        }
+    }
+
+    @MainActor func testAccessibilityOfTabDestinations() throws {
+        guard #available(iOS 17, *) else {
+            throw XCTSkip("Системная проверка доступности требует iOS 17")
+        }
+        let app = XCUIApplication()
+        // The list exposes unabridged titles for the clipping audit.
+        // testTabs separately exercises the two-line grid and its menu.
+        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-locationsGrid", "NO"]
+        app.launch()
+        let tabs = app.tabBars.firstMatch.buttons
+        guard tabs.firstMatch.waitForExistence(timeout: 15), tabs.count == 3 else {
+            XCTFail("Ожидались три основные вкладки")
+            return
+        }
+        for index in 0..<3 {
+            let item = tabs.element(boundBy: index)
+            XCTAssertTrue(item.isHittable)
+            item.tap()
+            XCTAssertTrue(item.isSelected)
+            try app.performAccessibilityAudit(for: [
+                .hitRegion, .contrast, .sufficientElementDescription, .dynamicType, .textClipped
+            ])
+        }
+    }
+
     @MainActor func testTabs() {
         let app = XCUIApplication()
-        let names = ["🇪🇺 🧠 Лучший для вас", "🇩🇪 Германия 🍏", "🇳🇱 Нидерланды", "🇫🇮 Финляндия"]
+        let names = [
+            "🇪🇺 🧠 Лучший для вас", "🇩🇪 Германия 🍏 · Франкфурт-на-Майне · Длинное название локации",
+            "🇳🇱 Нидерланды", "🇫🇮 Финляндия"
+        ]
         let links = names.enumerated().map { index, name in
             "vless://11111111-1111-4111-8111-111111111111@test\(index).example.org:443?security=tls&type=xhttp&path=%2F#"
                 + name.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed)!
         }
         app.launchEnvironment["IOS_IMPORT_FIXTURE"] = links.joined(separator: "\n")
-        app.launchArguments += ["-AppleLanguages", "(ru)", "-AppleLocale", "ru_RU", "-globalSites", "NO"]
+        app.launchArguments += ["-AppleLanguages", "(ru)", "-AppleLocale", "ru_RU", "-globalSites", "NO", "-locationsGrid", "YES"]
         app.launch()
 
         let add = app.buttons["import.add"]
@@ -138,6 +239,9 @@ final class ClientTests: XCTestCase {
         XCTAssertTrue(power.waitForExistence(timeout: 5))
         XCTAssertTrue(power.isEnabled && power.isHittable)
         XCTAssertFalse(power.label.isEmpty)
+        XCTAssertLessThanOrEqual(state.frame.maxY, power.frame.minY)
+        XCTAssertLessThanOrEqual(power.frame.maxY, servers.frame.minY)
+        XCTAssertGreaterThanOrEqual(servers.frame.height, 44)
         let announcedState = power.value as? String ?? ""
         XCTAssertFalse(announcedState.isEmpty)
         XCTAssertTrue(state.label.contains(announcedState))
@@ -165,6 +269,7 @@ final class ClientTests: XCTestCase {
         let menu = app.buttons["locations.menu"]
         XCTAssertTrue(menu.waitForExistence(timeout: 10))
         XCTAssertEqual(app.searchFields.count, 0)
+        checkTileLayout(app)
         photo("Locations")
         menu.tap()
         let list = app.buttons["Список"]
@@ -173,6 +278,9 @@ final class ClientTests: XCTestCase {
         XCTAssertTrue(smart.waitForExistence(timeout: 5))
         XCTAssertTrue(vless.waitForExistence(timeout: 5))
         XCTAssertLessThan(smart.frame.minY, vless.frame.minY)
+        let row = app.buttons.matching(identifier: "locations.row").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(row.frame.height, 44)
         photo("List")
         menu.tap()
         app.buttons["Сетка"].tap()
@@ -189,14 +297,19 @@ final class ClientTests: XCTestCase {
         app.buttons["Правила доменов"].tap()
         XCTAssertTrue(app.navigationBars["Правила доменов"].waitForExistence(timeout: 10))
         photo("DomainRules")
+        checkRejectedDomainDraft(app)
         goBack(app, from: "Правила доменов", to: "Маршруты")
         app.tabBars.buttons["Профиль"].tap()
         XCTAssertTrue(app.buttons["Войти через Google"].waitForExistence(timeout: 12))
         photo("Account")
 
         XCTAssertFalse(add.exists)
-        XCTAssertTrue(app.navigationBars.buttons["tab.support"].exists)
-        app.navigationBars.buttons["profile.settings"].tap()
+        let chat = app.navigationBars.buttons["tab.support"]
+        let settings = app.navigationBars.buttons["profile.settings"]
+        XCTAssertTrue(chat.isHittable && settings.isHittable)
+        XCTAssertFalse(chat.frame.intersects(settings.frame))
+        XCTAssertEqual(chat.frame.midY, settings.frame.midY, accuracy: 3)
+        settings.tap()
         XCTAssertTrue(app.navigationBars["Настройки"].waitForExistence(timeout: 10))
         XCTAssertFalse(app.switches["Локации сеткой"].exists)
         let about = app.buttons["settings.about"]
@@ -216,7 +329,7 @@ final class ClientTests: XCTestCase {
         XCTAssertTrue(about.waitForExistence(timeout: 10))
         if !about.isHittable { app.swipeUp() }
         about.tap()
-        XCTAssertTrue(app.staticTexts["AmneziaWG"].waitForExistence(timeout: 12))
+        XCTAssertTrue(elements.matching(identifier: "about.amnezia").firstMatch.waitForExistence(timeout: 12))
         goBack(app, from: "О приложении", to: "Настройки")
         goBack(app, from: "Настройки", to: "Профиль")
         let support = app.buttons["tab.support"]
@@ -232,5 +345,10 @@ final class ClientTests: XCTestCase {
         // The draft stays local. Never tap Send or type a return key.
         field.typeText("12345")
         XCTAssertTrue((field.value as? String)?.contains("12345") == true)
+        let keyboard = app.keyboards.firstMatch
+        if keyboard.waitForExistence(timeout: 3) {
+            XCTAssertLessThanOrEqual(field.frame.maxY, keyboard.frame.minY + 1)
+            photo("SupportKeyboard")
+        }
     }
 }

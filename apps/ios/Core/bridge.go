@@ -330,7 +330,7 @@ func DrugStop() {
 func DrugNetworkChanged(available C.int) {
 	isUp := available != 0
 	sleepMu.Lock()
-	netAvailable.Store(isUp)
+	wasUp := netAvailable.Swap(isUp)
 	if isUp {
 		appendDiag("net up")
 	} else {
@@ -358,7 +358,11 @@ func DrugNetworkChanged(available C.int) {
 	} else if !devSleeping.Load() {
 		rebindWire()
 	}
-	if !devSleeping.Load() {
+	// A real loss should return idle pages promptly. On reconnects and path
+	// switches let the normal Xray budget pace GC while pools are rebuilt.
+	// A negative argument reads the active limit without changing it.
+	lostPath := wasUp && !isUp
+	if !devSleeping.Load() && (!hasXray || lostPath || debug.SetMemoryLimit(-1) != normalGoBudget) {
 		debug.FreeOSMemory()
 	}
 }

@@ -1,6 +1,65 @@
 import XCTest
 
 final class ContractsTests: XCTestCase {
+    func testSubscriptionURLAndLocalFileHaveDifferentBudgets() throws {
+        let base = "https://example.org/"
+        let limit = SubscriptionInput.maxURLBytes
+        let valid = base + String(repeating: "a", count: limit - base.utf8.count)
+        XCTAssertNotNil(try SubscriptionInput(valid).url)
+        XCTAssertThrowsError(try SubscriptionInput(valid + "a"))
+        XCTAssertThrowsError(try SubscriptionInput(base + String(repeating: "ф", count: limit / 3)))
+        XCTAssertNil(try SubscriptionInput(String(repeating: "a", count: limit + 1)).url)
+    }
+
+    func testExpiredAccountListCannotMoveToAnotherLogin() throws {
+        let source = try XCTUnwrap(URL(string: "https://example.org/one"))
+        let old = StoredSubscription(id: UUID(), official: true, source: source)
+        XCTAssertTrue(AccountResponse.canAdoptList(nil, source: nil))
+        XCTAssertTrue(AccountResponse.canAdoptList(old, source: source.absoluteString))
+        XCTAssertFalse(AccountResponse.canAdoptList(old, source: nil))
+        XCTAssertFalse(AccountResponse.canAdoptList(old, source: "https://example.org/two"))
+    }
+
+    func testPromoRequiresNonnegativeWholeNumbers() throws {
+        func quote(_ price: String) -> PromoQuote? {
+            let data = Data(#"{"promo":{"final_price_rub":\#(price),"discount_rub":10,"bonus_days":1}}"#.utf8)
+            return AccountResponse.quote(data, duration: 30, code: "TEST")
+        }
+        XCTAssertEqual(try XCTUnwrap(quote("0")).finalPriceRub, 0)
+        XCTAssertEqual(try XCTUnwrap(quote("100")).discountRub, 10)
+        for invalid in ["-1", "false", "1.5", "18446744073709551616", "null"] {
+            XCTAssertNil(quote(invalid))
+        }
+    }
+
+    func testAccountWebLinksRequireHTTPSHostAndNoUserInfo() {
+        let valid = "https://pay.example.org/order?code=abc"
+        XCTAssertEqual(AccountResponse.webURL(valid)?.absoluteString, valid)
+        for invalid in ["", "http://example.org/", "https:/order", "https://", "https://name@example.org",
+                        "https://name:password@example.org/", "https://example.org/\nnext"] {
+            XCTAssertNil(AccountResponse.webURL(invalid))
+        }
+    }
+
+    func testLibraryReadDoesNotTurnFailuresIntoAnEmptyDatabase() throws {
+        let missing = try LibraryState.load { name in
+            XCTAssertEqual(name, "library")
+            return nil
+        }
+        XCTAssertEqual(missing, LibraryState())
+        XCTAssertThrowsError(try LibraryState.load { _ in throw CocoaError(.fileReadNoPermission) })
+        XCTAssertThrowsError(try LibraryState.load { _ in Data("broken".utf8) })
+        var original = LibraryState()
+        original.generation = UUID()
+        let bytes = try JSONEncoder().encode(original)
+        XCTAssertThrowsError(try LibraryState.load { name in
+            if name == "library" { return bytes }
+            throw CocoaError(.fileReadNoPermission)
+        })
+        XCTAssertEqual(try LibraryState.load { $0 == "library" ? bytes : nil }, original)
+        XCTAssertEqual(try LibraryState.load { $0 == "library" ? bytes : Data("obsolete".utf8) }, original)
+    }
+
     func testLibraryDoesNotRequireProviderPermissionOrAnInstalledProfile() {
         for mask in 0..<32 {
             let allowed = ProfileImportPolicy.allows(vpnLoaded: mask & 1 != 0, restoring: mask & 2 != 0,
@@ -8,6 +67,40 @@ final class ContractsTests: XCTestCase {
                                                      managerInactive: mask & 16 != 0)
             XCTAssertEqual(allowed, mask == 21)
         }
+    }
+
+    func testOfflineRemovalRequiresNoSystemProfileOrOwner() {
+        for mask in 0..<16 {
+            let allowed = ProfileImportPolicy.canRemoveProfiles(
+                preferencesAvailable: mask & 1 != 0, hasManager: mask & 2 != 0,
+                inactive: mask & 4 != 0, hasFingerprint: mask & 8 != 0
+            )
+            XCTAssertEqual(allowed, mask & 1 != 0 || mask == 4)
+        }
+    }
+
+    func testOnDemandWaitsForConnectionAndNeverStartsTwice() {
+        var policy = DeferredOnDemand()
+        policy.request("a")
+        XCTAssertFalse(policy.begin(nonce: "a", connected: false, stopping: false))
+        XCTAssertFalse(policy.begin(nonce: "b", connected: true, stopping: false))
+        XCTAssertTrue(policy.begin(nonce: "a", connected: true, stopping: false))
+        policy.request("b")
+        XCTAssertFalse(policy.begin(nonce: "b", connected: true, stopping: false))
+        policy.finish(nonce: "b")
+        XCTAssertEqual(policy.writing, "a")
+        policy.finish(nonce: "a")
+        XCTAssertTrue(policy.begin(nonce: "b", connected: true, stopping: false))
+        policy.finish(nonce: "b")
+        XCTAssertFalse(policy.begin(nonce: "b", connected: true, stopping: false))
+    }
+
+    func testStopCancelsPendingOnDemandBeforeItCanArm() {
+        var policy = DeferredOnDemand()
+        policy.request("a")
+        XCTAssertFalse(policy.begin(nonce: "a", connected: true, stopping: true))
+        policy.request(nil)
+        XCTAssertFalse(policy.begin(nonce: "a", connected: true, stopping: false))
     }
 
     func testNoClockDriftAcrossRepeatedStatusReads() {
@@ -37,8 +130,11 @@ final class ContractsTests: XCTestCase {
         XCTAssertFalse(active.matches(nonce: "a", connectedAt: start, sessionID: nil))
     }
 
-    @MainActor
     func testPreferenceDeadlineForwardsResultAndIgnoresLateCallback() async throws {
+        try await Self.checkPreferenceDeadline()
+    }
+
+    @MainActor private static func checkPreferenceDeadline() async throws {
         let value = try await VPNPreferenceDeadline.run { 42 }
         XCTAssertEqual(value, 42)
         do {

@@ -108,11 +108,9 @@ struct Root: View {
     @State private var refreshedAccount = false
     @State private var metricsVisible = false
 
-    private enum PollMode { case stopped, visible, diagnostics }
-
-    private var pollMode: PollMode {
+    private var pollMode: TrafficSampling.Mode {
         guard phase == .active, client.status == .connected else { return .stopped }
-        return tab == .connection && metricsVisible && !showSupport && !importing ? .visible : .diagnostics
+        return tab == .connection && metricsVisible && !showSupport && !showDevices && !importing && client.safariURL == nil ? .visible : .diagnostics
     }
 
     private var subscriptionInterval: Int? {
@@ -179,17 +177,14 @@ struct Root: View {
             guard phase == .active else { return }
             await client.restoreVPN()
             guard !Task.isCancelled else { return }
-            if !refreshedAccount {
-                if Vault.token != nil {
-                    if await client.refreshAccount() {
-                        refreshedAccount = true
-                    }
-                } else {
-                    refreshedAccount = true
-                }
+            client.updateLiveStatus(force: true)
+            // Do not permanently mark an unavailable Keychain as a signed-out
+            // session. The next foreground after unlock can recover it.
+            if !refreshedAccount, await client.refreshAccount() {
+                refreshedAccount = true
             }
             guard !Task.isCancelled else { return }
-            if !importing { client.autoRefresh() }
+            if !importing { await client.autoRefresh() }
         }
         .task(id: subscriptionInterval, priority: .utility) {
             guard let hours = subscriptionInterval else { return }
@@ -197,19 +192,11 @@ struct Root: View {
                 let delay = client.nextSubscriptionCheck(hours: hours)
                 do { try await Task.sleep(for: delay) } catch { return }
                 guard !Task.isCancelled else { return }
-                client.autoRefresh()
+                await client.autoRefresh()
             }
         }
         .task(id: pollMode) { [pollMode] in
-            guard pollMode != .stopped else { return }
-            // Keep a low-frequency 60-second diagnostic snapshot when the counters are offscreen.
-            let initialDelay: Duration = pollMode == .visible ? .milliseconds(250) : .seconds(60)
-            do { try await Task.sleep(for: initialDelay) } catch { return }
-            while !Task.isCancelled {
-                client.poll()
-                let delay = pollMode == .visible ? (ProcessInfo.processInfo.isLowPowerModeEnabled ? 5 : 2) : 60
-                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-            }
+            await client.sampleTraffic(mode: pollMode)
         }
         .sheet(isPresented: $showSupport) { SupportChat() }
         .modifier(SubscriptionImporter(client: client, source: $importSource))

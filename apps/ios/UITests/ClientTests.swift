@@ -81,9 +81,11 @@ final class ClientTests: XCTestCase {
     @MainActor private func checkJournal(_ app: XCUIApplication, attachmentName: String, expectTimestamp: Bool = false) -> Bool {
         let bar = app.navigationBars["Журнал VPN"]
         XCTAssertTrue(bar.waitForExistence(timeout: 10))
-        let refresh = bar.buttons["Обновить"]
-        XCTAssertTrue(refresh.waitForExistence(timeout: 5))
-        XCTAssertTrue(refresh.isEnabled && refresh.isHittable)
+        let export = app.buttons["journal.export"]
+        XCTAssertTrue(export.waitForExistence(timeout: 5))
+        XCTAssertTrue(export.isEnabled && export.isHittable)
+        XCTAssertTrue(app.buttons["journal.clear"].exists)
+        XCTAssertFalse(bar.buttons["Обновить"].exists)
 
         let elements = app.descendants(matching: .any)
         let sample = elements.matching(identifier: "memory.app").firstMatch

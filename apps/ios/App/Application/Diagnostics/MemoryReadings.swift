@@ -39,9 +39,6 @@ private func sampleIdleFootprint() async throws -> IdleReading? {
     var memoryPoints: [AppPhase: (current: UInt64, peak: UInt64, cpuMS: Int?)] = [:]
 
     var lastLoggedMemory = Date.distantPast
-    var lastJournalMemoryAt = Date.distantPast
-    var lastJournalMemoryBytes: UInt64 = 0
-    var lastJournalPeakBytes: UInt64 = 0
     var lastJournalSnapshot = Date.distantPast
 
     var pollQueue = TunnelPollQueue()

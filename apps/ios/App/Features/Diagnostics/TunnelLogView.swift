@@ -1,26 +1,33 @@
 import NetworkExtension
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
+
+private struct ShareJournal: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
 
 struct TunnelLogView: View {
     @ObservedObject var client: Client
     @ObservedObject private var log: ClientLog
+    @Environment(\.scenePhase) private var phase
 
     init(client: Client) {
         self.client = client
         self.log = client.log
     }
 
-    @State private var copied = false
+    private enum Action: Equatable { case export, clear }
+    @State private var action: Action?
     @State private var confirmingClear = false
-    @State private var showDetails = false
-    @State private var showReport = false
-    @Environment(\.scenePhase) private var phase
-
-    private var empty: Bool {
-        log.journal.isEmpty && log.tunnelEvents.isEmpty && !log.hasCrashEvents
-    }
+    @State private var sharing = false
+    @State private var document: URL?
+    @State private var notice: String?
 
     private struct RefreshKey: Equatable {
         let loaded: Bool
@@ -37,95 +44,85 @@ struct TunnelLogView: View {
 
     var body: some View {
         List {
-            memorySection
+            Section {
+                Button { action = .export } label: {
+                    if action == .export {
+                        HStack {
+                            ProgressView()
+                            Text("Подготовка журнала…")
+                        }
+                    } else {
+                        Label("Экспортировать и отправить", systemImage: "square.and.arrow.up")
+                    }
+                }
+                .accessibilityIdentifier("journal.export")
+                Button(role: .destructive) { confirmingClear = true } label: {
+                    Label("Очистить", systemImage: "trash")
+                }
+                .accessibilityIdentifier("journal.clear")
+                .confirmationDialog("Очистить журнал?", isPresented: $confirmingClear, titleVisibility: .visible) {
+                    Button("Очистить", role: .destructive) { action = .clear }
+                    Button("Отмена", role: .cancel) {}
+                } message: {
+                    Text("Сохранённые события и снимок последнего обрыва будут удалены.")
+                }
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Хранятся последние 24 часа, до 32 МБ. В файл входят технические события без адресов и содержимого запросов.")
+                    if client.status != .connected {
+                        Text("Без подключения доступен журнал приложения и последняя сводка. История туннеля доступна при работающем VPN.")
+                    }
+                    if let notice { Text(verbatim: notice).foregroundStyle(.primary) }
+                }
+            }
+            .disabled(action != nil || sharing)
             Section("Состояние VPN") {
                 LabeledContent("Статус", value: client.label)
-                LabeledContent("Локации", value: client.library.servers.count.formatted())
-                if let issue = client.vpnIssue {
-                    Text(issue).font(.footnote).foregroundStyle(.secondary)
-                }
                 if let channel = log.ipcChannelName {
                     LabeledContent("Канал диагностики", value: channel)
                 }
             }
             .labeledContentStyle(AdaptiveValueStyle())
-            Section {
-                DisclosureGroup("Сводка для поддержки", isExpanded: $showReport) {
-                    if showReport { reportContent }
-                }
-            }
-            Section {
-                LabeledContent("Журнал приложения", value: log.journal.count.formatted())
-                    .labeledContentStyle(AdaptiveValueStyle())
-                LabeledContent("PacketTunnel", value: log.tunnelEvents.count.formatted())
-                    .labeledContentStyle(AdaptiveValueStyle())
-                Toggle(isOn: Binding(
-                    get: { log.coreLogVerbose },
-                    set: { client.setCoreLogVerbose($0) }
-                )) {
-                    Label("Подробный журнал", systemImage: "text.magnifyingglass")
-                }
-            } header: {
-                Text("События")
-            } footer: {
-                Text("Подробные события могут содержать адреса и маршруты. Они доступны только при просмотре на устройстве.")
-            }
-
-            if empty {
-                Section {
-                    EmptyStateView(String(localized: "Событий пока нет"), systemImage: "list.bullet.rectangle")
-                }
-            } else {
-                Section {
-                    Toggle("Показать исходные события", isOn: $showDetails)
-                } footer: {
-                    Text("Скрывайте события перед записью экрана. В сводку попадают только технические показатели.")
-                }
-            }
-            if !empty || log.appMemorySample != nil || log.memorySample != nil {
-                Section {
-                    Button("Очистить журнал", role: .destructive) { confirmingClear = true }
-                        .confirmationDialog("Очистить журнал?", isPresented: $confirmingClear, titleVisibility: .visible) {
-                            Button("Очистить", role: .destructive) {
-                                showDetails = false
-                                showReport = false
-                                copied = false
-                                client.clearJournal()
-                            }
-                            Button("Отмена", role: .cancel) {}
-                        } message: {
-                            Text("Сохранённые события и снимок последнего обрыва будут удалены.")
-                        }
-                }
-            }
-            if !empty && showDetails {
-                // Keep the most relevant snapshot and controls ahead of long histories.
-                logSection("Последний обрыв", entries: log.lastCrashEvents)
-                logSection("Журнал приложения", entries: log.journal)
-                logSection("PacketTunnel и ядро · UTC", entries: log.tunnelEvents)
-            }
+            memorySection
         }
         .navigationTitle("Журнал VPN")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button(action: refresh) {
-                    Label("Обновить", systemImage: "arrow.clockwise")
+        .task(id: refreshKey) {
+            guard refreshKey != nil, !Task.isCancelled, action == nil else { return }
+            client.poll(diagnostics: true)
+            client.refreshTunnelJournal()
+        }
+        .task(id: action) {
+            guard let task = action else { return }
+            defer { action = nil }
+            notice = nil
+            do {
+                switch task {
+                case .export:
+                    let url = try await client.exportJournal()
+                    guard !Task.isCancelled else {
+                        DiagnosticExport.remove(url)
+                        return
+                    }
+                    document = url
+                    sharing = true
+                case .clear:
+                    let done = try await client.clearJournal()
+                    notice = done ? String(localized: "Журнал очищен.")
+                        : String(localized: "Журнал приложения очищен. История туннеля удалится при следующей связи с VPN.")
                 }
+            } catch is CancellationError {
+                return
+            } catch {
+                notice = task == .export ? String(localized: "Не удалось подготовить файл журнала.")
+                    : String(localized: "Не удалось полностью очистить журнал.")
             }
         }
-        .task(id: refreshKey) {
-            // NavigationStack keeps this view alive across Home → app. Only
-            // the active log needs a fresh sample after a VPN transition.
-            guard refreshKey != nil, !Task.isCancelled else { return }
-            refresh()
-        }
-        .onChange(of: phase) { if $0 != .active { showDetails = false } }
-        .onDisappear { showDetails = false }
-        .task(id: copied) {
-            guard copied else { return }
-            do { try await Task.sleep(for: .seconds(2)) } catch { return }
-            copied = false
+        .sheet(isPresented: $sharing, onDismiss: {
+            if let document { DiagnosticExport.remove(document) }
+            document = nil
+        }) {
+            if let document { ShareJournal(url: document) }
         }
     }
 
@@ -169,48 +166,5 @@ struct TunnelLogView: View {
         }
         .monospacedDigit()
         .labeledContentStyle(AdaptiveValueStyle())
-    }
-
-    private var reportContent: some View {
-        let summary = client.diagnosticsReport
-        return Group {
-            ShareLink(item: summary) {
-                Label("Поделиться сводкой", systemImage: "square.and.arrow.up")
-            }
-            Button {
-                UIPasteboard.general.setItems(
-                    [[UTType.utf8PlainText.identifier: summary]],
-                    options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]
-                )
-                copied = true
-            } label: {
-                if copied {
-                    Label("Скопировано на 2 минуты", systemImage: "checkmark.circle.fill")
-                } else {
-                    Label("Скопировать сводку", systemImage: "doc.on.doc")
-                }
-            }
-            Text(verbatim: summary)
-                .font(.caption.monospaced())
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    @ViewBuilder private func logSection(_ title: LocalizedStringKey, entries: [String]) -> some View {
-        if !entries.isEmpty {
-            Section(title) {
-                ForEach(entries.indices.reversed(), id: \.self) { index in
-                    Text(verbatim: entries[index])
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
-                        .privacySensitive()
-                }
-            }
-        }
-    }
-
-    private func refresh() {
-        client.poll(diagnostics: true)
-        client.refreshTunnelJournal()
     }
 }

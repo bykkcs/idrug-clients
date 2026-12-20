@@ -11,7 +11,9 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	dnsproto "github.com/xtls/xray-core/common/protocol/dns"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
@@ -78,18 +80,80 @@ func testMobileDNSDirectDialFailure(t *testing.T) {
 }
 
 type mockIPClient struct {
-	ips   []net.IP
-	delay time.Duration
+	ips      []net.IP
+	delay    time.Duration
+	err      error
+	onLookup func()
 }
 
 func (m mockIPClient) Type() interface{} { return nil }
 func (m mockIPClient) Start() error      { return nil }
 func (m mockIPClient) Close() error      { return nil }
 func (m mockIPClient) LookupIP(domain string, _ dns.IPOption) ([]net.IP, uint32, error) {
+	if m.onLookup != nil {
+		m.onLookup()
+	}
 	if m.delay > 0 {
 		time.Sleep(m.delay)
 	}
-	return m.ips, 60, nil
+	return m.ips, 60, m.err
+}
+
+// Inject the resolver's final result after fallback. A resolver deadline is
+// distinct from the caller cancelling the DNS flow while the lookup is running.
+func TestMobileDNSLookupFailure(t *testing.T) {
+	const id = 0xfe01
+	const domain = "example.invalid."
+	for _, tc := range []struct {
+		name       string
+		qtype      dnsmessage.Type
+		err        error
+		want       dnsmessage.RCode
+		cancelFlow bool
+	}{
+		{"deadline", dnsmessage.TypeA, context.DeadlineExceeded, dnsmessage.RCodeServerFailure, false},
+		{"transport", dnsmessage.TypeAAAA, io.ErrUnexpectedEOF, dnsmessage.RCodeServerFailure, false},
+		{"nxdomain", dnsmessage.TypeA, dns.RCodeError(dnsmessage.RCodeNameError), dnsmessage.RCodeNameError, false},
+		{"emptyAAAA", dnsmessage.TypeAAAA, dns.ErrEmptyResponse, dnsmessage.RCodeSuccess, false},
+		{"emptySuccess", dnsmessage.TypeAAAA, nil, dnsmessage.RCodeSuccess, false},
+		{"cancelled", dnsmessage.TypeA, context.DeadlineExceeded, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			client := mockIPClient{err: tc.err}
+			if tc.cancelFlow {
+				client.onLookup = cancel
+			}
+			h := Handler{client: client}
+			var out bytes.Buffer
+			writer := &dnsproto.UDPWriter{Writer: buf.NewWriter(&out)}
+			timer := signal.CancelAfterInactivity(ctx, cancel, time.Minute)
+			defer timer.SetTimeout(0)
+			h.handleIPQuery(ctx, id, tc.qtype, domain, writer, timer)
+			if tc.cancelFlow {
+				if ctx.Err() == nil || out.Len() != 0 {
+					t.Fatalf("cancelled flow: err=%v, reply bytes=%d", ctx.Err(), out.Len())
+				}
+				return
+			}
+			if ctx.Err() != nil || out.Len() == 0 {
+				t.Fatalf("expected DNS reply with %v, got %d bytes, context=%v", tc.want, out.Len(), ctx.Err())
+			}
+			var msg dnsmessage.Message
+			if err := msg.Unpack(out.Bytes()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == dnsmessage.RCodeServerFailure && msg.Authoritative {
+				t.Fatal("local resolver failure was marked authoritative")
+			}
+			q := dnsmessage.Question{Name: dnsmessage.MustNewName(domain), Class: dnsmessage.ClassINET, Type: tc.qtype}
+			if !msg.Response || msg.ID != id || msg.RCode != tc.want || len(msg.Answers) != 0 ||
+				len(msg.Questions) != 1 || msg.Questions[0] != q {
+				t.Fatalf("unexpected DNS reply: %+v", msg)
+			}
+		})
+	}
 }
 
 func TestMobileDNSTCPHalfCloseAndConcurrentWrite(t *testing.T) {

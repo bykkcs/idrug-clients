@@ -75,7 +75,7 @@ extension Client {
                 Task { @MainActor in
                     guard let self, self.measurements.journalRequest == request, self.inactive else { return }
                     let message = "Последняя ошибка iOS · сеанс неизвестен · code=\(code)"
-                    if self.log.journal.last?.hasSuffix(message) != true { self.record(message) }
+                    if self.log.previousEvent != DiagnosticExport.event(message) { self.record(message) }
                 }
             }
         }

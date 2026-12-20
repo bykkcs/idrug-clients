@@ -364,6 +364,7 @@ enum SupportPayload {
 /// A provider checkpoint has a fixed prefix, followed by an optional error code and a private note.
 struct TunnelCheckpoint: Codable, Equatable {
     static let coreBoundary = "--- Core (Xray/AWG) ---"
+    let recordedAt: Date?
     let attempt: Int
     let name: String
     let kib: UInt64
@@ -376,6 +377,7 @@ struct TunnelCheckpoint: Codable, Equatable {
               let id = Int(fields[1].dropFirst()), id >= 0,
               let stage = TunnelJournal.Stage(rawValue: String(fields[2])),
               let value = UInt64(fields[3]), fields[4] == "KiB" else { return nil }
+        recordedAt = Self.date(line)
         attempt = id
         name = stage.rawValue
         kib = value
@@ -411,12 +413,22 @@ struct TunnelCheckpoint: Codable, Equatable {
         return stamp.dropLast() + String(format: ".%03dZ", Int(milliseconds - seconds * 1000))
     }
 
-    /// HTTP clears the in-process rings but cannot remove the extension's on-disk journal.
+    /// Keep a local cutoff until both the archive and live rings acknowledge the clear.
     static func afterClear(_ lines: [String], cutoff: Date?) -> [String] {
         guard let cutoff else { return lines }
         let boundary = lines.firstIndex(of: coreBoundary) ?? lines.endIndex
         let fresh = lines[..<boundary].filter { date($0).map { $0 > cutoff } == true }
         return fresh + lines[boundary...]
+    }
+
+    /// The legacy provider log can contain arbitrary failure notes and an
+    /// undated Xray tail. Only keep canonical, dated, numeric checkpoints.
+    static func reportable(_ lines: [String], after cutoff: Date) -> [String] {
+        lines.prefix { $0 != coreBoundary }.suffix(TunnelJournal.capacity).compactMap { line in
+            guard let item = Self(line), let date = item.recordedAt, date > cutoff else { return nil }
+            let peak = item.peakBytes.map { " · peakBytes=\($0)" } ?? ""
+            return "\(reportTime(date)) #\(item.attempt) \(item.description)\(peak)"
+        }
     }
 
     /// A system reconnect can reuse the same provider configuration, including its attempt number.
@@ -427,7 +439,7 @@ struct TunnelCheckpoint: Codable, Equatable {
             if line == coreBoundary { break }
             guard let item = Self(line) else { continue }
             if let window {
-                guard let stamp = date(line), window.contains(stamp) else { continue }
+                guard let stamp = item.recordedAt, window.contains(stamp) else { continue }
             }
             if item.name == TunnelJournal.Stage.start.rawValue {
                 result = item.attempt == attempt ? [item] : []
@@ -465,7 +477,7 @@ struct DiagnosticSummary {
                 // Only canonical UTC dates, never copy the journal's arbitrary prefix.
                 if (item.name == TunnelJournal.Stage.memoryPressure.rawValue ||
                     item.name == TunnelJournal.Stage.memoryEmergency.rawValue),
-                   let date = TunnelCheckpoint.date(line) {
+                   let date = item.recordedAt {
                     steps.append("\(TunnelCheckpoint.reportTime(date)) \(item.description)")
                 } else {
                     steps.append(item.description)
@@ -498,6 +510,7 @@ struct TunnelMemorySnapshot: Codable {
     let tcp: Int?
     let udp: Int?
     var dw: UInt64? = nil
+    var capturedAt: Date? = nil
 
     var description: String {
         var fields = ["currentBytes=\(currentBytes)", "peakBytes=\(peakBytes)", "systemPeak=\(systemPeak)"]
@@ -517,6 +530,19 @@ struct TunnelPerformance: Decodable, Sendable {
     var lastInMs, lastOutMs, lastShortMs, lastRtoMs, lastTrimMs: Int64?
     // Older extensions omit these fields. A zero is a valid observation.
     var goalBytes, freeBytes, gcForced, gcAssistMs: UInt64?
+
+    /// Absolute counters remain interpretable after a disconnect. Never
+    /// subtract traffic counters across IPC channels or provider sessions.
+    var archiveFields: String {
+        var text = "liveBytes=\(liveBytes) managedBytes=\(managedBytes) limitBytes=\(limitBytes) allocBytes=\(allocBytes)"
+        text += " gcCycles=\(gcCycles) gcCpuMs=\(gcCpuMs) trims=\(trims) trimUs=\(trimUs)"
+        text += " inFull=\(inFull) outFull=\(outFull) shortDrop=\(shortDrop) tcpTimeouts=\(tcpTimeouts)"
+        if let goalBytes { text += " goalBytes=\(goalBytes)" }
+        if let freeBytes { text += " freeBytes=\(freeBytes)" }
+        if let gcForced { text += " gcForced=\(gcForced)" }
+        if let gcAssistMs { text += " gcAssistMs=\(gcAssistMs)" }
+        return text
+    }
 
     func follows(_ previous: Self) -> Bool {
         allocBytes >= previous.allocBytes && gcCycles >= previous.gcCycles && gcCpuMs >= previous.gcCpuMs &&
@@ -564,11 +590,13 @@ struct TunnelPerformanceHistory {
                                 sent: sent, received: received, xpc: xpc))
     }
 
-    var lines: [String] {
-        guard !readings.isEmpty else { return [] }
+    var lines: [String] { lines(after: .distantPast) }
+
+    func lines(after cutoff: Date) -> [String] {
+        guard let last = readings.last, last.at > cutoff else { return [] }
         var result = ["PacketTunnel samples · UTC received · first counters (GC/alloc process, others tunnel), then deltas"]
         var previous: Reading?
-        for sample in readings {
+        for sample in readings where sample.at > cutoff {
             let current = sample.values
             let old = previous?.values
             var line = "\(TunnelCheckpoint.reportTime(sample.at)) physBytes=\(sample.physical) heapBytes=\(sample.heap)"
@@ -619,6 +647,7 @@ struct TunnelDiagnosticSession {
     private var logCutoff: Date?
     private(set) var checkpoints = [TunnelCheckpoint]()
     private(set) var coreEvents = [String]()
+    private var coreCapturedAt: Date?
 
     init(token: String, attempt: Int?, requestedAt: Date? = nil, logCutoff: Date? = nil) {
         self.token = token
@@ -627,9 +656,12 @@ struct TunnelDiagnosticSession {
         self.logCutoff = logCutoff
     }
 
-    var performanceLines: [String] {
-        var lines = performance.lines
-        if let latest = performance.latestEvents(start: connectedAt ?? requestedAt, cutoff: logCutoff) {
+    var performanceLines: [String] { performanceLines(after: .distantPast) }
+
+    func performanceLines(after cutoff: Date) -> [String] {
+        var lines = performance.lines(after: cutoff)
+        if let latest = performance.latestEvents(start: connectedAt ?? requestedAt,
+                                                  cutoff: max(logCutoff ?? .distantPast, cutoff)) {
             lines.append(latest)
         }
         return lines
@@ -641,6 +673,7 @@ struct TunnelDiagnosticSession {
         logCutoff = date
         checkpoints = []
         coreEvents = []
+        coreCapturedAt = nil
     }
 
     /// The provider resets its volatile Go ring before each start. The disk journal spans launches.
@@ -653,6 +686,7 @@ struct TunnelDiagnosticSession {
         if !run.isEmpty { checkpoints = run }
         if let boundary = events.firstIndex(of: TunnelCheckpoint.coreBoundary) {
             coreEvents = Array(events[(boundary + 1)...].suffix(90))
+            coreCapturedAt = receivedAt
         }
     }
 
@@ -662,12 +696,12 @@ struct TunnelDiagnosticSession {
         let elapsed = start.flatMap { $0 <= end ? Int(end.timeIntervalSince($0) * 1000) : nil }
         return TunnelDisconnect(phase: phase, attempt: attempt, requestedAt: requestedAt, endedAt: end,
                                 elapsedMs: elapsed, memory: memory, checkpoints: checkpoints,
-                                errorCode: errorCode, localCoreEvents: coreEvents)
+                                errorCode: errorCode, localCoreEvents: coreEvents, coreCapturedAt: coreCapturedAt)
     }
 }
 
 /// Persist a bounded incident even if the extension exited before the first IPC reply.
-/// Only 'lines' is shareable. The volatile core log is retained exclusively for local viewing.
+/// Only 'lines' is shareable. Filter the volatile core tail before persistence.
 struct TunnelDisconnect: Codable {
     enum Phase: String, Codable {
         case connecting, connected, reasserting, disconnecting, startRejected, startUnconfirmed
@@ -678,16 +712,52 @@ struct TunnelDisconnect: Codable {
     let requestedAt: Date?
     let endedAt: Date
     let elapsedMs: Int?
-    let memory: TunnelMemorySnapshot?
+    var memory: TunnelMemorySnapshot?
     var checkpoints: [TunnelCheckpoint]
     var errorCode: Int? = nil
     var localCoreEvents: [String] = []
+    var coreCapturedAt: Date? = nil
+
+    // Keep only fixed categories from legacy core messages. A match never
+    // returns a substring, a hostname or an arbitrary part of an error.
+    private static let categories = [
+        "context deadline exceeded", "context canceled", "i/o timeout", "timeout",
+        "connection reset", "connection refused", "no route to host", "unexpected EOF",
+        "broken pipe", "TLS handshake", "failed to dial", "failed to send upload",
+        "failed to query", "failed to lookup", "failed to process", "failed to read",
+        "failed to write", "failed to connect", "DNS", "XHTTP", "REALITY",
+        "net up", "net down", "pressure off", "pressure L2", "stopped", "sleep",
+        "wake", "wire started", "wire start failed", "wire prepare failed", "start aborted",
+        "log level", "start failed", "tcp:", "udp:"
+    ]
+
+    /// Old incidents lacked separate observation times. Use a known, recent
+    /// launch as the lower bound for those records, never an arbitrary default.
+    func retained(after cutoff: Date) -> Self? {
+        guard endedAt > cutoff else { return nil }
+        var saved = self
+        let earliest = requestedAt ?? .distantPast
+        if (memory?.capturedAt ?? earliest) <= cutoff { saved.memory = nil }
+        saved.checkpoints = checkpoints.suffix(12).filter {
+            ($0.recordedAt ?? earliest) > cutoff && TunnelJournal.Stage(rawValue: $0.name) != nil
+        }
+        saved.localCoreEvents = (coreCapturedAt ?? earliest) > cutoff ? localCoreEvents.suffix(90).compactMap { line in
+            Self.categories.first { line.contains($0) }
+        } : []
+        return saved
+    }
 
     /// Only a known launch interval can disambiguate old checkpoints after a cold-start failure.
     mutating func recover(from events: [String]) -> Bool {
         guard let requestedAt, requestedAt <= endedAt else { return false }
         let recovered = TunnelCheckpoint.latestRun(events, attempt: attempt, during: requestedAt...endedAt)
-        guard recovered.count > checkpoints.count, recovered.starts(with: checkpoints) else { return false }
+        guard recovered.count > checkpoints.count, recovered.starts(with: checkpoints, by: { new, stored in
+            // Legacy checkpoints had no recordedAt. The surrounding attempt
+            // and launch window still have to match, as do all the counters.
+            if stored.recordedAt != nil { return new == stored }
+            return new.attempt == stored.attempt && new.name == stored.name && new.kib == stored.kib &&
+                new.code == stored.code && new.peakBytes == stored.peakBytes
+        }) else { return false }
         checkpoints = recovered
         return true
     }
@@ -701,7 +771,9 @@ struct TunnelDisconnect: Codable {
         let peak = checkpoints.compactMap(\.peakBytes).max()
         if let peak, peak > (memory?.peakBytes ?? 0) { result.append("checkpointPeakBytes=\(peak)") }
         if checkpoints.isEmpty { result.append("checkpoints=unavailable") }
-        if localCoreEvents.isEmpty { result.append("coreEvents=unavailable") }
+        let categories = localCoreEvents.suffix(12).filter { Self.categories.contains($0) }
+        if categories.isEmpty { result.append("coreEvents=unavailable") }
+        else { result.append("coreCategories=" + categories.joined(separator: ", ")) }
         if memory == nil && peak == nil { result.append("peakBytes=unavailable") }
         return result + checkpoints.suffix(12).map(\.description)
     }
@@ -801,5 +873,234 @@ struct CombinedFootprint {
         guard app > 0, tunnel > 0, !overflow else { return }
         current = total
         maximum = max(maximum ?? 0, total)
+    }
+}
+
+/// A local archive for preclassified application events only. All mutable
+/// state and all file access are confined to io, including reads and clears.
+final class AppEventArchive: @unchecked Sendable {
+    static let shared = AppEventArchive()
+    // Use whole 16 KiB blocks and keep room for an atomic replacement
+    // of the oldest partial chunk within the same two-million-byte budget.
+    private static let chunkBytes = 65_536
+    private static let chunkCount = 2_000_000 / chunkBytes - 1
+    private let io = DispatchQueue(label: "pw.idrug.app-events", qos: .utility)
+    private let base: URL?
+    private let now: @Sendable () -> Date
+
+    private struct Entry: Codable {
+        let id: UInt64
+        let date: Date
+        let line: String
+    }
+
+    private var directory: URL?
+    private var chunks: [UInt64] = []
+    private var lastID: UInt64 = 0
+    private var tailSize = 0
+    private var oldest = Date.distantPast
+    private var failure: Error?
+
+    init(base: URL? = nil, now: @escaping @Sendable () -> Date = { Date() }) {
+        self.base = base
+        self.now = now
+    }
+
+    func append(_ line: String) {
+        guard !line.isEmpty, line.utf8.count <= 4_096 else { return }
+        let date = now()
+        io.async { [self] in
+            do {
+                try store(line, at: date)
+            } catch {
+                // Reload the tail after a short write or interrupted rotation.
+                directory = nil
+                failure = error
+            }
+        }
+    }
+
+    func clear() {
+        io.async { [self] in
+            do { try erase() } catch { failure = error }
+        }
+    }
+
+    func clearAndWait() async throws {
+        try await perform { try self.erase() }
+    }
+
+    func page(before: UInt64?) async throws -> (lines: [String], next: UInt64?) {
+        try await perform { [self] in
+            if let error = failure {
+                failure = nil
+                throw error
+            }
+            let dir = try prepare()
+            let cutoff = now().addingTimeInterval(-86_400)
+            try prune(dir, through: cutoff)
+            let stamp = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+            var lines: [String] = []
+            var cursor: UInt64?
+            for key in chunks.reversed() where key < (before ?? .max) {
+                for entry in try read(file(dir, key)).reversed() {
+                    guard entry.id < (before ?? .max), entry.date > cutoff else { continue }
+                    if lines.count == 100 { return (lines, cursor) }
+                    lines.append(stamp.format(entry.date) + "  " + entry.line)
+                    cursor = entry.id
+                }
+            }
+            return (lines, nil)
+        }
+    }
+
+    private func perform<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            io.async { continuation.resume(with: Result { try operation() }) }
+        }
+    }
+
+    private func location() throws -> URL {
+        let root = try base ?? FileManager.default.url(for: .applicationSupportDirectory,
+            in: .userDomainMask, appropriateFor: nil, create: true)
+        return root.appendingPathComponent("AppEvents", isDirectory: true)
+    }
+
+    private func file(_ dir: URL, _ key: UInt64) -> URL {
+        dir.appendingPathComponent(String(key) + ".jsonl")
+    }
+
+    private func erase() throws {
+        let dir = try location()
+        directory = nil
+        do {
+            try FileManager.default.removeItem(at: dir)
+        } catch CocoaError.fileNoSuchFile {
+            // Clearing an archive that has never been opened is idempotent.
+        }
+        chunks.removeAll()
+        oldest = .distantPast
+        tailSize = 0
+        failure = nil
+    }
+
+    private func prepare() throws -> URL {
+        if let directory { return directory }
+        var dir = try location()
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        #if os(iOS)
+        try fm.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                             ofItemAtPath: dir.path)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try dir.setResourceValues(values)
+        #endif
+        chunks = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "jsonl" }
+            .compactMap { UInt64($0.deletingPathExtension().lastPathComponent) }.sorted()
+        oldest = .distantPast
+        tailSize = 0
+        while let key = chunks.last {
+            let url = file(dir, key)
+            let handle = try FileHandle(forUpdating: url)
+            defer { try? handle.close() }
+            // Only newline-terminated records were fully committed.
+            let bytes = try contents(handle)
+            guard let end = bytes.lastIndex(of: 10) else {
+                try fm.removeItem(at: url)
+                chunks.removeLast()
+                continue
+            }
+            tailSize = end + 1
+            if tailSize < bytes.count {
+                try handle.truncate(atOffset: UInt64(tailSize))
+            }
+            let start = bytes[..<end].lastIndex(of: 10).map { $0 + 1 } ?? 0
+            let last = try JSONDecoder().decode(Entry.self, from: bytes[start..<end])
+            lastID = max(lastID, last.id)
+            break
+        }
+        directory = dir
+        return dir
+    }
+
+    private func contents(_ handle: FileHandle) throws -> Data {
+        let size = try handle.seekToEnd()
+        guard size <= Self.chunkBytes else { throw CocoaError(.fileReadCorruptFile) }
+        try handle.seek(toOffset: 0)
+        let bytes = try handle.readToEnd() ?? Data()
+        guard bytes.count == size else { throw CocoaError(.fileReadUnknown) }
+        return bytes
+    }
+
+    private func read(_ url: URL) throws -> [Entry] {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let bytes = try contents(handle)
+        let decoder = JSONDecoder()
+        return try bytes.split(separator: 10).map { try decoder.decode(Entry.self, from: $0) }
+    }
+
+    private func write(_ data: Data, to url: URL) throws {
+        #if os(iOS)
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to: url, options: .atomic)
+        #endif
+    }
+
+    private func removeOldest(_ dir: URL) throws {
+        try FileManager.default.removeItem(at: file(dir, chunks[0]))
+        chunks.removeFirst()
+        oldest = .distantPast
+        if chunks.isEmpty { tailSize = 0 }
+    }
+
+    private func prune(_ dir: URL, through cutoff: Date) throws {
+        while let first = chunks.first, oldest <= cutoff {
+            let url = file(dir, first)
+            let entries = try read(url)
+            let kept = entries.filter { $0.date > cutoff }
+            guard let start = kept.first else {
+                try removeOldest(dir)
+                continue
+            }
+            if kept.count != entries.count {
+                var bytes = Data()
+                let encoder = JSONEncoder()
+                for entry in kept {
+                    bytes.append(try encoder.encode(entry))
+                    bytes.append(10)
+                }
+                try write(bytes, to: url)
+                if first == chunks.last { tailSize = bytes.count }
+            }
+            oldest = start.date
+        }
+    }
+
+    private func store(_ line: String, at date: Date) throws {
+        let dir = try prepare()
+        try prune(dir, through: date.addingTimeInterval(-86_400))
+        // IDs stay distinct even for equal timestamps, restarts and clock changes.
+        guard lastID < UInt64.max - 1 else { throw CocoaError(.fileReadCorruptFile) }
+        let id = lastID + 1
+        var bytes = try JSONEncoder().encode(Entry(id: id, date: date, line: line))
+        bytes.append(10)
+        if let key = chunks.last, tailSize + bytes.count <= Self.chunkBytes {
+            let handle = try FileHandle(forWritingTo: file(dir, key))
+            defer { try? handle.close() }
+            guard try handle.seekToEnd() == tailSize else { throw CocoaError(.fileWriteUnknown) }
+            try handle.write(contentsOf: bytes)
+            tailSize += bytes.count
+        } else {
+            while chunks.count >= Self.chunkCount { try removeOldest(dir) }
+            try write(bytes, to: file(dir, id))
+            if chunks.isEmpty { oldest = date }
+            chunks.append(id)
+            tailSize = bytes.count
+        }
+        lastID = id
     }
 }

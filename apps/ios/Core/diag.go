@@ -103,6 +103,9 @@ func appendDiag(msg string) {
 		return
 	}
 	line := time.Now().UTC().Format("15:04:05.000") + " " + clean
+	if a := archive.Load(); a != nil {
+		a.add("core " + eventKind(clean))
+	}
 	diagMu.Lock()
 	diagRing[diagHead] = line
 	diagHead = (diagHead + 1) % diagRingCap

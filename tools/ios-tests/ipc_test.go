@@ -6,9 +6,11 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/mobileevents"
 	"github.com/xtls/xray-core/proxy/tun"
 )
 
@@ -140,5 +142,33 @@ func TestMobileDiagnostics(t *testing.T) {
 	}
 	if !strings.HasSuffix(request("/logs?clear=1", token, 0), "[]") {
 		t.Fatal("logs not cleared")
+	}
+	var checkpointOK atomic.Bool
+	a := &eventArchive{queue: make(chan archiveCommand, 32), pruneCheckpoints: func(ms uint64) bool {
+		return checkpointOK.Load()
+	}}
+	previous := archive.Swap(a)
+	defer archive.Store(previous)
+	go a.run(t.TempDir())
+	defer a.request('x', 0)
+	appendDiag("DNS failed to query private.example.invalid")
+	mobileevents.DNS.End(mobileevents.DNS.Start(), 2)
+	mobileevents.Headers.End(mobileevents.Headers.Start().Add(-time.Second), 200)
+	if !strings.Contains(request("/history?before=0", "wrong", 0), "403") {
+		t.Fatal("history did not require a valid session")
+	}
+	history := request("/history?before=0", token, 0)
+	if strings.Contains(history, "private.example.invalid") || !strings.Contains(history, "core failed to query") ||
+		!strings.Contains(history, "stage=dns elapsedMs=") || !strings.Contains(history, "stage=xhttp.headers elapsedMs=") {
+		t.Fatal("missing or unsafe history events")
+	}
+	clearTo := fmt.Sprintf("/history?clearTo=%d", time.Now().UnixMilli())
+	if !strings.Contains(request(clearTo, token, 0), "503") {
+		t.Fatal("premature clear confirmation")
+	}
+	checkpointOK.Store(true)
+	if !strings.HasSuffix(request(clearTo, token, 0), "ok") ||
+		!strings.HasSuffix(request("/history?before=0", token, 0), "\r\n\r\n0\n") {
+		t.Fatal("history not cleared")
 	}
 }

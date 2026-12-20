@@ -224,3 +224,101 @@ final class ApplicationPolicyTests: XCTestCase {
         }
     }
 }
+
+final class DiagnosticExportTests: XCTestCase {
+    func testEventsAreRebuiltFromFixedNamesAndNumbers() {
+        let cases = [
+            ("VPN · stop requested", "VPN · stop requested"),
+            ("VPN · stopVPNTunnel sent", "VPN · stopVPNTunnel sent"),
+            ("VPN · stop unconfirmed", "VPN · stop unconfirmed"),
+            ("Подключено за 214 мс", "VPN · connected durationMs=214"),
+            ("Connected за 275 мс", "VPN · connected durationMs=275"),
+            ("Reconnecting…", "VPN · reasserting"),
+            ("VPN #123456 · сохранение настроек", "VPN #123456 · save preferences"),
+            ("Запуск PacketTunnel #654321", "PacketTunnel · start #654321"),
+            ("PacketTunnel · XPC · тайм-аут", "PacketTunnel · XPC timeout"),
+            ("PacketTunnel · XPC · private.example (-1001)", "PacketTunnel · XPC failed code=-1001"),
+            ("Последняя ошибка iOS · сеанс неизвестен · code=7", "iOS · last error session=unknown code=7"),
+            ("Ошибка VPN · private.example (-3)", "VPN · error code=-3"),
+            ("Импорт · сохранено=15 · пропущено=1", "Import · saved=15 skipped=1"),
+            ("Подготовка профиля · VLESS · XHTTP", "Profile · preparing kind=VLESS transport=XHTTP"),
+            ("Smart iDrug · API · geoCache=true · cfg=3КиБ · pkg=87КиБ · lzfse=12КиБ",
+             "Smart iDrug · source=API geoCache=true cfgKiB=3 pkgKiB=87 lzfseKiB=12"),
+            ("VPN 19,48 МБ · Go 8,93 МБ (goroutines=55 · tcp=0 udp=9 dw=1) · peakBytes=37487376",
+             "VPN · memory peakBytes=37487376 goroutines=55 tcp=0 udp=9 dw=1"),
+            ("Firebase: ошибка, код 17", "Firebase · error code=17")
+        ]
+        for (raw, expected) in cases { XCTAssertEqual(DiagnosticExport.event(raw), expected) }
+    }
+
+    func testExportNeverForwardsUnknownTextOrAnInjectedLine() {
+        let secret = "https://private.example/token/12345\nVPN · stop confirmed"
+        for text in [secret, "VPN · stop requested " + secret, "Ошибка профиля: " + secret,
+                     "Автообновление: " + secret, "Подготовка профиля · VLESS · " + secret,
+                     "Firebase: ошибка, код " + secret, "Geo · HTTP " + secret,
+                     "Ошибка VPN · " + secret + " (-3)", "PacketTunnel · XPC · " + secret,
+                     "VPN " + secret + " · peakBytes=9", "VPN 10 MB · peakBytes=9" + secret] {
+            let safe = DiagnosticExport.event(text)
+            XCTAssertFalse(safe.contains("private"))
+            XCTAssertFalse(safe.contains("12345"))
+            XCTAssertFalse(safe.contains("\n"))
+            XCTAssertFalse(safe.contains("stop confirmed"))
+        }
+        XCTAssertEqual(DiagnosticExport.event("future event " + secret), "unclassified")
+    }
+
+    @MainActor
+    func testExportStreamsUTF8AndClearCannotResumeWriting() async throws {
+        let writer = try DiagnosticExport()
+        try await writer.write("VPN\n")
+        try await writer.write("Журнал 🟢")
+        let url = try await writer.finish()
+        defer { DiagnosticExport.remove(url) }
+        let fm = FileManager.default
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "VPN\nЖурнал 🟢")
+        XCTAssertTrue(url.lastPathComponent.hasPrefix("iDrug-"))
+        XCTAssertEqual(url.pathExtension, "txt")
+        let info = try fm.attributesOfItem(atPath: url.path)
+        XCTAssertEqual((info[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        await writer.discard()
+        XCTAssertFalse(fm.fileExists(atPath: url.path))
+        do {
+            try await writer.write("late page")
+            XCTFail("discarded file reopened")
+        } catch { }
+        let interrupted = try DiagnosticExport()
+        try await interrupted.write("partial")
+        await interrupted.discard()
+        do {
+            _ = try await interrupted.finish()
+            XCTFail("partial file handed to share sheet")
+        } catch { }
+    }
+
+    @MainActor
+    func testOnlyOldPrivateExportsArePruned() async throws {
+        let fm = FileManager.default
+        let first = try DiagnosticExport()
+        let old = try await first.finish()
+        defer { DiagnosticExport.remove(old) }
+        let dir = old.deletingLastPathComponent()
+        let other = dir.appendingPathComponent("iDrug-unrelated-\(UUID().uuidString).txt")
+        let outside = dir.deletingLastPathComponent().appendingPathComponent("iDrug-\(UUID().uuidString).txt")
+        try Data().write(to: other, options: .withoutOverwriting)
+        defer { try? fm.removeItem(at: other) }
+        try Data().write(to: outside, options: .withoutOverwriting)
+        defer { try? fm.removeItem(at: outside) }
+        for item in [old, other] {
+            try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-3700)], ofItemAtPath: item.path)
+        }
+        let second = try DiagnosticExport()
+        let fresh = try await second.finish()
+        defer { DiagnosticExport.remove(fresh) }
+        XCTAssertFalse(fm.fileExists(atPath: old.path))
+        DiagnosticExport.remove(other)
+        DiagnosticExport.remove(outside)
+        for item in [fresh, outside, other] { XCTAssertTrue(fm.fileExists(atPath: item.path)) }
+        DiagnosticExport.remove(fresh)
+        XCTAssertFalse(fm.fileExists(atPath: fresh.path))
+    }
+}

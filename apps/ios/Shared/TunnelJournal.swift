@@ -30,7 +30,11 @@ struct TunnelJournal: Sendable {
               let size = (attrs[.size] as? NSNumber)?.intValue,
               size <= Self.byteLimit,
               let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
-        return text.split(separator: "\n").suffix(Self.capacity).map(String.init)
+        let cutoff = Self.timestamp(Date().addingTimeInterval(-86_400))
+        return text.split(separator: "\n").suffix(Self.capacity).compactMap { line in
+            guard line.utf8.count > 24, line.prefix(24).last == "Z", line.prefix(24) > cutoff[...] else { return nil }
+            return String(line)
+        }
     }
 
     func lines() -> [String] {
@@ -71,18 +75,38 @@ struct TunnelJournal: Sendable {
             totalBytes -= oldest.utf8.count + 1
             retained = retained.dropFirst()
         }
-        let data = Data(retained.joined(separator: "\n").utf8)
+        try writeUnlocked(Data(retained.joined(separator: "\n").utf8))
+    }
+
+    private func writeUnlocked(_ data: Data) throws {
         #if os(iOS)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        var target = file
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try target.setResourceValues(values)
         #else
         try data.write(to: file, options: .atomic)
         #endif
     }
 
-    func clear() throws {
+    func clear(throughMilliseconds: UInt64? = nil) throws {
         Self.lock.lock()
         defer { Self.lock.unlock() }
-        if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+        guard FileManager.default.fileExists(atPath: file.path) else { return }
+        if let throughMilliseconds {
+            // Compare integer milliseconds, independent of Date rounding.
+            let retained = readLinesUnlocked().filter { line in
+                guard let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+                    .parse(String(line.prefix(24))) else { return false }
+                return (date.timeIntervalSince1970 * 1000).rounded() > Double(throughMilliseconds)
+            }
+            if !retained.isEmpty {
+                try writeUnlocked(Data(retained.joined(separator: "\n").utf8))
+                return
+            }
+        }
+        try FileManager.default.removeItem(at: file)
     }
 }

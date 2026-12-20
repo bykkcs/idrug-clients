@@ -81,9 +81,6 @@ extension Client {
                 vpn.xpcFailedForSession = false
                 log.ipcChannelName = nil
                 measurements.lastLoggedMemory = .distantPast
-                measurements.lastJournalMemoryAt = .distantPast
-                measurements.lastJournalMemoryBytes = 0
-                measurements.lastJournalPeakBytes = 0
                 measurements.lastJournalSnapshot = Date()
                 record(label + timing)
                 let sessionID = measurements.diagnosticSession?.id

@@ -15,14 +15,17 @@ cp -R "$src" "$tmp/xray"
 chmod -R u+w "$tmp/xray"
 cd "$tmp/xray"
 
-# Reuse the production patch sequence through patch-retry.py. Stop before
-# the first module/network operation or Apple build command in that section.
+# Use the production patch sequence. The bridge test also needs the mobile
+# bindings and pinned, cached AWG module. Never run the Apple build steps.
 python3 - "$root/Core/build.sh" > "$tmp/prepare.sh" <<'PY'
 from pathlib import Path
+import os
 import sys
 source = Path(sys.argv[1]).read_text()
 start = source.index('patches="$root/../android/scripts/xray-patches"')
 end = source.index('python3 "$root/Core/patch-retry.py"', start)
+if os.getenv("JOURNAL") == "1":
+    end = source.index("go get github.com/amnezia-vpn/amneziawg-go/", end)
 print(source[start:source.index('\n', end)])
 PY
 export root
@@ -31,7 +34,20 @@ bash -eu -o pipefail "$tmp/prepare.sh" > "$tmp/patch.log" || { tail -20 "$tmp/pa
 sed -i 's/^func NewTun(/func newLinuxTun(/' proxy/tun/tun_linux.go
 cp "$suite/tun/"*_test.go proxy/tun/
 cp "$suite/splithttp/"*_test.go transport/internet/splithttp/
-go test -timeout 90s -count="${REPEATS:-1}" -v -run '^Test(Audit(H2|ShortResponse|LocalRecovery|TCPRetention|TCPReplay)|MobileUpload.*)$' \
+if [[ ${JOURNAL:-0} == 1 ]]; then
+    cp "$suite/../"{history,ipc}_test.go mobile/
+    go test -timeout 90s -count=1 -tags tunnel ./mobile ./proxy/dns ./transport/internet/splithttp \
+        -run '^TestMobile(History|Diagnostics|Performance|DNS|StreamUp|PacketUp|OpenStream)'
+    go build -trimpath -tags tunnel -buildmode=c-archive -o "$tmp/tunnel.a" ./mobile
+    # Keep the actual declarations above the Mach-only memory helpers.
+    sed '/#include <mach\/mach.h>/,$d' "$root/PacketTunnel/Bridge.h" > "$tmp/bridge.h"
+    swiftc -swift-version 6 -warnings-as-errors -import-objc-header "$tmp/bridge.h" \
+        "$suite/JournalBridge.swift" "$root/App/Domain/VPN/"{DiagnosticExport,TunnelHistoryPage}.swift \
+        "$root/Shared/TunnelJournal.swift" "$tmp/tunnel.a" -o "$tmp/bridge"
+    TMPDIR="$tmp" "$tmp/bridge" "$tmp"
+    exit 0
+fi
+go test -timeout 90s -count="${REPEATS:-1}" -v -run '^Test(Audit(H2|ShortResponse|LocalRecovery|TCPRetention|TCPReplay)|Mobile(Upload|StreamUp|OpenStream|PacketUp).*)$' \
    ./proxy/tun ./transport/internet/splithttp
 go test -c -o "$tmp/h2" ./transport/internet/splithttp
 if [[ -n ${AUDIT_REPLAY:-} ]]; then

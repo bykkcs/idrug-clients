@@ -43,8 +43,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let detail = code.map { " code=\($0)" } ?? ""
         let extra = note.isEmpty ? "" : " · \(note)"
         let line = "\(ts) #\(id) \(stage.rawValue) \(memory / 1024) KiB\(detail)\(extra)"
+        stage.rawValue.withCString { DrugHistoryStage($0, Int32(clamping: id), memory, Int32(clamping: code ?? 0)) }
         line.withCString { DrugAppendTunnelEvent($0) }
-        do { try journal.append(stage, attempt: id, memory: memory, code: code, note: note) }
+        do {
+            try journal.append(stage, attempt: id, memory: memory, code: code,
+                               note: snapshot.peak > 0 ? "peakBytes=\(snapshot.peak)" : nil)
+        }
         catch { logger.error("PacketTunnel journal write failed") }
     }
 
@@ -239,6 +243,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 _ = launchBox.take()
                 return
             }
+            self.openHistory()
             DrugClearLogs() // Reset the in-process ring. Keep the durable tunnel journal.
             self.tracedGeneration = id
             self.trace(.start)
@@ -398,14 +403,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 continue
             }
             active = autoreleasepool { () -> Bool in
+                var retried = false
                 let accepted = batch.deliver(buffer, lengths: sizes, count: Int(count), active: {
                     self.state.withLock { $0.isRunning(id) }
                 }, pause: {
+                    retried = true
                     Thread.sleep(forTimeInterval: 0.002)
                 }, write: { packets, families in
                     self.packetFlow.writePackets(packets, withProtocols: families)
                 })
                 guard let accepted else { return false }
+                if retried { DrugRecordWriteRetry(epoch, count, accepted == 0 ? count : 0) }
                 return recordTraffic(id, received: accepted)
             }
         }
@@ -451,7 +459,44 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         scheduleSleep(false)
     }
 
+    private func openHistory() {
+        do {
+            var url = URL.applicationSupportDirectory.appendingPathComponent("TunnelHistory", isDirectory: true)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true,
+                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try url.setResourceValues(values)
+            url.path.withCString { path in
+                // Both IPC channels use the same cutoff. No provider or session
+                // is captured by this process-lifetime C callback.
+                DrugOpenHistory(path, { @Sendable milliseconds in
+                    do {
+                        try TunnelJournal.local.clear(throughMilliseconds: milliseconds)
+                        return 1
+                    } catch { return 0 }
+                })
+            }
+        } catch { logger.error("Tunnel history unavailable") }
+    }
+
     override func handleAppMessage(_ messageData: Data, completionHandler: (@Sendable (Data?) -> Void)?) {
+        if let action = messageData.first, action == 7 || action == 8 {
+            guard messageData.count <= 21,
+                  let cursor = UInt64(String(decoding: messageData.dropFirst(), as: UTF8.self)) else {
+                completionHandler?(nil)
+                return
+            }
+            // Disk reads must not block packet delivery or the lifecycle queue.
+            DispatchQueue.global(qos: .utility).async {
+                var page = Data(count: action == 7 ? 65_600 : 16)
+                let n = page.withUnsafeMutableBytes { raw in
+                    DrugHistoryPage(Int32(action), cursor, raw.baseAddress, Int32(raw.count))
+                }
+                completionHandler?(n > 0 ? Data(page.prefix(Int(n))) : nil)
+            }
+            return
+        }
         if messageData == Data([4]) || messageData == Data([5]) {
             DrugSetLogLevel(messageData == Data([4]) ? 1 : 0)
             completionHandler?(Data("ok".utf8))
@@ -459,7 +504,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
         if messageData == Data([2]) || messageData == Data([3]) {
             if messageData == Data([3]) {
-                try? self.journal.clear()
+                do { try self.journal.clear() } catch {
+                    completionHandler?(nil)
+                    return
+                }
                 DrugClearLogs()
             }
             var lines = self.journal.lines()

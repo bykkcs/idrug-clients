@@ -369,6 +369,20 @@ func serveIPCConn(conn net.Conn) {
 	}
 	path, query, _ := strings.Cut(target, "?")
 	switch path {
+	case "/history":
+		key, arg, _ := strings.Cut(query, "=")
+		var page []byte
+		switch key {
+		case "before":
+			page = historyReply('r', arg)
+		case "clearTo":
+			page = historyReply('c', arg)
+		}
+		if len(page) == 0 {
+			writeHTTPResponse(conn, "503 Service Unavailable", "text/plain", []byte("unavailable"), "")
+			return
+		}
+		reply("text/plain", page)
 	case "/ping":
 		reply("text/plain", []byte("ok"))
 	case "/stats":

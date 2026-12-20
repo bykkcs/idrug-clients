@@ -38,23 +38,76 @@ extension Client {
         if let maximum = measurements.combinedFootprint.maximum {
             lines.append("App+PacketTunnel maxSampleBytes=\(maximum) targetBytes=\(CombinedFootprint.target)")
         }
-        if let memorySample = log.memorySample {
+        let cutoff = ClientLog.cutoff
+        log.expireHistory(before: cutoff)
+        if let memorySample = log.memorySample, memorySample.capturedAt > cutoff {
             lines.append("PacketTunnel \(memorySample.details) sampledAt=\(memorySample.capturedAt.ISO8601Format())")
-        } else if let saved = UserDefaults.standard.data(forKey: "vpn.lastMemory"),
-                  let last = try? JSONDecoder().decode(TunnelMemorySnapshot.self, from: saved) {
-            lines.append("PacketTunnel (last available sample, any session) " + last.description)
+        } else if let last = log.lastMemory, let at = last.capturedAt {
+            lines.append("PacketTunnel (last available sample, any session) sampledAt=\(TunnelCheckpoint.reportTime(at)) " + last.description)
         }
         if let ipcChannelName = log.ipcChannelName { lines.append("IPC=\(ipcChannelName)") }
         if let session = measurements.diagnosticSession {
-            lines.append(contentsOf: session.performanceLines)
+            lines.append(contentsOf: session.performanceLines(after: cutoff))
         }
-        lines.append("App (history)\n" + DiagnosticSummary(log.journal).description)
-        lines.append("PacketTunnel (history)\n" + DiagnosticSummary(log.tunnelEvents).description)
+        lines.append("PacketTunnel (checkpoints)\n" + DiagnosticSummary(log.tunnelEvents).description)
         if let lastDisconnect = log.lastDisconnect {
-            lines.append("Last disconnect\n" + lastDisconnect.lines.joined(separator: "\n"))
-        } else if let previousCrash = log.previousCrash {
-            lines.append("Last disconnect (legacy)\n" + DiagnosticSummary(previousCrash).description)
+            lines.append("Last disconnect \(TunnelCheckpoint.reportTime(lastDisconnect.endedAt))\n" + lastDisconnect.lines.joined(separator: "\n"))
         }
         return lines.joined(separator: "\n")
+    }
+}
+
+extension Client {
+    /// Stream directly to a temporary file. The report never copies untrusted
+    /// free-text log lines from UserDefaults or raw Xray output.
+    func exportJournal() async throws -> URL {
+        let revision = measurements.journalClearRevision
+        if let request = poll(diagnostics: true) {
+            await TrafficSampling.waitForRequest(request)
+        }
+        try Task.checkCancellation()
+        guard revision == measurements.journalClearRevision else { throw CancellationError() }
+        // poll() synchronizes NetworkExtension status and may restore the session.
+        let session = measurements.diagnosticSession?.id
+        let writer = try DiagnosticExport()
+        do {
+            try await writer.write("iDrug technical log v2 · UTC · \(TunnelJournal.timestamp(Date()))\n")
+            try await writer.write(diagnosticsReport + "\n\nApp archive · newest first\n")
+            var position: UInt64?
+            repeat {
+                try Task.checkCancellation()
+                let page = try await AppEventArchive.shared.page(before: position)
+                try await writer.write(page.lines.joined(separator: "\n") + "\n")
+                position = page.next
+            } while position != nil
+            try await writer.write("\nPacketTunnel archive · newest first · bytes · GC/alloc per process, traffic/loss per tunnel\n")
+            try await writer.write("wait · ms · DNS RCODE or HTTP status · -1 transport error · -2 cancellation\n")
+            if status == .connected, await purgePendingHistory() {
+                var cursor: UInt64 = 0
+                repeat {
+                    try Task.checkCancellation()
+                    var request = Data([7])
+                    request.append(contentsOf: String(cursor).utf8)
+                    guard measurements.journalClearRevision == revision, measurements.diagnosticSession?.id == session,
+                          let (data, _) = await queryTunnel(xpcPayload: request, httpPath: "/history?before=\(cursor)"),
+                          let page = TunnelHistoryPage(data, before: cursor) else {
+                        try await writer.write("PacketTunnel archive incomplete · IPC unavailable or session changed\n")
+                        break
+                    }
+                    try await writer.write(page.body)
+                    cursor = page.next
+                } while cursor != 0
+            } else {
+                try await writer.write("PacketTunnel archive unavailable · provider offline or clear pending\n")
+            }
+            guard revision == measurements.journalClearRevision else { throw CancellationError() }
+            let file = try await writer.finish()
+            try Task.checkCancellation()
+            guard revision == measurements.journalClearRevision else { throw CancellationError() }
+            return file
+        } catch {
+            await writer.discard()
+            throw error
+        }
     }
 }

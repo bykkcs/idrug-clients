@@ -508,3 +508,15 @@ final class PacketDownlinkTests: XCTestCase {
         }, 1)
     }
 }
+
+final class HistoryPageTests: XCTestCase {
+    func testBoundedAndStrictlyDecreasingCursors() {
+        let page = TunnelHistoryPage(Data("100\n2026-12-20T12:00:00.000Z core timeout\n".utf8), before: 101)
+        XCTAssertEqual(page?.next, 100)
+        XCTAssertTrue(page?.body.hasSuffix("core timeout\n") == true)
+        XCTAssertEqual(TunnelHistoryPage(Data("0\n".utf8), before: 0)?.next, 0)
+        for text in ["", "100\n", "200\n", "0\ntruncated", "[1,2,3]\n", "0\n" + String(repeating: "a", count: 65599) + "\n"] {
+            XCTAssertNil(TunnelHistoryPage(Data(text.utf8), before: 100))
+        }
+    }
+}

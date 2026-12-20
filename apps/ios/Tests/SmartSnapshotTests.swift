@@ -40,6 +40,22 @@ final class SmartSnapshotTests: XCTestCase {
 }
 
 final class TunnelJournalTests: XCTestCase {
+    func testDelayedClearRetainsNewConnectionAndExpiresOldCheckpoints() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let journal = TunnelJournal(file: file)
+        defer { try? journal.clear() }
+        let now = Date()
+        let lines = [-90_000, -10, 0].map { seconds in
+            "\(TunnelJournal.timestamp(now.addingTimeInterval(Double(seconds)))) #1 ready 20 KiB"
+        }
+        try Data(lines.joined(separator: "\n").utf8).write(to: file)
+        XCTAssertEqual(journal.lines(), Array(lines.suffix(2)))
+        try journal.clear(throughMilliseconds: UInt64(now.addingTimeInterval(-5).timeIntervalSince1970 * 1000))
+        XCTAssertEqual(journal.lines(), [lines[2]])
+        try journal.clear(throughMilliseconds: UInt64(now.addingTimeInterval(1).timeIntervalSince1970 * 1000))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
     func testBoundedAndPersistent() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let journal = TunnelJournal(file: file)

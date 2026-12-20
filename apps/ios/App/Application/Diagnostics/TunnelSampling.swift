@@ -125,41 +125,40 @@ extension Client {
                 let now = Date()
                 self.measurements.lastLoggedMemory = now
                 let peak = max(highMem, currentMem)
-                let peakLabel = systemPeak > 0 ? String(localized: "пик процесса") : String(localized: "пик замеров")
-                var extraGo = ""
-                if let stats = decoded, stats.heap > 0 || stats.goroutines > 0 {
-                    var flows = ""
-                    if let tcp = stats.tcp, let udp = stats.udp {
-                        flows = " · tcp=\(tcp) udp=\(udp)"
-                    }
-                    if let dw = stats.dw { flows += " dw=\(dw)" }
-                    extraGo = " · Go \(self.memoryText(stats.heap)) (goroutines=\(stats.goroutines)\(flows))"
-                }
-                let measured = "\(self.memoryText(currentMem)) · \(peakLabel) \(self.memoryText(peak))\(extraGo)"
-                let budget = peak >= 40_000_000 ? " · " + String(localized: "пик VPN достиг порога предупреждения 40 МБ") : ""
                 var sample = TunnelMemorySnapshot(
                     currentBytes: currentMem, peakBytes: peak, systemPeak: systemPeak > 0,
                     heapBytes: decoded?.heap, goroutines: decoded?.goroutines, tcp: decoded?.tcp, udp: decoded?.udp
                 )
                 sample.dw = decoded?.dw
+                sample.capturedAt = now
                 self.measurements.diagnosticSession?.memory = sample
+                self.log.lastMemory = sample
                 if let saved = try? Self.jsonEncoder.encode(sample) {
                     UserDefaults.standard.set(saved, forKey: "vpn.lastMemory")
                 }
-                let delta = currentMem >= self.measurements.lastJournalMemoryBytes
-                    ? currentMem - self.measurements.lastJournalMemoryBytes
-                    : self.measurements.lastJournalMemoryBytes - currentMem
-                if includeDiagnostics || self.measurements.lastJournalMemoryAt == .distantPast
-                    || peak > self.measurements.lastJournalPeakBytes || delta >= 3_000_000
-                    || now.timeIntervalSince(self.measurements.lastJournalMemoryAt) >= 300 {
-                    self.measurements.lastJournalMemoryAt = now
-                    self.measurements.lastJournalMemoryBytes = currentMem
-                    self.measurements.lastJournalPeakBytes = max(self.measurements.lastJournalPeakBytes, peak)
-                    self.record("VPN \(measured)\(budget) · peakBytes=\(peak)")
-                }
                 let display = includeDiagnostics || self.log.memorySample != nil
                 let paired = self.sampleAppMemory(tunnel: currentMem, display: display)
+                // Only detailed snapshots, not the frequent lightweight traffic polls.
+                // The host can share these even if the extension is no longer reachable.
+                var line = "PacketTunnel sample cumulative xpc=\(ch == "xpc") txBytes=\(sent) rxBytes=\(received) " + sample.description
+                if paired, let app = self.measurements.memoryPoints[.latestReading] {
+                    line += " appPhysBytes=\(app.current)"
+                }
+                if let perf = decoded?.perf { line += " " + perf.archiveFields }
+                AppEventArchive.shared.append(line)
                 if display {
+                    let peakLabel = systemPeak > 0 ? String(localized: "пик процесса") : String(localized: "пик замеров")
+                    var extraGo = ""
+                    if let stats = decoded, stats.heap > 0 || stats.goroutines > 0 {
+                        var flows = ""
+                        if let tcp = stats.tcp, let udp = stats.udp {
+                            flows = " · tcp=\(tcp) udp=\(udp)"
+                        }
+                        if let dw = stats.dw { flows += " dw=\(dw)" }
+                        extraGo = " · Go \(self.memoryText(stats.heap)) (goroutines=\(stats.goroutines)\(flows))"
+                    }
+                    let measured = "\(self.memoryText(currentMem)) · \(peakLabel) \(self.memoryText(peak))\(extraGo)"
+                    let budget = peak >= 40_000_000 ? " · " + String(localized: "пик VPN достиг порога предупреждения 40 МБ") : ""
                     self.log.memorySample = .init(
                         details: measured + budget,
                         pairedTotal: paired ? self.measurements.combinedFootprint.current.map { self.memoryText($0) } : nil,
@@ -168,7 +167,7 @@ extension Client {
                 }
             }
 
-            // Periodically snapshot tunnel logs into UserDefaults so pre-crash core logs survive unexpected drops.
+            // Snapshot dated checkpoints. The free-text core tail stays in the live session.
             let journalAge = Date().timeIntervalSince(self.measurements.lastJournalSnapshot)
             guard !Task.isCancelled, UIApplication.shared.applicationState == .active else { return }
             if periodicSnapshot || journalAge >= 60 {

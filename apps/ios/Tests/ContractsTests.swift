@@ -398,6 +398,10 @@ final class DiagnosticSummaryTests: XCTestCase {
         XCTAssertEqual(session.performanceLines.last,
                        "PacketTunnel last events · UTC outFull=2026-01-01T00:00:02.001Z shortDrop=2026-01-01T00:00:02.000Z tcpTimeout=2026-01-01T00:00:03.000Z")
         let cutoff = epoch.addingTimeInterval(3)
+        XCTAssertEqual(session.performanceLines(after: cutoff).count, 2)
+        XCTAssertTrue(session.performanceLines(after: receipt).isEmpty)
+        XCTAssertTrue(metrics.archiveFields.contains("gcCycles=100 gcCpuMs=95"))
+        XCTAssertTrue(metrics.archiveFields.contains("inFull=2 outFull=3 shortDrop=1 tcpTimeouts=1"))
         session.clear(at: cutoff)
         session.performance.record(metrics, at: receipt, physical: 25, heap: 10, sent: 5, received: 80, xpc: true)
         XCTAssertEqual(session.performanceLines.count, 2)
@@ -531,6 +535,50 @@ final class TunnelDisconnectTests: XCTestCase {
         XCTAssertEqual(run.last?.description, "memoryEmergency 101 KiB code=2")
     }
 
+    func testLegacyCheckpointCacheStripsFreeTextAndExpiredOrUndatedRows() {
+        let safe = event(1, stage: "memoryPressure", note: " code=1 · peakBytes=81234")
+        let lines = [event(-1), event(0), "12:01:02 #7 ready 123 KiB",
+                     safe + " private-note", TunnelCheckpoint.coreBoundary, event(2)]
+        let migrated = TunnelCheckpoint.reportable(lines, after: epoch)
+        XCTAssertEqual(migrated, [safe])
+        XCTAssertEqual(TunnelCheckpoint.reportable(migrated, after: epoch), migrated)
+        XCTAssertEqual(TunnelCheckpoint.reportable(migrated, after: epoch.addingTimeInterval(1)), [])
+    }
+
+    func testIncidentKeepsOnlyRecentCountersAndFixedCoreCategories() throws {
+        var session = TunnelDiagnosticSession(token: "secret", attempt: 7, requestedAt: epoch)
+        session.phase = .connected
+        let captured = epoch.addingTimeInterval(3)
+        let ended = epoch.addingTimeInterval(5)
+        session.memory = TunnelMemorySnapshot(currentBytes: 234, peakBytes: 567, systemPeak: true,
+                                              heapBytes: nil, goroutines: nil, tcp: 1, udp: 0,
+                                              capturedAt: epoch.addingTimeInterval(1))
+        session.capture([event(0), event(2, stage: "coreReady"), TunnelCheckpoint.coreBoundary,
+                         "connection refused 127.0.0.1 secret", "secret", "timeout https://private.invalid"],
+                        receivedAt: captured)
+        let incident = try XCTUnwrap(session.incident(at: ended, errorCode: 12))
+        let saved = try XCTUnwrap(incident.retained(after: epoch.addingTimeInterval(1)))
+        XCTAssertEqual(saved.checkpoints.map(\.name), ["coreReady"])
+        XCTAssertNil(saved.memory)
+        XCTAssertEqual(saved.localCoreEvents, ["connection refused", "timeout"])
+        XCTAssertTrue(saved.lines.contains("coreCategories=connection refused, timeout"))
+        let data = String(decoding: try JSONEncoder().encode(saved), as: UTF8.self)
+        for value in ["secret", "127.0.0.1", "private.invalid"] { XCTAssertFalse(data.contains(value)) }
+        XCTAssertTrue(try XCTUnwrap(saved.retained(after: captured)).localCoreEvents.isEmpty)
+        XCTAssertNil(saved.retained(after: ended))
+    }
+
+    func testDatedRunCanCompleteAnOlderCheckpointWithoutTimestamp() throws {
+        let legacy = Data(#"{"attempt":7,"name":"start","kib":100}"#.utf8)
+        let checkpoint = try JSONDecoder().decode(TunnelCheckpoint.self, from: legacy)
+        var incident = TunnelDisconnect(phase: .connecting, attempt: 7, requestedAt: epoch,
+                                        endedAt: epoch.addingTimeInterval(2), elapsedMs: 2000, memory: nil,
+                                        checkpoints: [checkpoint])
+        XCTAssertFalse(incident.recover(from: [event(1), event(2, stage: "ready")]))
+        XCTAssertTrue(incident.recover(from: [event(0), event(1, stage: "coreFailed")]))
+        XCTAssertEqual(incident.checkpoints.first?.recordedAt, epoch)
+    }
+
     func testMissingErrorAndMetricsStillProduceIncident() throws {
         var session = TunnelDiagnosticSession(token: "private-token", attempt: 7, requestedAt: epoch)
         session.phase = .connected
@@ -635,5 +683,116 @@ final class TunnelDisconnectTests: XCTestCase {
                                                    cutoff: epoch.addingTimeInterval(1))
         XCTAssertEqual(filtered, after)
         XCTAssertTrue(TunnelCheckpoint.afterClear([event(0)], cutoff: epoch).isEmpty)
+    }
+}
+
+final class AppEventArchiveTests: XCTestCase, @unchecked Sendable {
+    private let epoch = Date(timeIntervalSince1970: 1_700_000_000)
+
+    private func temporaryRoot() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    func testOrderedPaginationAcrossInsertsAndRestart() async throws {
+        let root = try temporaryRoot()
+        let fixed = epoch
+        let archive = AppEventArchive(base: root, now: { fixed })
+        for i in 0..<250 { archive.append("entry \(i)") }
+        let first = try await archive.page(before: nil)
+        let prefix = "2023-11-14T22:13:20.000Z  entry "
+        XCTAssertEqual(first.lines, (150..<250).reversed().map { prefix + String($0) })
+        let cursor = try XCTUnwrap(first.next)
+        archive.append("newer")
+        let older = try await archive.page(before: cursor)
+        XCTAssertEqual(older.lines, (50..<150).reversed().map { prefix + String($0) })
+        let reopened = AppEventArchive(base: root, now: { fixed })
+        let last = try await reopened.page(before: older.next)
+        XCTAssertEqual(last.lines, (0..<50).reversed().map { prefix + String($0) })
+        XCTAssertNil(last.next)
+        reopened.append("after restart")
+        let fresh = try await reopened.page(before: nil)
+        XCTAssertTrue(fresh.lines[0].hasSuffix("after restart"))
+        XCTAssertTrue(fresh.lines[1].hasSuffix("newer"))
+    }
+
+    func testExpirationInsideChunkAndClearAreOrdered() async throws {
+        let root = try temporaryRoot()
+        let fixed = epoch
+        let archive = AppEventArchive(base: root, now: { fixed })
+        try await archive.clearAndWait()
+        archive.append("expired")
+        _ = try await archive.page(before: nil)
+        let later = AppEventArchive(base: root, now: { fixed.addingTimeInterval(1) })
+        later.append("fresh Журнал")
+        _ = try await later.page(before: nil)
+        let tomorrow = AppEventArchive(base: root, now: { fixed.addingTimeInterval(86_400) })
+        let page = try await tomorrow.page(before: nil)
+        XCTAssertEqual(page.lines.count, 1)
+        XCTAssertTrue(page.lines.first?.hasSuffix("fresh Журнал") == true)
+        tomorrow.append("clear this")
+        tomorrow.clear()
+        tomorrow.append("keep this")
+        let kept = try await tomorrow.page(before: nil)
+        XCTAssertEqual(kept.lines.count, 1)
+        XCTAssertTrue(kept.lines.first?.hasSuffix("keep this") == true)
+        try await tomorrow.clearAndWait()
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+        let empty = try await tomorrow.page(before: nil)
+        XCTAssertTrue(empty.lines.isEmpty)
+        XCTAssertNil(empty.next)
+    }
+
+    func testDiskBudgetAndRecoveryAfterPartialWrite() async throws {
+        let root = try temporaryRoot()
+        let fixed = epoch
+        let archive = AppEventArchive(base: root, now: { fixed })
+        let text = String(repeating: "э", count: 1_900)
+        for i in 0..<600 { archive.append("\(text) \(i)") }
+        let page = try await archive.page(before: nil)
+        XCTAssertTrue(page.lines.first?.hasSuffix(" 599") == true)
+        let fm = FileManager.default
+        let dir = root.appendingPathComponent("AppEvents", isDirectory: true)
+        let files = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])
+        let size = try files.reduce(0) { partial, url in
+            partial + (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+        }
+        XCTAssertGreaterThan(size, 1_500_000)
+        XCTAssertLessThanOrEqual(size, 2_000_000)
+        let last = try XCTUnwrap(files.max {
+            $0.lastPathComponent.compare($1.lastPathComponent, options: .numeric) == .orderedAscending
+        })
+        let handle = try FileHandle(forWritingTo: last)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("{\"line\":\"partial".utf8))
+        try handle.close()
+        let reopened = AppEventArchive(base: root, now: { fixed })
+        reopened.append("recovered")
+        var cursor: UInt64?
+        var order = [Int]()
+        repeat {
+            let portion = try await reopened.page(before: cursor)
+            if cursor == nil { XCTAssertTrue(portion.lines.first?.hasSuffix("recovered") == true) }
+            XCTAssertLessThanOrEqual(portion.lines.count, 100)
+            order += portion.lines.compactMap { $0.split(separator: " ").last.flatMap { Int($0) } }
+            cursor = portion.next
+        } while cursor != nil
+        XCTAssertGreaterThan(order.count, 300)
+        XCTAssertLessThan(order.count, 600)
+        XCTAssertEqual(order, Array((600-order.count..<600).reversed()))
+    }
+
+    func testFailedAppendIsReportedToExporter() async throws {
+        let root = try temporaryRoot()
+        let file = root.appendingPathComponent("not-a-directory")
+        try Data([1]).write(to: file)
+        let archive = AppEventArchive(base: file)
+        archive.append("unsaved")
+        do {
+            _ = try await archive.page(before: nil)
+            XCTFail("failed write must not appear as an empty successful export")
+        } catch { return }
     }
 }

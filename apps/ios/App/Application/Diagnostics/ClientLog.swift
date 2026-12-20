@@ -19,50 +19,80 @@ import Foundation
 
     @Published var memorySample: TunnelSample?
     @Published var appMemorySample: ProcessSample?
-    @Published var journal = UserDefaults.standard.stringArray(forKey: "vpn.events") ?? []
     @Published var coreLogVerbose = UserDefaults.standard.bool(forKey: "coreLogVerbose")
     @Published var ipcChannelName: String?
-    @Published var tunnelEvents = UserDefaults.standard.stringArray(forKey: "vpn.tunnelEvents") ?? []
-    @Published var lastDisconnect = UserDefaults.standard.data(forKey: "vpn.lastDisconnect").flatMap {
-        try? JSONDecoder().decode(TunnelDisconnect.self, from: $0)
+    var previousEvent: String?
+    var clearingRequest: Int?
+    var tunnelEvents = [String]()
+    var lastDisconnect: TunnelDisconnect?
+    var lastMemory: TunnelMemorySnapshot?
+
+    static var cutoff: Date {
+        let clear = UserDefaults.standard.object(forKey: "vpn.logCutoff") as? Date
+        return max(clear ?? .distantPast, Date().addingTimeInterval(-86_400))
     }
-    @Published var previousCrash = UserDefaults.standard.stringArray(forKey: "vpn.lastCrashEvents")
 
-    var hasCrashEvents: Bool { lastDisconnect != nil || previousCrash?.isEmpty == false }
+    init() {
+        // The old free-text previews have no reliable UTC timestamps.
+        // Migrate only the numeric, dated part of the old tunnel history.
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "vpn.events")
+        defaults.removeObject(forKey: "vpn.lastCrashEvents")
+        tunnelEvents = defaults.stringArray(forKey: "vpn.tunnelEvents") ?? []
+        lastDisconnect = defaults.data(forKey: "vpn.lastDisconnect").flatMap {
+            try? JSONDecoder().decode(TunnelDisconnect.self, from: $0)
+        }
+        lastMemory = defaults.data(forKey: "vpn.lastMemory").flatMap {
+            try? JSONDecoder().decode(TunnelMemorySnapshot.self, from: $0)
+        }
+        expireHistory(before: Self.cutoff)
+    }
 
-    var lastCrashEvents: [String] {
-        guard let lastDisconnect else { return previousCrash ?? [] }
-        let stamp = lastDisconnect.endedAt.formatted(date: .numeric, time: .standard)
-        return ["[\(stamp)]"] + lastDisconnect.lines + lastDisconnect.localCoreEvents
+    func expireHistory(before cutoff: Date) {
+        let defaults = UserDefaults.standard
+        if (lastMemory?.capturedAt ?? .distantPast) <= cutoff {
+            lastMemory = nil
+            defaults.removeObject(forKey: "vpn.lastMemory")
+        }
+        let stages = TunnelCheckpoint.reportable(tunnelEvents, after: cutoff)
+        if stages != tunnelEvents {
+            tunnelEvents = stages
+            defaults.set(stages, forKey: "vpn.tunnelEvents")
+        }
+        lastDisconnect = lastDisconnect?.retained(after: cutoff)
+        if let lastDisconnect, let data = try? JSONEncoder().encode(lastDisconnect) {
+            defaults.set(data, forKey: "vpn.lastDisconnect")
+        } else {
+            defaults.removeObject(forKey: "vpn.lastDisconnect")
+        }
     }
 }
 
 extension Client {
     func record(_ event: String) {
-        log.journal = Array((log.journal + [Date().formatted(date: .numeric, time: .standard) + "  " + event]).suffix(120))
-        UserDefaults.standard.set(log.journal, forKey: "vpn.events")
+        let safe = DiagnosticExport.event(event)
+        log.previousEvent = safe
+        AppEventArchive.shared.append(safe)
     }
 
-    private func storeTunnelEvents(_ events: [String], channel: String) {
+    private func storeTunnelEvents(_ events: [String]) {
         let defaults = UserDefaults.standard
-        let cutoff = defaults.object(forKey: "vpn.logCutoff") as? Date
-        let bounded = Array(events.suffix(281))
-        let trimmed = TunnelCheckpoint.afterClear(bounded, cutoff: cutoff)
-        if channel == "xpc", cutoff != nil, trimmed.count == bounded.count {
-            // Both the disk journal and the in-memory ring now contain only new entries.
-            defaults.removeObject(forKey: "vpn.pendingLogClear")
-            defaults.removeObject(forKey: "vpn.logCutoff")
-            defaults.removeObject(forKey: "vpn.coreLogsCleared")
-        }
-        if var incident = log.lastDisconnect, incident.recover(from: trimmed) {
+        let cutoff = ClientLog.cutoff
+        let stages = TunnelCheckpoint.reportable(events, after: cutoff)
+        if var incident = log.lastDisconnect, incident.recover(from: stages) {
             saveDisconnect(incident)
         }
         if measurements.diagnosticSession?.token == vpn.activeIPCToken {
-            measurements.diagnosticSession?.capture(trimmed, receivedAt: Date())
+            var live = stages
+            if let boundary = events.firstIndex(of: TunnelCheckpoint.coreBoundary) {
+                live.append(TunnelCheckpoint.coreBoundary)
+                live.append(contentsOf: events[(boundary + 1)...].suffix(90))
+            }
+            measurements.diagnosticSession?.capture(live, receivedAt: Date())
         }
-        guard trimmed != log.tunnelEvents else { return }
-        log.tunnelEvents = trimmed
-        defaults.set(trimmed, forKey: "vpn.tunnelEvents")
+        guard stages != log.tunnelEvents else { return }
+        log.tunnelEvents = stages
+        defaults.set(stages, forKey: "vpn.tunnelEvents")
     }
 
     func noteIPCChannel(_ channel: String) {
@@ -95,60 +125,70 @@ extension Client {
         guard defaults.bool(forKey: "vpn.pendingLogClear"), !defaults.bool(forKey: "vpn.coreLogsCleared") else { return false }
         // A fresh provider already cleared its volatile ring. Keep its startup events.
         if let cutoff = defaults.object(forKey: "vpn.logCutoff") as? Date,
-           let launch = measurements.diagnosticSession?.requestedAt, launch > cutoff {
+           let session = measurements.diagnosticSession,
+           let launch = session.requestedAt ?? session.connectedAt, launch > cutoff {
             return false
         }
         return true
     }
 
-    func refreshTunnelJournal(clear: Bool = false, retry: Bool = true) {
-        let shouldClear = clear || needsCoreLogClear
-        guard status == .connected else { return }
+    func refreshTunnelJournal() {
+        guard status == .connected, log.clearingRequest != measurements.journalRequest else { return }
         measurements.journalRequest += 1
         let request = measurements.journalRequest
-        let sessionID = measurements.diagnosticSession?.id
         Task { @MainActor [weak self] in
-            guard let self, self.measurements.journalRequest == request, self.measurements.diagnosticSession?.id == sessionID else { return }
-            let xpc = Data([shouldClear ? 3 : 2])
-            let path = shouldClear ? "/logs?clear=1" : "/logs"
-            let result = await self.queryTunnel(xpcPayload: xpc, httpPath: path)
-            guard self.measurements.journalRequest == request else { return }
-            if let (data, ch) = result,
-               let events = try? JSONDecoder().decode([String].self, from: data) {
-                self.noteIPCChannel(ch)
-                if shouldClear { UserDefaults.standard.set(true, forKey: "vpn.coreLogsCleared") }
-                self.storeTunnelEvents(events, channel: ch)
-                self.measurements.lastJournalSnapshot = Date()
-            } else if retry && self.status == .connected {
-                try? await Task.sleep(for: .milliseconds(450))
-                guard self.measurements.journalRequest == request, self.status == .connected else { return }
-                self.refreshTunnelJournal(clear: shouldClear, retry: false)
-            } else if self.status == .connected {
-                self.record("PacketTunnel · журнал не ответил (xpc/tun/loopback)")
-            }
+            _ = await self?.fetchTunnelJournal(request: request)
         }
+    }
+
+    private func fetchTunnelJournal(request: Int, retry: Bool = true) async -> Bool {
+        guard status == .connected, measurements.journalRequest == request else { return false }
+        let session = measurements.diagnosticSession?.id
+        let purged = await purgePendingHistory()
+        guard measurements.journalRequest == request, measurements.diagnosticSession?.id == session else { return false }
+        let shouldClear = needsCoreLogClear
+        let result = await queryTunnel(xpcPayload: Data([shouldClear ? 3 : 2]),
+                                       httpPath: shouldClear ? "/logs?clear=1" : "/logs")
+        guard measurements.journalRequest == request, measurements.diagnosticSession?.id == session else { return false }
+        if let (data, channel) = result, let events = try? JSONDecoder().decode([String].self, from: data) {
+            let defaults = UserDefaults.standard
+            if shouldClear { defaults.set(true, forKey: "vpn.coreLogsCleared") }
+            noteIPCChannel(channel)
+            storeTunnelEvents(events)
+            measurements.lastJournalSnapshot = Date()
+            // The archive and the volatile rings use different IPC commands.
+            // Acknowledging only one must not complete an outstanding clear.
+            if purged, defaults.bool(forKey: "vpn.pendingLogClear") {
+                defaults.removeObject(forKey: "vpn.pendingLogClear")
+                defaults.removeObject(forKey: "vpn.logCutoff")
+                defaults.removeObject(forKey: "vpn.coreLogsCleared")
+            }
+            return purged
+        }
+        if retry && status == .connected {
+            do { try await Task.sleep(for: .milliseconds(450)) } catch { return false }
+            guard measurements.diagnosticSession?.id == session else { return false }
+            return await fetchTunnelJournal(request: request, retry: false)
+        }
+        if status == .connected, !Task.isCancelled {
+            record("PacketTunnel · журнал не ответил (xpc/tun/loopback)")
+        }
+        return false
     }
 
     func snapshotTunnelJournal() async {
-        guard status == .connected, !needsCoreLogClear else { return }
-        let request = measurements.journalRequest
-        if let (data, ch) = await queryTunnel(xpcPayload: Data([2]), httpPath: "/logs"),
-           measurements.journalRequest == request,
-           let events = try? JSONDecoder().decode([String].self, from: data),
-           !events.isEmpty {
-            noteIPCChannel(ch)
-            storeTunnelEvents(events, channel: ch)
-        }
+        guard status == .connected, log.clearingRequest != measurements.journalRequest else { return }
+        _ = await fetchTunnelJournal(request: measurements.journalRequest, retry: false)
     }
 
-    func clearJournal() {
+    func clearJournal() async throws -> Bool {
         measurements.journalRequest += 1
         measurements.journalClearRevision += 1
         measurements.pollQueue.clearPending()
-        log.journal = []
-        measurements.lastJournalMemoryAt = .distantPast
-        measurements.lastJournalMemoryBytes = 0
-        measurements.lastJournalPeakBytes = 0
+        let request = measurements.journalRequest
+        log.clearingRequest = request
+        defer { if log.clearingRequest == request { log.clearingRequest = nil } }
+        log.previousEvent = nil
         measurements.memoryPoints.removeAll()
         requestIdleReading()
         measurements.combinedFootprint = CombinedFootprint()
@@ -159,15 +199,33 @@ extension Client {
         UserDefaults.standard.removeObject(forKey: "vpn.lastMemory")
         log.tunnelEvents = []
         log.lastDisconnect = nil
-        log.previousCrash = nil
-        UserDefaults.standard.removeObject(forKey: "vpn.events")
+        log.lastMemory = nil
         UserDefaults.standard.removeObject(forKey: "vpn.tunnelEvents")
-        UserDefaults.standard.removeObject(forKey: "vpn.lastCrashEvents")
         UserDefaults.standard.removeObject(forKey: "vpn.lastDisconnect")
         UserDefaults.standard.set(cutoff, forKey: "vpn.logCutoff")
         UserDefaults.standard.removeObject(forKey: "vpn.coreLogsCleared")
         UserDefaults.standard.set(true, forKey: "vpn.pendingLogClear")
-        if status == .connected { refreshTunnelJournal(clear: true) }
+        UserDefaults.standard.set(cutoff, forKey: "vpn.archiveClearBefore")
+        try await AppEventArchive.shared.clearAndWait()
+        return await fetchTunnelJournal(request: request)
+    }
+
+    // The extension owns its own container. Never start or restart a VPN
+    // to clear it. A delayed request only deletes pages before the cutoff.
+    func purgePendingHistory() async -> Bool {
+        let defaults = UserDefaults.standard
+        let key = "vpn.archiveClearBefore"
+        guard let date = defaults.object(forKey: key) as? Date else { return true }
+        guard status == .connected else { return false }
+        let ms = UInt64(max(0, date.timeIntervalSince1970 * 1000))
+        var payload = Data([8])
+        payload.append(contentsOf: String(ms).utf8)
+        guard let (data, _) = await queryTunnel(xpcPayload: payload, httpPath: "/history?clearTo=\(ms)"),
+              data == Data("ok".utf8) else { return false }
+        guard let pending = defaults.object(forKey: key) as? Date else { return true }
+        guard pending == date else { return false }
+        defaults.removeObject(forKey: key)
+        return true
     }
 
     func beginDiagnostics(requestedAt: Date? = nil) {
@@ -181,13 +239,9 @@ extension Client {
     }
 
     private func saveDisconnect(_ incident: TunnelDisconnect) {
-        log.lastDisconnect = incident
-        let defaults = UserDefaults.standard
-        defaults.set(try? JSONEncoder().encode(incident), forKey: "vpn.lastDisconnect")
-        if log.previousCrash != nil {
-            log.previousCrash = nil
-            defaults.removeObject(forKey: "vpn.lastCrashEvents")
-        }
+        guard let safe = incident.retained(after: ClientLog.cutoff) else { return }
+        log.lastDisconnect = safe
+        UserDefaults.standard.set(try? JSONEncoder().encode(safe), forKey: "vpn.lastDisconnect")
     }
 
     func finishDiagnostics(startError: Error? = nil) {

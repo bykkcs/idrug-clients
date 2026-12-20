@@ -503,3 +503,11 @@
 "Нет импортированных локаций" = "No imported locations";
 "Не выбрано" = "None selected";
 "Сообщение провайдера" = "Provider message";
+"Подготовка журнала…" = "Preparing log…";
+"Экспортировать и отправить" = "Export and Share";
+"Хранятся последние 24 часа, до 32 МБ. В файл входят технические события без адресов и содержимого запросов." = "Logs are kept for up to 24 hours or 32 MB. The file includes technical events without addresses or request contents.";
+"Без подключения доступен журнал приложения и последняя сводка. История туннеля доступна при работающем VPN." = "While disconnected, the app log and last summary are available. Tunnel history is available while the VPN is running.";
+"Журнал очищен." = "Log cleared.";
+"Журнал приложения очищен. История туннеля удалится при следующей связи с VPN." = "App log cleared. Tunnel history will be cleared when the VPN responds.";
+"Не удалось подготовить файл журнала." = "Couldn’t prepare the log file.";
+"Не удалось полностью очистить журнал." = "Couldn’t clear the entire log.";

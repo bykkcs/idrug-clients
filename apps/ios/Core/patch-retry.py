@@ -15,6 +15,12 @@ def replace_exact(path_str, before, after, expected=1):
 # Shared by the tunnel and the offline HTTP/2 pacing tests.
 Path("common/mobilebudget").mkdir(exist_ok=True)
 shutil.copyfile(Path(__file__).with_name("memory_budget.go"), "common/mobilebudget/budget.go")
+Path("mobile").mkdir(exist_ok=True)
+shutil.copyfile(Path(__file__).with_name("diagnostic_archive.go"), "mobile/diagnostic_archive.go")
+Path("common/mobileevents").mkdir(exist_ok=True)
+shutil.copyfile(Path(__file__).with_name("mobile_events.go"), "common/mobileevents/events.go")
+for source in ("proxy/dns/dns.go", "transport/internet/splithttp/client.go"):
+    replace_exact(source, 'import (\n', 'import (\n\t"github.com/xtls/xray-core/common/mobileevents"\n')
 
 # 1. Cancel dial backoff retries promptly on mobile path switches/shutdown (including direct freedom).
 shutil.copyfile(Path(__file__).with_name("mobile_retry.go"), "common/retry/mobile_retry.go")
@@ -843,8 +849,37 @@ replace_exact("transport/internet/splithttp/config.go", """func (c *Config) GetN
 \t\treturn 8
 \t}""")
 
-# Cancel stalled OpenStream HTTP/2 header requests when splitConn closes.
-replace_exact("transport/internet/splithttp/client.go", """\treq, err := http.NewRequestWithContext(c.requestContext(ctx), method, url, body)
+# A canceled OpenStream used to overwrite its named return values while the
+# HTTP goroutine still referenced them. GotConn may also run again on retry.
+split_client = "transport/internet/splithttp/client.go"
+replace_exact(split_client, "(wrc io.ReadCloser, remoteAddr, localAddr net.Addr, err error)",
+              "(io.ReadCloser, net.Addr, net.Addr, error)")
+replace_exact(split_client, """\tgotConn := done.New()
+\tctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+\t\tGotConn: func(connInfo httptrace.GotConnInfo) {
+\t\t\tremoteAddr = connInfo.Conn.RemoteAddr()
+\t\t\tlocalAddr = connInfo.Conn.LocalAddr()
+\t\t\tgotConn.Close()
+\t\t},
+\t})""", """\ttype result struct {
+\t\tremote, local net.Addr
+\t\terr error
+\t}
+\tready := make(chan result, 1)
+\tvar once sync.Once
+\tconnecting := mobileevents.Connect.Start()
+\treport := func(r result) { once.Do(func() {
+\t\tcode := 0
+\t\tif r.err == context.Canceled { code = -2 } else if r.err != nil { code = -1 }
+\t\tready <- r
+\t\tmobileevents.Connect.End(connecting, code)
+\t}) }
+\tctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+\t\tGotConn: func(info httptrace.GotConnInfo) {
+\t\t\treport(result{remote: info.Conn.RemoteAddr(), local: info.Conn.LocalAddr()})
+\t\t},
+\t})""")
+replace_exact(split_client, """\treq, err := http.NewRequestWithContext(c.requestContext(ctx), method, url, body)
 \tif err != nil {
 \t\terrors.LogInfoInner(ctx, err, "failed to create HTTP request for "+url)
 \t\treturn nil, nil, nil, err
@@ -854,21 +889,40 @@ replace_exact("transport/internet/splithttp/client.go", """\treq, err := http.Ne
 \twrc = &WaitReadCloser{wait: done.New()}""", """\tstreamCtx, streamCancel := context.WithCancel(c.requestContext(ctx))
 \treq, err := http.NewRequestWithContext(streamCtx, method, url, body)
 \tif err != nil {
+\t\treport(result{err: err})
 \t\tstreamCancel()
 \t\terrors.LogInfoInner(ctx, err, "failed to create HTTP request for "+url)
 \t\treturn nil, nil, nil, err
 \t}
 \tc.transportConfig.FillStreamRequest(req, sessionId, "")
 
-\twrc = &WaitReadCloser{wait: done.New(), cancel: streamCancel}""")
-replace_exact("transport/internet/splithttp/client.go", """\t<-gotConn.Wait()
+\twrc := &WaitReadCloser{wait: done.New(), cancel: streamCancel}""")
+replace_exact(split_client, """\tgo func() {
+\t\tresp, err := c.client.Do(req)""", """\tgo func() {
+\t\tresp, err := c.mobileResponse(req, mobileevents.Headers, uploadOnly)""")
+replace_exact(split_client, """if c.httpVersion != "1.1" {
+\t\tresp, err := c.client.Do(req)""", """if c.httpVersion != "1.1" {
+\t\tresp, err := c.mobileResponse(req, mobileevents.Post, false)""")
+replace_exact(split_client, """\t\tio.Copy(io.Discard, resp.Body)
+\t\tdefer resp.Body.Close()""", """\t\t_ = drainMobileReply(postCtx, resp)
+\t\tdefer resp.Body.Close()""")
+replace_exact(split_client, "if !uploadOnly { // stream-down is enough",
+              "if !uploadOnly && streamCtx.Err() == nil { // don't retire a sibling on local close")
+replace_exact(split_client, "gotConn.Close()", """if streamCtx.Err() != nil {
+\t\t\t\treport(result{err: streamCtx.Err()})
+\t\t\t} else {
+\t\t\t\treport(result{err: err})
+\t\t\t}""")
+replace_exact(split_client, "wrc.(*WaitReadCloser).Set(resp.Body)", "wrc.Set(resp.Body)")
+replace_exact(split_client, """\t<-gotConn.Wait()
 \treturn""", """\tselect {
-\tcase <-gotConn.Wait():
+\tcase r := <-ready:
+\t\tif r.err != nil { return nil, nil, nil, r.err }
+\t\tif ctx.Err() == nil { return wrc, r.remote, r.local, nil }
 \tcase <-ctx.Done():
-\t\twrc.Close()
-\t\treturn nil, nil, nil, ctx.Err()
 \t}
-\treturn""")
+\twrc.Close()
+\treturn nil, nil, nil, ctx.Err()""")
 replace_exact("transport/internet/splithttp/client.go", """type WaitReadCloser struct {
     wait *done.Instance
     mu sync.Mutex
@@ -899,6 +953,71 @@ replace_exact("transport/internet/splithttp/client.go", """    w.mu.Lock()
     if cancel != nil { cancel() }
     if rc != nil { return rc.Close() }
     return nil""")
+
+# A POST can be stuck waiting for headers or EOF long after its stream has
+# closed. Keep WroteRequest pacing, detached callers, and per-client leases.
+shutil.copyfile(Path(__file__).with_name("mobile_http.go"), "transport/internet/splithttp/mobile_http.go")
+split_dialer = "transport/internet/splithttp/dialer.go"
+# stream-up owns a second request in addition to the download. Retain its
+# cancel handle until the logical connection is fully closed.
+replace_exact("transport/internet/splithttp/connection.go", "type splitConn struct {",
+              "type splitConn struct {\n\tupload io.ReadCloser")
+replace_exact("transport/internet/splithttp/connection.go", "err := common.Close(c.writer)",
+              "err := common.Close(c.writer)\n\tcommon.Close(c.upload)")
+replace_exact(split_dialer, "_, _, _, err = httpClient.OpenStream(",
+              "conn.upload, _, _, err = httpClient.OpenStream(")
+replace_exact(split_dialer, "var closed atomic.Int32", """var closed atomic.Int32
+\tvar posts *mobilePostDrain""")
+replace_exact(split_dialer, """\t\t\tif xmuxClient != nil {
+\t\t\t\txmuxClient.DoneRunning()""", """\t\t\tif posts != nil {
+\t\t\t\tposts.finish(false)
+\t\t\t} else if xmuxClient != nil {
+\t\t\t\txmuxClient.DoneRunning()""")
+replace_exact(split_dialer, """\tgo func() {
+\t\tvar seq int64""", """\tposts = newMobilePostDrain(xmuxClient)
+\tgo func() {
+\t\tdefer posts.finish(true)
+\t\tctx := context.WithValue(ctx, mobilePostKey{}, posts)
+\t\tvar seq int64""")
+replace_exact(split_dialer, """\t\t\t\tif scMinPostsIntervalMs.From > 0 {
+\t\t\t\t\ttime.Sleep(time.Duration(scMinPostsIntervalMs.rand())*time.Millisecond - time.Since(lastWrite))
+\t\t\t\t}""", """\t\t\t\tvar delay time.Duration
+\t\t\t\tif scMinPostsIntervalMs.From > 0 {
+\t\t\t\t\tdelay = time.Duration(scMinPostsIntervalMs.rand())*time.Millisecond - time.Since(lastWrite)
+\t\t\t\t}
+\t\t\t\tif !posts.wait(delay) {
+\t\t\t\t\tbuf.ReleaseMulti(chunk)
+\t\t\t\t\tbuf.ReleaseMulti(remainder)
+\t\t\t\t\tuploadPipeReader.Interrupt()
+\t\t\t\t\treturn
+\t\t\t\t}""")
+replace_exact(split_dialer, """\t\t\t\t\t\terrors.LogInfoInner(ctx, err, "failed to send upload")""",
+              """\t\t\t\t\t\tif !posts.timedOut() { errors.LogInfoInner(ctx, err, "failed to send upload") }""")
+replace_exact(split_client, """\treq, err := http.NewRequestWithContext(c.requestContext(ctx), method, url, nil)
+\tif err != nil {
+\t\treturn err""", """\tpostCtx, finish := c.mobilePostContext(ctx)
+\tdefer finish()
+\treq, err := http.NewRequestWithContext(postCtx, method, url, nil)
+\tif err != nil {
+\t\tbuf.ReleaseMulti(payload)
+\t\treturn err""")
+replace_exact(split_client, """\t\t\tc.closed.Store(true)
+\t\t\treturn err""", """\t\t\tif postCtx.Err() == nil { c.closed.Store(true) }
+\t\t\treturn err""")
+# Raw H1 uploads used a GC-discardable sync.Pool of live sockets, never
+# counted pending replies, and fired WroteRequest before starting a dial.
+for dep in ("bytes", "fmt"):
+    replace_exact(split_client, f'\t"{dep}"\n', '')
+replace_exact(split_client, """\t// pool of net.Conn, created using dialUploadConn
+\tuploadRawPool  *sync.Pool""", "\th1Uploads mobileH1Uploads")
+replace_exact(split_dialer, "\t\tuploadRawPool:  &sync.Pool{},\n", "")
+h1_source = Path(split_client).read_text(encoding="utf-8")
+h1_start = h1_source.index("\t\t// stringify the entire HTTP/1.1 request")
+h1_last = "\t\tc.uploadRawPool.Put(uploadConn)"
+h1_end = h1_source.index(h1_last, h1_start) + len(h1_last)
+replace_exact(split_client, h1_source[h1_start:h1_end], "\t\treturn c.postMobileH1(req)")
+replace_exact(split_client, "\t\tc.client.CloseIdleConnections()",
+              "\t\tc.h1Uploads.close()\n\t\tc.client.CloseIdleConnections()")
 
 # The upload pipe accounts for payload bytes. Avoid retaining one full
 # Xray buffer for every short write while the HTTP client is backlogged.
@@ -1592,21 +1711,36 @@ replace_exact("proxy/dns/dns.go", """func (h *Handler) handleIPQuery(id uint16, 
 \tif ctx.Err() != nil {
 \t\treturn
 \t}
+\tlookupStarted := mobileevents.DNS.Start()
 \tvar ips []net.IP""")
 replace_exact("proxy/dns/dns.go", """\tif rCode == 0 && len(ips) == 0 && !go_errors.Is(err, dns.ErrEmptyResponse) {
 \t\terrors.LogInfoInner(context.Background(), err, "ip query")
 \t\treturn
 \t}
 
-\tb := buf.New()""", """\tif rCode == 0 && len(ips) == 0 && !go_errors.Is(err, dns.ErrEmptyResponse) {
+\tb := buf.New()""", """\tif ctx.Err() != nil {
+\t\tmobileevents.DNS.End(lookupStarted, -2)
+\t\treturn
+\t}
+\t// LookupIP has already exhausted its fallback policy. Don't leave
+\t// a live client waiting for a lost packet on a resolver failure.
+\tlookupFailed := err != nil && rCode == 0 && len(ips) == 0 && !go_errors.Is(err, dns.ErrEmptyResponse)
+\tif lookupFailed {
 \t\terrors.LogInfoInner(context.Background(), err, "ip query")
-\t\treturn
+\t\trCode = uint16(dnsmessage.RCodeServerFailure)
 \t}
-\tif ctx.Err() != nil {
-\t\treturn
-\t}
+\tmobileevents.DNS.End(lookupStarted, int(rCode))
 
 \tb := buf.New()""")
+replace_exact("proxy/dns/dns.go", """\t\tAuthoritative:      true,
+\t})
+\tbuilder.EnableCompression()
+\tcommon.Must(builder.StartQuestions())
+\tcommon.Must(builder.Question(""", """\t\tAuthoritative:      !lookupFailed,
+\t})
+\tbuilder.EnableCompression()
+\tcommon.Must(builder.StartQuestions())
+\tcommon.Must(builder.Question(""")
 replace_exact("proxy/dns/dns.go", """\tif err != nil {
 \t\terrors.LogInfoInner(context.Background(), err, "pack message")
 \t\tb.Release()

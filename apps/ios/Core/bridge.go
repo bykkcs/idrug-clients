@@ -106,6 +106,7 @@ func init() {
 //
 //export DrugMemorySample
 func DrugMemorySample(footprint C.uint64_t, active, holdGrowth, restrictFlows C.int) {
+	defer recordTrafficHistory(uint64(footprint), int(active))
 	reading := mobilebudget.Read()
 	current := debug.SetMemoryLimit(-1)
 	if target := reading.Target(uint64(footprint), current, holdGrowth != 0); target != current {
@@ -341,6 +342,12 @@ func DrugStop() {
 	}
 	mobilejson.ClearCompactGeo()
 	appendDiag("stopped")
+	if a := archive.Load(); a != nil {
+		select {
+		case a.queue <- archiveCommand{action: 'f'}:
+		default:
+		}
+	}
 	// Reclaim OS pages asynchronously so stopTunnel never stalls against iOS's teardown deadline.
 	gen := startGen.Load()
 	time.AfterFunc(120*time.Millisecond, func() {

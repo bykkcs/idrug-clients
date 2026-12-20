@@ -12,6 +12,10 @@ def replace_exact(path_str, before, after, expected=1):
     path.write_text(source.replace(before, after), encoding="utf-8")
 
 
+# Shared by the tunnel and the offline HTTP/2 pacing tests.
+Path("common/mobilebudget").mkdir(exist_ok=True)
+shutil.copyfile(Path(__file__).with_name("memory_budget.go"), "common/mobilebudget/budget.go")
+
 # 1. Cancel dial backoff retries promptly on mobile path switches/shutdown (including direct freedom).
 shutil.copyfile(Path(__file__).with_name("mobile_retry.go"), "common/retry/mobile_retry.go")
 for proto in ("vless", "vmess", "socks", "shadowsocks", "http", "trojan", "freedom"):
@@ -69,6 +73,19 @@ replace_once("handler.go", "\tsource := net.DestinationFromAddr(conn.RemoteAddr(
 """)
 
 # 4. Charge UDP buffers until consumed and enforce mobileMaxUDPFlows ceiling.
+# Local saturation drops that datagram only. Keep the error visible to the
+# DNS retirement check below, which requires an actually queued response.
+replace_once("udp_fullcone.go", "type udpConnectionHandler struct {",
+             "type udpConnectionHandler struct {\n\tmobilePort bool")
+replace_once("stack.go", "s.udp = newUdpConnectionHandler(s.handle, s.writeUDP)",
+             "s.udp = newUdpConnectionHandler(s.handle, s.writeUDP)\n\t\t_, s.udp.mobilePort = s.tun.(*PacketPort)")
+replace_once("udp_fullcone.go", "if err != nil {\n\t\t\tbuf.ReleaseMulti(mb[i:])",
+             "if err != nil && !c.handler.mobileDatagramLost(err) {\n\t\t\tbuf.ReleaseMulti(mb[i:])")
+replace_once("udp_fullcone.go", "err := c.handler.writePacket(p, c.dst, c.src)",
+             "err := c.handler.writePacket(p, c.dst, c.src)\n\tif c.handler.mobileDatagramLost(err) { return len(p), nil }")
+replace_once("udp_fullcone.go", "type packetQueue struct {",
+             "type packetQueue struct {\n\tfirst [1]*buf.Buffer")
+replace_once("udp_fullcone.go", "q.items = append(q.items, b)", "q.appendMobilePacket(b)")
 replace_once("udp_fullcone.go", "if q.closed || len(q.items) >= q.limit {",
              "if q.closed || len(q.items) >= q.limit || !reserveUDP(b.Cap(), len(q.items) == 0) {")
 replace_once("udp_fullcone.go", "b := q.items[0]", "b := q.items[0]\n\t\t\treleaseUDP(b.Cap())")
@@ -112,10 +129,19 @@ replace_once("udp_fullcone.go", "err := c.handler.writePacket(b.Bytes(), dst, c.
              "err := c.handler.writePacket(b.Bytes(), dst, c.src)\n\t\tif err == nil && dst.Port == 53 { c.retireAnsweredDNS(b.Bytes()) }")
 replace_once("udp_fullcone.go", "\treturn len(p), nil", "\tc.retireAnsweredDNS(p)\n\treturn len(p), nil")
 
-# 6. Bound lightweight TUN TCP window (local utun RTT < 1ms: 32 KiB supports 250+ Mbps/flow
-# while cutting per-connection buffered RAM 8x from 512 KiB -> 64 KiB bidirectional),
-# cap half-open SYN handshakes, and enforce mobileTCPCap() admission control.
-replace_once("tcp_lightweight.go", "\ttcpWindow = 256 << 10", "\ttcpWindow = 32 << 10")
+# 6. Retain the local 32 KiB window only on the provider port. Other
+# links can carry >64 KiB segments or open connections to remote systems.
+replace_once("stack.go", "if t, ok := options.Tun.(segmenter); ok && t.Segments() {",
+             """if _, mobile := options.Tun.(*PacketPort); mobile {
+		s.window = 32 << 10
+	}
+	if t, ok := options.Tun.(segmenter); ok && t.Segments() {""")
+# UDP replies use the same synchronous PacketPort copy as TCP.
+replace_once("stack.go", "return s.tun.WritePacket(header, payload)",
+             """if port, ok := s.tun.(*PacketPort); ok {
+		return port.WritePacket(header, payload)
+	}
+	return s.tun.WritePacket(slices.Clone(header), payload)""")
 replace_once("tcp_lightweight.go", "\ttcpHeld = 1024", "\ttcpHeld = 128")
 replace_once("tcp_lightweight.go", "\ttcpOpening = 65535", "\ttcpOpening = 64")
 replace_once("tcp_lightweight.go", "\ttcpGiveUpTicks    = 4 * tcpMinuteTicks", "\ttcpGiveUpTicks    = 450")
@@ -186,6 +212,52 @@ replace_once("tcp_lightweight.go", """\t\th.data.Release()
 \tif len(c.rcvHeld) == 0 {
 \t\tc.rcvHeld = nil
 \t}""")
+# Track only an unsent local head segment, independently from RTO backoff.
+# Fast recovery, path-MTU retransmission or an ACK may precede the timer.
+replace_once("tcp_lightweight.go", "\testablished bool", "\testablished bool\n\tlocalHeadDrop bool")
+replace_once("tcp_lightweight.go", "\t\tc.sndUna = s.ack\n\t\tc.dupAcks,",
+             "\t\tc.localHeadDrop = false\n\t\tc.sndUna = s.ack\n\t\tc.dupAcks,")
+replace_once("tcp_lightweight.go", "func (c *tcpConn) retransmit(seq, end uint32) {",
+             """func (c *tcpConn) retransmit(seq, end uint32) {
+	if seq == c.sndUna {
+		c.localHeadDrop = false
+	}""")
+# PacketPort copies the bytes before it returns. Keep the header and the list
+# of payload spans on the stack, even though generic TUNs may retain them.
+replace_once("tcp_lightweight.go", "func (c *tcpConn) write(h, payload []byte) {",
+             "func (c *tcpConn) write(h, payload []byte) error {")
+replace_once("tcp_lightweight.go", "\t_ = c.stack.tun.WritePacket(h, payload)\n}", """
+	if port, ok := c.stack.tun.(*PacketPort); ok {
+		return port.WritePacket(h, payload)
+	}
+	return c.stack.tun.WritePacket(slices.Clone(h), payload)
+}""")
+replace_once("tcp_lightweight.go", """		c.sending = true
+		c.mu.Unlock()
+		if s := c.stack.segmenter; s != nil {""", """		c.sending = true
+		mss, seq := c.mss, c.sndNxt-uint32(n)
+		c.mu.Unlock()
+		var writeErr error
+		if s := c.stack.segmenter; s != nil {""")
+replace_once("tcp_lightweight.go", """			_ = s.WriteSegment(h, p, c.mss)
+		} else {
+			c.write(h, p[0])
+		}
+		c.mu.Lock()
+		c.sending = false""", """			_ = s.WriteSegment(slices.Clone(h), slices.Clone(p), mss)
+		} else {
+			writeErr = c.write(h, p[0])
+		}
+		c.mu.Lock()
+		c.sending = false
+		// The first outstanding segment provably never entered the local
+		// FIFO. Recover at the next tick without sleeping under either lock.
+		// Do not accelerate genuine network loss or a retry already in flight.
+		if writeErr == io.ErrShortWrite && c.err == nil && c.sndUna == seq && c.retransmits == 0 {
+			if _, mobile := c.stack.tun.(*PacketPort); mobile {
+				c.localHeadDrop = true
+			}
+		}""")
 # Release grown rcvQueue/sacked backing arrays when drained, and stop 10 Hz tcpTick polling
 # during long retransmit backoffs or frozen background-app zero-window probes.
 replace_once("tcp_lightweight.go", """\ttimer *time.Timer
@@ -304,6 +376,9 @@ func (c *tcpConn) tick() {
 \tcase c.sndUna != c.sndNxt:
 \t\tc.stalled += step
 \t\ttarget := c.retransmitTicks
+		if c.localHeadDrop {
+			target = 1
+		}
 \t\tif c.established && c.retransmits > 0 {
 \t\t\topenLimit := max(tcpRetransmitTicksOpen, c.answerTicks()) << (c.lostTicks / tcpMinuteTicks)
 \t\t\tif openLimit < target {
@@ -321,7 +396,16 @@ func (c *tcpConn) tick() {
 \t\t\t\treturn
 \t\t\t}
 \t\t\tc.stalled = 0
-\t\t\tc.retransmitTicks = min(c.retransmitTicks*2, tcpRetransmitTicksMost)
+			if port, ok := c.stack.tun.(*PacketPort); ok {
+				port.recordTCPTimeout()
+			}
+			if c.localHeadDrop {
+				c.localHeadDrop = false
+				// Only the confirmed local loss gets one early retry.
+				c.retransmitTicks = c.answerTicks()
+			} else {
+				c.retransmitTicks = min(c.retransmitTicks*2, tcpRetransmitTicksMost)
+			}
 \t\t\tif !c.established {
 \t\t\t\tc.sendSyn()
 \t\t\t\tc.timedAt = time.Time{}
@@ -441,7 +525,7 @@ replace_exact("common/buf/io.go", """\ttimeout := make(chan struct{})
 \t\treturn nil, nil
 \t}""")
 
-# 9. Cap XHTTP HTTP/2 flow-control windows (32 KiB/stream, 256 KiB/conn, 16 KiB frame, 60s idle,
+# 9. Cap XHTTP HTTP/2 flow-control windows (64 KiB/stream, 256 KiB/conn, 16 KiB frame, 60s idle,
 # dead-socket Ping/WriteByte timeouts, bounded pool) + clamp XMUX fanout & bounded lifetime teardown.
 replace_exact("transport/internet/splithttp/dialer.go", """\t} else if httpVersion == "2" {
 \t\tif keepAlivePeriod == 0 {
@@ -480,7 +564,7 @@ replace_exact("transport/internet/splithttp/dialer.go", """\t} else if httpVersi
 \t\t\tHTTP2: &http.HTTP2Config{
 \t\t\t\tMaxReadFrameSize:              16 << 10,
 \t\t\t\tMaxReceiveBufferPerConnection: 256 << 10,
-\t\t\t\tMaxReceiveBufferPerStream:     32 << 10,
+\t\t\t\tMaxReceiveBufferPerStream:     64 << 10,
 \t\t\t\tMaxDecoderHeaderTableSize:     4096,
 \t\t\t\tMaxEncoderHeaderTableSize:     4096,
 \t\t\t\tSendPingTimeout:               pingInterval,
@@ -506,32 +590,54 @@ replace_exact("transport/internet/splithttp/dialer.go", """\t\t\t\tif _, ok := d
 \t\t\t}
 \t\t\tbuf.ReleaseMulti(remainder)
 \t\t}""")
-# Clamp XMUX on 50 MiB mobile so bursts reuse 1 HTTP/2 transport instead of multiplying REALITY+H2 pools.
-replace_exact("transport/internet/splithttp/mux.go", """func NewXmuxManager(xmuxConfig XmuxConfig, newConnFunc func() XmuxConn) *XmuxManager {
-\treturn &XmuxManager{
-\t\txmuxConfig:  xmuxConfig,
-\t\tconcurrency: xmuxConfig.GetNormalizedMaxConcurrency().rand(),
-\t\tconnections: xmuxConfig.GetNormalizedMaxConnections().rand(),
-\t\tnewConnFunc: newConnFunc,
-\t\txmuxClients: make([]*XmuxClient, 0),
-\t}
-}""", """func NewXmuxManager(xmuxConfig XmuxConfig, newConnFunc func() XmuxConn) *XmuxManager {
-\tconc := xmuxConfig.GetNormalizedMaxConcurrency().rand()
-\tif conc > 0 && conc < 64 {
-\t\tconc = 64
-\t}
-\tconns := xmuxConfig.GetNormalizedMaxConnections().rand()
-\tif conns > 1 {
-\t\tconns = 1
-\t}
-\treturn &XmuxManager{
-\t\txmuxConfig:  xmuxConfig,
-\t\tconcurrency: conc,
-\t\tconnections: conns,
-\t\tnewConnFunc: newConnFunc,
-\t\txmuxClients: make([]*XmuxClient, 0),
-\t}
-}""")
+# Do not copy protobuf MessageState on pool creation. Only the pinned
+# work copy is affected. Transfer the existing immutable config pointer and
+# keep the mobile limits on every transport that used the patched constructor.
+mux = "transport/internet/splithttp/mux.go"
+replace_exact(mux, "xmuxConfig  XmuxConfig", "xmuxConfig  *XmuxConfig")
+replace_exact(mux, "func NewXmuxManager(xmuxConfig XmuxConfig, newConnFunc func() XmuxConn) *XmuxManager {",
+              """func NewMobileXmuxManager(config *XmuxConfig, newConn func() XmuxConn) *XmuxManager {
+	m := NewXmuxManager(config, newConn)
+	if m.concurrency > 0 && m.concurrency < 64 { m.concurrency = 64 }
+	if m.connections > 1 { m.connections = 1 }
+	return m
+}
+
+func NewXmuxManager(xmuxConfig *XmuxConfig, newConnFunc func() XmuxConn) *XmuxManager {
+	if xmuxConfig == nil { xmuxConfig = &XmuxConfig{} }""")
+replace_exact("transport/internet/splithttp/dialer.go", """		var xmuxConfig XmuxConfig
+		if transportConfig.Xmux != nil {
+			xmuxConfig = *transportConfig.Xmux
+		}
+
+		xmuxManager = NewXmuxManager(xmuxConfig,""",
+              """		xmuxManager = NewMobileXmuxManager(transportConfig.Xmux,""")
+replace_exact("transport/internet/xdrive/client.go", """	var xmuxConfig splithttp.XmuxConfig
+	if config != nil {
+		xmuxConfig = *config
+	}
+	return &connPool{xmux: splithttp.NewXmuxManager(xmuxConfig,""",
+              """	return &connPool{xmux: splithttp.NewMobileXmuxManager(config,""")
+replace_exact("proxy/masque/client.go", "splithttp.NewXmuxManager(*xmuxConfig,",
+              "splithttp.NewMobileXmuxManager(xmuxConfig,")
+# Adapt upstream test callers to the pointer signature, preserving assertions.
+replace_exact("proxy/masque/client_test.go", "NewXmuxManager(splithttp.XmuxConfig{",
+              "NewXmuxManager(&splithttp.XmuxConfig{")
+replace_exact("transport/internet/splithttp/mux_test.go", "NewXmuxManager(xmuxConfig,",
+              "NewXmuxManager(&xmuxConfig,", expected=5)
+# Erase references beyond len, including the last client when only looking up
+# an existing pool. The common single eligible client needs no random choice.
+replace_exact(mux, '"math/big"', '"math/big"\n\t"slices"')
+replace_exact(mux, "append(m.xmuxClients[:i], m.xmuxClients[i+1:]...)",
+              "slices.Delete(m.xmuxClients, i, i+1)")
+replace_exact(mux, "xmuxClients := make([]*XmuxClient, 0)",
+              "var candidates [4]*XmuxClient\n\txmuxClients := candidates[:0]")
+replace_exact(mux, """	i, _ := rand.Int(rand.Reader, big.NewInt(int64(len(xmuxClients))))
+	xmuxClient := xmuxClients[i.Int64()]""", """	xmuxClient := xmuxClients[0]
+	if len(xmuxClients) > 1 {
+		i, _ := rand.Int(rand.Reader, big.NewInt(int64(len(xmuxClients))))
+		xmuxClient = xmuxClients[i.Int64()]
+	}""")
 # Reclaim only truly idle pools on pressure/sleep. Detaching a busy client
 # would leave its existing streams alive AND allocate a second pool on reuse.
 split_runtime = "transport/internet/splithttp/idrug_runtime.go"

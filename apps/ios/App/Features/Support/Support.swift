@@ -153,14 +153,9 @@ struct SupportChat: View {
     @ViewBuilder private var conversationHeader: some View {
         if hasActiveTicket {
             let topic = Self.topics.first { $0.id == category }
-            LabeledContent {
-                Text(topic?.title ?? "Другое")
-            } label: {
-                Label("Диалог открыт", systemImage: "bubble.left.and.bubble.right.fill")
-                    .foregroundStyle(Color.drugMint)
-            }
-            .labeledContentStyle(AdaptiveValueStyle())
-            .font(.subheadline)
+            IconValueRow(title: Text("Диалог открыт"), value: Text(topic?.title ?? "Другое"),
+                         symbol: "bubble.left.and.bubble.right.fill", color: .drugMint)
+                .font(.subheadline)
         } else if pending == .refresh && ticket == nil {
             Text("Загрузка чата…").foregroundStyle(.secondary)
         } else if !invalidSession {

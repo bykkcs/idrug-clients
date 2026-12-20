@@ -40,8 +40,8 @@ enum StatusTone {
 
 // MARK: - System-provided chrome and controls
 
-/// Keep related text on a common baseline, or give each part the full
-/// width of the row. Used for read-only values, never for a picker or toggle.
+/// For text-only rows. A List's icon column needs a finite width proposal;
+/// never measure a system Label with fixedSize() inside ViewThatFits.
 struct AdaptiveValueStyle: LabeledContentStyle {
     func makeBody(configuration: Configuration) -> some View {
         ViewThatFits(in: .horizontal) {
@@ -248,6 +248,43 @@ struct SettingsLabel: View {
         } icon: {
             SettingsBadge(symbol: symbol, color: color)
         }
+    }
+}
+
+/// Let the list lay out its icon and title under the actual row width.
+/// At accessibility sizes the detail gets its own line below the title.
+struct IconValueRow: View {
+    let title: Text
+    let value: Text
+    let symbol: String
+    let color: Color
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var badge: some View {
+        SettingsBadge(symbol: symbol, color: color)
+    }
+
+    var body: some View {
+        Group {
+            if typeSize.isAccessibilitySize {
+                Label {
+                    VStack(alignment: .leading, spacing: 4) {
+                        title.foregroundStyle(.primary)
+                        value.foregroundStyle(.secondary)
+                    }
+                } icon: { badge }
+            } else {
+                LabeledContent {
+                    value.foregroundStyle(.secondary)
+                } label: {
+                    Label { title.foregroundStyle(.primary) } icon: { badge }
+                }
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 }
 

@@ -22,6 +22,7 @@ enum TunnelIPC {
         let udp: Int?
         let dw: UInt64?
         let verbose: Bool
+        let perf: TunnelPerformance?
     }
 
     private struct RequestState {

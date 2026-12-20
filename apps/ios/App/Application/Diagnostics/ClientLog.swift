@@ -153,7 +153,8 @@ extension Client {
         requestIdleReading()
         measurements.combinedFootprint = CombinedFootprint()
         log.appMemorySample = nil
-        measurements.diagnosticSession?.clear()
+        let cutoff = Date()
+        measurements.diagnosticSession?.clear(at: cutoff)
         log.memorySample = nil
         UserDefaults.standard.removeObject(forKey: "vpn.lastMemory")
         log.tunnelEvents = []
@@ -163,7 +164,7 @@ extension Client {
         UserDefaults.standard.removeObject(forKey: "vpn.tunnelEvents")
         UserDefaults.standard.removeObject(forKey: "vpn.lastCrashEvents")
         UserDefaults.standard.removeObject(forKey: "vpn.lastDisconnect")
-        UserDefaults.standard.set(Date(), forKey: "vpn.logCutoff")
+        UserDefaults.standard.set(cutoff, forKey: "vpn.logCutoff")
         UserDefaults.standard.removeObject(forKey: "vpn.coreLogsCleared")
         UserDefaults.standard.set(true, forKey: "vpn.pendingLogClear")
         if status == .connected { refreshTunnelJournal(clear: true) }
@@ -174,7 +175,9 @@ extension Client {
         measurements.journalRequest += 1
         let saved = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         let attempt = (saved?["attempt"] as? NSNumber)?.intValue
-        measurements.diagnosticSession = TunnelDiagnosticSession(token: vpn.activeIPCToken, attempt: attempt, requestedAt: requestedAt)
+        let cutoff = UserDefaults.standard.object(forKey: "vpn.logCutoff") as? Date
+        measurements.diagnosticSession = TunnelDiagnosticSession(token: vpn.activeIPCToken, attempt: attempt,
+                                                                 requestedAt: requestedAt, logCutoff: cutoff)
     }
 
     private func saveDisconnect(_ incident: TunnelDisconnect) {

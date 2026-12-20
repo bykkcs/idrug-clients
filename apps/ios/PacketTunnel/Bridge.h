@@ -28,7 +28,7 @@ void DrugRecordMemoryBeat(int force);
 int DrugReadCoreStatsJSON(void *buf, int capBytes, uint64_t sent, uint64_t received);
 
 #include <mach/mach.h>
-void DrugMemoryPressure(int active);
+void DrugMemorySample(uint64_t footprint, int action, int holdGrowth, int restrictFlows);
 
 typedef struct {
     uint64_t current;

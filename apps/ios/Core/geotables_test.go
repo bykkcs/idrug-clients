@@ -19,6 +19,7 @@ import (
 func TestGeoTables(t *testing.T) {
 	t.Run("CompactGeoPackage", testCompactGeoPackage)
 	t.Run("CompactIPv6", testCompactIPv6)
+	t.Run("PlainRows", testPlainGeoRows)
 	ips, sites := new(g.GeoIPList), new(g.GeoSiteList)
 	for _, name := range []string{"RU-DIRECT", "RU-PROXY", "PRIVATE", "RU-COUNTRY"} {
 		block := &g.GeoIP{Code: name}
@@ -37,6 +38,9 @@ func TestGeoTables(t *testing.T) {
 		group.Domain[2].Type = g.Domain_Regex
 		group.Domain[3].Value = "a<>&\\\"\u2028\u2029тест"
 		group.Domain[3].Type = g.Domain_Substr
+		group.Domain[4].Value = "a<>&\\\"\u2028\u2029тест"
+		group.Domain[5].Attribute = []*g.Domain_Attribute{{Key: "extra"}}
+		group.Domain[6].Value = "UPPER-CASE_6.example"
 		sites.Entry = append(sites.Entry, group)
 	}
 	encode := func(m proto.Message) []byte {
@@ -61,6 +65,9 @@ func TestGeoTables(t *testing.T) {
 	}
 	if rules[3] != "keyword:"+sites.Entry[1].Domain[3].Value {
 		t.Fatal("domain string changed")
+	}
+	if rules[4] != "domain:"+sites.Entry[1].Domain[4].Value || rules[5] != "domain:s5.example" || rules[6] != "domain:UPPER-CASE_6.example" {
+		t.Fatal("escaped name, domain attribute or letter case changed")
 	}
 	if expected, err := json.Marshal(tables); err != nil || !bytes.Equal(raw, expected) {
 		t.Fatal("JSON order or escaping changed")
@@ -99,6 +106,55 @@ func TestGeoTables(t *testing.T) {
 	} {
 		if _, err := GeoTables(pair[0], pair[1]); err == nil {
 			t.Fatal("accepted invalid update")
+		}
+	}
+}
+
+func testPlainGeoRows(t *testing.T) {
+	encode := func(m proto.Message) []byte {
+		b, err := proto.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	for kind, want := range map[g.Domain_Type]string{g.Domain_Domain: "domain:", g.Domain_Full: "full:"} {
+		entry := &g.Domain{Type: kind, Value: "A-b_1.example"}
+		wire := encode(entry)
+		name, prefix, ok := plainGeoDomain(wire)
+		if !ok || string(name) != entry.Value || prefix != want {
+			t.Fatal("plain domain disagrees with protobuf")
+		}
+		for i := range wire {
+			if _, _, ok := plainGeoDomain(wire[:i]); ok {
+				t.Fatal("accepted truncated domain")
+			}
+		}
+		for _, bad := range [][]byte{
+			append(bytes.Clone(wire), wire...),
+			append(bytes.Clone(wire), 0x1a, 1, 0xff),
+			encode(&g.Domain{Type: kind, Value: "bad\nname"}),
+			encode(&g.Domain{Type: kind, Value: string(bytes.Repeat([]byte{'a'}, 4097))}),
+			{8, byte(kind), 18, 1, 0xff},
+		} {
+			if _, _, ok := plainGeoDomain(bad); ok {
+				t.Fatal("complex or invalid domain bypassed full decoder")
+			}
+		}
+	}
+	for _, entry := range []*g.CIDR{{Ip: []byte{10, 0, 0, 1}, Prefix: 32}, {Ip: net.ParseIP("2001:db8::1"), Prefix: 128}} {
+		wire := encode(entry)
+		ip, prefix, ok := plainGeoCIDR(wire)
+		if !ok || !bytes.Equal(ip, entry.Ip) || prefix != entry.Prefix {
+			t.Fatal("plain CIDR disagrees with protobuf")
+		}
+		for i := range wire {
+			if _, _, ok := plainGeoCIDR(wire[:i]); ok {
+				t.Fatal("accepted truncated CIDR")
+			}
+		}
+		if _, _, ok := plainGeoCIDR(append(bytes.Clone(wire), wire...)); ok {
+			t.Fatal("duplicate CIDR bypassed full decoder")
 		}
 	}
 }
@@ -232,6 +288,41 @@ func testCompactGeoPackage(t *testing.T) {
 	} {
 		if got := ips.MatchIP(net.ParseIP(addr)); got != want {
 			t.Errorf("IP %q matched=%t, want %t", addr, got, want)
+		}
+	}
+}
+
+// Synthetic data only. Include extraction and JSON generation, but keep
+// protobuf fixture construction and file IO outside the measured operation.
+func BenchmarkGeoTables(b *testing.B) {
+	var sites g.GeoSiteList
+	for _, name := range []string{"private", "ru-direct", "ru-proxy"} {
+		group := &g.GeoSite{Code: name}
+		for i := range 20000 {
+			group.Domain = append(group.Domain, &g.Domain{Type: g.Domain_Domain, Value: fmt.Sprintf("s%d.example", i)})
+		}
+		sites.Entry = append(sites.Entry, group)
+	}
+	var ips g.GeoIPList
+	for _, name := range []string{"private", "ru-country", "ru-direct", "ru-proxy"} {
+		group := &g.GeoIP{Code: name}
+		for i := range 7500 {
+			group.Cidr = append(group.Cidr, &g.CIDR{Ip: []byte{10, byte(i >> 8), byte(i), 0}, Prefix: 24})
+		}
+		ips.Entry = append(ips.Entry, group)
+	}
+	wireIP, err := proto.Marshal(&ips)
+	if err != nil {
+		b.Fatal(err)
+	}
+	wireSite, err := proto.Marshal(&sites)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := GeoTables(wireIP, wireSite); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

@@ -114,6 +114,13 @@ extension Client {
 
             self.traffic.record(sent: sent, received: received)
 
+            if detailed, let stats = decoded, let perf = stats.perf {
+                self.measurements.diagnosticSession?.performance.record(
+                    perf, at: Date(), physical: currentMem, heap: stats.heap,
+                    sent: sent, received: received, xpc: ch == "xpc"
+                )
+            }
+
             if currentMem > 0, detailed {
                 let now = Date()
                 self.measurements.lastLoggedMemory = now
@@ -129,7 +136,7 @@ extension Client {
                     extraGo = " · Go \(self.memoryText(stats.heap)) (goroutines=\(stats.goroutines)\(flows))"
                 }
                 let measured = "\(self.memoryText(currentMem)) · \(peakLabel) \(self.memoryText(peak))\(extraGo)"
-                let budget = peak >= 40_000_000 ? " · " + String(localized: "предел 40 МБ достигнут") : ""
+                let budget = peak >= 40_000_000 ? " · " + String(localized: "пик VPN достиг порога предупреждения 40 МБ") : ""
                 var sample = TunnelMemorySnapshot(
                     currentBytes: currentMem, peakBytes: peak, systemPeak: systemPeak > 0,
                     heapBytes: decoded?.heap, goroutines: decoded?.goroutines, tcp: decoded?.tcp, udp: decoded?.udp

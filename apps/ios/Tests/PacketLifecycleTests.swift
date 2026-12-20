@@ -285,6 +285,46 @@ final class PacketMemoryPolicyTests: XCTestCase {
         XCTAssertEqual(policy.evaluate(bytes: 33_000_000, at: 77), .emergency(report: false))
     }
 
+    func testThresholdDoesNotConsumeTheFirstSystemWarning() {
+        var policy = PacketMemoryPolicy()
+        XCTAssertEqual(policy.evaluate(bytes: 25_330_000, at: 0), .limit(report: true))
+        XCTAssertFalse(policy.holdingPressure(at: 0))
+        XCTAssertEqual(policy.evaluate(bytes: 25_330_000, at: 2, signal: .warning), .limit(report: false))
+        XCTAssertTrue(policy.holdingPressure(at: 4))
+        XCTAssertNil(policy.evaluate(bytes: 25_330_000, at: 8, signal: .warning))
+        XCTAssertTrue(policy.holdingPressure(at: 17))
+        XCTAssertFalse(policy.holdingPressure(at: 18))
+    }
+
+    func testStableWorkingSetCanRecoverFromEmergencyAboveTwentyMB() {
+        var policy = PacketMemoryPolicy()
+        XCTAssertEqual(policy.evaluate(bytes: 33_000_000, at: 0), .emergency(report: true))
+        XCTAssertEqual(policy.evaluate(bytes: 22_500_000, at: 10), .healthy(restoreBudget: false, heartbeat: true))
+        XCTAssertNil(policy.evaluate(bytes: 23_000_000, at: 20))
+        XCTAssertNil(policy.evaluate(bytes: 0, at: 21))
+        XCTAssertEqual(policy.evaluate(bytes: 22_500_000, at: 22), .healthy(restoreBudget: true, heartbeat: false))
+        XCTAssertFalse(policy.constrained)
+        XCTAssertEqual(policy.evaluate(bytes: 32_000_000, at: 23), .emergency(report: true))
+    }
+
+    func testStableRecoveryRestoresFlowsIndependentlyOfPressureReporting() {
+        var policy = PacketMemoryPolicy()
+        _ = policy.evaluate(bytes: 25_330_000, at: 0)
+        XCTAssertFalse(policy.restrictFlows)
+        _ = policy.evaluate(bytes: 33_000_000, at: 1)
+        XCTAssertTrue(policy.restrictFlows)
+        _ = policy.evaluate(bytes: 25_330_000, at: 3)
+        _ = policy.evaluate(bytes: 26_000_000, at: 30)
+        _ = policy.evaluate(bytes: 25_330_000, at: 32)
+        _ = policy.evaluate(bytes: 25_330_000, at: 61)
+        XCTAssertTrue(policy.restrictFlows)
+        _ = policy.evaluate(bytes: 25_330_000, at: 62)
+        XCTAssertFalse(policy.restrictFlows)
+        XCTAssertTrue(policy.constrained)
+        _ = policy.evaluate(bytes: 25_330_000, at: 63, signal: .warning)
+        XCTAssertTrue(policy.restrictFlows)
+    }
+
     func testLowPressureRequiresGrowthOrAPeriodicTrim() {
         var policy = PacketMemoryPolicy()
         XCTAssertEqual(policy.evaluate(bytes: 24_000_000, at: 0), .limit(report: true))

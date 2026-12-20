@@ -402,6 +402,15 @@ struct TunnelCheckpoint: Codable, Equatable {
         return try? Date.ISO8601FormatStyle(includingFractionalSeconds: stamp.contains(".")).parse(String(stamp))
     }
 
+    // Foundation can truncate 1.001 s to 1.000 after a Date round trip.
+    // Rebuild UTC from integer milliseconds without copying any journal text.
+    static func reportTime(_ date: Date) -> String {
+        let milliseconds = (date.timeIntervalSince1970 * 1000).rounded()
+        let seconds = floor(milliseconds / 1000)
+        let stamp = Date(timeIntervalSince1970: seconds).ISO8601Format()
+        return stamp.dropLast() + String(format: ".%03dZ", Int(milliseconds - seconds * 1000))
+    }
+
     /// HTTP clears the in-process rings but cannot remove the extension's on-disk journal.
     static func afterClear(_ lines: [String], cutoff: Date?) -> [String] {
         guard let cutoff else { return lines }
@@ -447,12 +456,21 @@ struct DiagnosticSummary {
         events = lines.count
         var peak: UInt64?
         var steps = [String]()
-        for line in lines {
-            if line == TunnelCheckpoint.coreBoundary { break }
+        // Inspect older peaks, but only allocate stage text and parse dates for the exported tail.
+        let boundary = lines.firstIndex(of: TunnelCheckpoint.coreBoundary) ?? lines.endIndex
+        for line in lines[..<boundary].reversed() {
             if let item = TunnelCheckpoint(line) {
-                steps.append(item.description)
                 if let value = item.peakBytes { peak = max(peak ?? 0, value) }
-            } else if let stage = Self.stopStages.first(where: { line.hasSuffix("  " + $0) }) {
+                guard steps.count < 12 else { continue }
+                // Only canonical UTC dates, never copy the journal's arbitrary prefix.
+                if (item.name == TunnelJournal.Stage.memoryPressure.rawValue ||
+                    item.name == TunnelJournal.Stage.memoryEmergency.rawValue),
+                   let date = TunnelCheckpoint.date(line) {
+                    steps.append("\(TunnelCheckpoint.reportTime(date)) \(item.description)")
+                } else {
+                    steps.append(item.description)
+                }
+            } else if steps.count < 12, let stage = Self.stopStages.first(where: { line.hasSuffix("  " + $0) }) {
                 steps.append(stage)
             } else if let range = line.range(of: " · peakBytes=", options: .backwards),
                       let value = UInt64(line[range.upperBound...]) {
@@ -460,7 +478,7 @@ struct DiagnosticSummary {
             }
         }
         peakBytes = peak
-        stages = Array(steps.suffix(12))
+        stages = Array(steps.reversed())
     }
 
     var description: String {
@@ -491,6 +509,87 @@ struct TunnelMemorySnapshot: Codable {
     }
 }
 
+/// Numeric portion of a detailed IPC response. The lightweight poll has no such fields.
+struct TunnelPerformance: Decodable, Sendable {
+    let managedBytes, limitBytes, liveBytes, allocBytes: UInt64
+    let gcCycles, gcCpuMs, trims, trimUs: UInt64
+    let inFull, outFull, shortDrop, tcpTimeouts: UInt64
+    var lastInMs, lastOutMs, lastShortMs, lastRtoMs, lastTrimMs: Int64?
+
+    func follows(_ previous: Self) -> Bool {
+        allocBytes >= previous.allocBytes && gcCycles >= previous.gcCycles && gcCpuMs >= previous.gcCpuMs &&
+        trims >= previous.trims && trimUs >= previous.trimUs &&
+        inFull >= previous.inFull && outFull >= previous.outFull &&
+        shortDrop >= previous.shortDrop && tcpTimeouts >= previous.tcpTimeouts
+    }
+}
+
+/// Retain only numeric readings, in memory, scoped to one diagnostic session.
+/// The clock is the host's receipt time. No samples are assumed between polls.
+struct TunnelPerformanceHistory {
+    private struct Reading {
+        let at: Date
+        let values: TunnelPerformance
+        let physical, heap, sent, received: UInt64
+        let xpc: Bool
+    }
+    private var readings = [Reading]()
+
+    // Unlike the receipt times these are event times in the provider. The
+    // most recent response includes losses that happened with the host asleep.
+    func latestEvents(start: Date?, cutoff: Date?) -> String? {
+        guard let latest = readings.last else { return nil }
+        let value = latest.values
+        let fields = [("inFull", value.lastInMs), ("outFull", value.lastOutMs),
+                      ("shortDrop", value.lastShortMs), ("tcpTimeout", value.lastRtoMs),
+                      ("trim", value.lastTrimMs)]
+        let stamps = fields.compactMap { name, raw -> String? in
+            guard let raw, raw > 0 else { return nil }
+            let date = Date(timeIntervalSince1970: Double(raw) / 1000)
+            guard date <= latest.at, date >= (start ?? .distantPast), date > (cutoff ?? .distantPast) else { return nil }
+            return "\(name)=\(TunnelCheckpoint.reportTime(date))"
+        }
+        return stamps.isEmpty ? nil : "PacketTunnel last events · UTC " + stamps.joined(separator: " ")
+    }
+
+    mutating func record(_ values: TunnelPerformance, at date: Date, physical: UInt64, heap: UInt64,
+                         sent: UInt64, received: UInt64, xpc: Bool) {
+        if let last = readings.last, date <= last.at || !values.follows(last.values) {
+            readings.removeAll(keepingCapacity: true)
+        }
+        if readings.count == 8 { readings.removeFirst() }
+        readings.append(Reading(at: date, values: values, physical: physical, heap: heap,
+                                sent: sent, received: received, xpc: xpc))
+    }
+
+    var lines: [String] {
+        guard !readings.isEmpty else { return [] }
+        var result = ["PacketTunnel samples · UTC received · first counters (GC/alloc process, others tunnel), then deltas"]
+        var previous: Reading?
+        for sample in readings {
+            let current = sample.values
+            let old = previous?.values
+            var line = "\(TunnelCheckpoint.reportTime(sample.at)) physBytes=\(sample.physical) heapBytes=\(sample.heap)"
+            line += " liveBytes=\(current.liveBytes) managedBytes=\(current.managedBytes) limitBytes=\(current.limitBytes)"
+            if let previous {
+                line += " deltaMs=\(Int((sample.at.timeIntervalSince(previous.at) * 1000).rounded()))"
+                // XPC and HTTP read different traffic counters. Never subtract across sources.
+                if previous.xpc == sample.xpc, sample.sent >= previous.sent, sample.received >= previous.received {
+                    line += " txBytes=\(sample.sent - previous.sent) rxBytes=\(sample.received - previous.received)"
+                }
+            }
+            line += " allocBytes=\(current.allocBytes - (old?.allocBytes ?? 0))"
+            line += " gcCycles=\(current.gcCycles - (old?.gcCycles ?? 0)) gcCpuMs=\(current.gcCpuMs - (old?.gcCpuMs ?? 0))"
+            line += " trims=\(current.trims - (old?.trims ?? 0)) trimUs=\(current.trimUs - (old?.trimUs ?? 0))"
+            line += " inFull=\(current.inFull - (old?.inFull ?? 0)) outFull=\(current.outFull - (old?.outFull ?? 0))"
+            line += " shortDrop=\(current.shortDrop - (old?.shortDrop ?? 0)) tcpTimeouts=\(current.tcpTimeouts - (old?.tcpTimeouts ?? 0))"
+            result.append(line)
+            previous = sample
+        }
+        return result
+    }
+}
+
 /// In-memory only. A provider configuration can be reused by On Demand, so the IPC token
 /// alone does not identify a launch. Do not copy the token into the saved incident.
 struct TunnelDiagnosticSession {
@@ -502,17 +601,30 @@ struct TunnelDiagnosticSession {
     var phase: TunnelDisconnect.Phase = .connecting
     var stopRequested = false
     var memory: TunnelMemorySnapshot?
+    var performance = TunnelPerformanceHistory()
+    private var logCutoff: Date?
     private(set) var checkpoints = [TunnelCheckpoint]()
     private(set) var coreEvents = [String]()
 
-    init(token: String, attempt: Int?, requestedAt: Date? = nil) {
+    init(token: String, attempt: Int?, requestedAt: Date? = nil, logCutoff: Date? = nil) {
         self.token = token
         self.attempt = attempt
         self.requestedAt = requestedAt
+        self.logCutoff = logCutoff
     }
 
-    mutating func clear() {
+    var performanceLines: [String] {
+        var lines = performance.lines
+        if let latest = performance.latestEvents(start: connectedAt ?? requestedAt, cutoff: logCutoff) {
+            lines.append(latest)
+        }
+        return lines
+    }
+
+    mutating func clear(at date: Date = Date()) {
         memory = nil
+        performance = TunnelPerformanceHistory()
+        logCutoff = date
         checkpoints = []
         coreEvents = []
     }

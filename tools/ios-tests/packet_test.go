@@ -62,9 +62,9 @@ import (
 )
 
 func TestMobilePacketSizes(t *testing.T) {
-	for _, n := range []int{1, 64, 256, 257, 1280, 1500, 1536, 1537, 65535} {
+	for _, n := range []int{1, 64, 96, 97, 256, 257, 1280, 1500, 1536, 1537, 65535} {
 		a, b := tun.AcquirePacket(n), tun.AcquirePacket(n)
-		if len(a) != n || len(b) != n || (n <= 256 && cap(a) > 256) || (n <= 1536 && cap(a) > 1536) {
+		if len(a) != n || len(b) != n || (n <= 96 && cap(a) > 96) || (n <= 256 && cap(a) > 256) || (n <= 1536 && cap(a) > 1536) {
 			t.Fatalf("packet %d: unexpected length or capacity %d/%d", n, len(a), cap(a))
 		}
 		a[n-1], b[n-1] = 1, 2
@@ -73,6 +73,41 @@ func TestMobilePacketSizes(t *testing.T) {
 		}
 		tun.ReleasePacket(a)
 		tun.ReleasePacket(b)
+	}
+}
+
+// Compare 64 IPv6 ACKs with steady reuse and after two GCs have aged
+// buffers out of sync.Pool. The latter includes GC time. Compare B/op.
+func BenchmarkMobilePacketBurst(b *testing.B) {
+	for _, cold := range []bool{false, true} {
+		b.Run(fmt.Sprintf("AfterTwoGC=%v", cold), func(b *testing.B) {
+			raw, err := tun.NewTun(nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			p := raw.(*tun.PacketPort)
+			defer p.Close()
+			var src [72]byte
+			var dst [32 * 72]byte
+			var sizes [32]uint16
+			b.ReportAllocs()
+			for b.Loop() {
+				if cold {
+					runtime.GC()
+					runtime.GC()
+				}
+				for range 64 {
+					if err := p.WritePacket(src[:], nil); err != nil {
+						b.Fatal(err)
+					}
+				}
+				for range 2 {
+					if n := p.ReadBatch(dst[:], sizes[:]); n != 32 {
+						b.Fatalf("expected 32 packets, got %d", n)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -139,6 +174,112 @@ func TestMobilePacketFull(t *testing.T) {
 	}
 }
 
+func TestMobilePacketReserve(t *testing.T) {
+	p := mobilePacketPort(t)
+	var frame [257]byte
+	for i := range 64 {
+		frame[0] = byte(i)
+		if err := p.WritePacket(frame[:40], frame[40:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The combined header and payload size decides admission.
+	if err := p.WritePacket(frame[:40], frame[40:]); err != io.ErrShortWrite {
+		t.Fatalf("257 bytes entered the reserve: %v", err)
+	}
+	for i := range 8 {
+		frame[0] = byte(i + 64)
+		if err := p.WritePacket(frame[:40], frame[40:256]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.WritePacket(nil, frame[:40]); err != io.ErrShortWrite {
+		t.Fatalf("accepted beyond the reserve: %v", err)
+	}
+	if in, out, short := p.QueueDrops(); in != 0 || out != 2 || short != 1 {
+		t.Fatalf("unexpected drops: %d / %d / %d", in, out, short)
+	}
+
+	var dst [32 * 257]byte
+	var sizes [32]uint16
+	for first := 0; first < 64; first += 32 {
+		if n := p.ReadBatch(dst[:], sizes[:]); n != 32 {
+			t.Fatalf("batch size %d", n)
+		}
+		for i, n := range sizes {
+			if n != 257 || dst[i*257] != byte(first+i) {
+				t.Fatalf("bulk order at %d", first+i)
+			}
+		}
+	}
+	// Make the first reserve packet pending, then admit another large
+	// packet. Single reads and batch reads must share this order.
+	if p.ReadBatch(dst[:255], sizes[:]) != 0 {
+		t.Fatal("expected a pending reserve packet")
+	}
+	frame[0] = 72
+	if err := p.WritePacket(nil, frame[:]); err != nil {
+		t.Fatal(err)
+	}
+	for i := 64; i <= 72; i++ {
+		b, err := p.ReadOutput(dst[:])
+		if err != nil || len(b) < 256 || b[0] != byte(i) {
+			t.Fatalf("output %d: size %d, err %v", i, len(b), err)
+		}
+	}
+}
+
+func TestMobilePacketConcurrentReserve(t *testing.T) {
+	p := mobilePacketPort(t)
+	var bulk [1200]byte
+	for range 64 {
+		if err := p.WritePacket(nil, bulk[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var writers sync.WaitGroup
+	for i := range 32 {
+		writers.Go(func() {
+			if err := p.WritePacket(nil, bulk[:]); err != io.ErrShortWrite {
+				t.Errorf("bulk entered reserve: %v", err)
+			}
+			if err := p.WritePacket(nil, []byte{byte(i)}); err != nil && err != io.ErrShortWrite {
+				t.Error(err)
+			}
+			p.QueueDrops()
+		})
+	}
+	writers.Wait()
+	if in, out, short := p.QueueDrops(); in != 0 || out != 56 || short != 24 {
+		t.Fatalf("unexpected drops: %d / %d / %d", in, out, short)
+	}
+	if err := p.Close(); err != nil || p.WritePacket(nil, bulk[:40]) != io.ErrClosedPipe {
+		t.Fatalf("close full queue: %v", err)
+	}
+	if _, out, short := p.QueueDrops(); out != 56 || short != 24 {
+		t.Fatal("closed writes counted as overflow")
+	}
+}
+
+func TestMobilePacketUplinkDrops(t *testing.T) {
+	p := mobilePacketPort(t)
+	for range 63 {
+		if err := p.FeedPacket([]byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, size, closed := p.FeedBatch([]byte{1, 2, 3, 4}, []uint16{2, 1, 1})
+	if n != 1 || size != 2 || closed {
+		t.Fatalf("partial feed: %d, %d, %t", n, size, closed)
+	}
+	if err := p.FeedPacket([]byte{1}); err != io.ErrShortWrite {
+		t.Fatalf("uplink exceeded 64 slots: %v", err)
+	}
+	if in, out, short := p.QueueDrops(); in != 3 || out != 0 || short != 0 {
+		t.Fatalf("unexpected drops: %d / %d / %d", in, out, short)
+	}
+}
+
 func TestMobilePacketClose(t *testing.T) {
 	for attempt := range 64 {
 		p := mobilePacketPort(t)
@@ -158,6 +299,7 @@ func TestMobilePacketClose(t *testing.T) {
 		workers.Go(func() { _, _ = p.ReadPacket(make([]byte, 2)) })
 		workers.Go(func() { _ = p.FeedPacket(src) })
 		workers.Go(func() { _ = p.WritePacket(nil, src) })
+		workers.Go(func() { p.QueueDrops() })
 		workers.Go(func() { _ = p.Close() })
 		done := make(chan struct{})
 		go func() { workers.Wait(); close(done) }()

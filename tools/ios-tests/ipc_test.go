@@ -8,7 +8,73 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xtls/xray-core/proxy/tun"
 )
+
+func TestMobilePerformanceStats(t *testing.T) {
+	oldCutoff := ipcLogCutoffMillis.Swap(0)
+	defer ipcLogCutoffMillis.Store(oldCutoff)
+	if coreStats().Perf != nil {
+		t.Fatal("inactive port must not claim packet counters")
+	}
+	raw, err := tun.NewTun(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	port := raw.(*tun.PacketPort)
+	for range 100 {
+		_ = port.FeedPacket([]byte{1})
+		_ = port.WritePacket(nil, []byte{2})
+	}
+	stats := coreStats()
+	perf := stats.Perf
+	if perf == nil || perf.ManagedBytes < stats.Heap || perf.LimitBytes == 0 || perf.AllocBytes == 0 {
+		t.Fatalf("missing runtime gauges: %+v", perf)
+	}
+	in, out, short := port.QueueDrops()
+	if in == 0 || out == 0 || short == 0 || perf.InFull != in || perf.OutFull != out ||
+		perf.ShortDrop != short || perf.TCPTimeouts != port.TCPTimeouts() {
+		t.Fatalf("missing queue counters: %+v", perf)
+	}
+	if perf.LastInMs <= 0 || perf.LastOutMs <= 0 || perf.LastShortMs <= 0 || perf.LastRtoMs != 0 {
+		t.Fatalf("unexpected loss times: %+v", perf)
+	}
+	markPerformanceLogCleared()
+	cleared := coreStats().Perf
+	if cleared == nil || cleared.LastInMs != 0 || cleared.LastOutMs != 0 || cleared.LastShortMs != 0 || cleared.OutFull != out {
+		t.Fatalf("clearing must remove event dates but preserve session counters: %+v", cleared)
+	}
+}
+
+func TestMobilePerformanceCutoff(t *testing.T) {
+	perf := ipcPerformance{LastInMs: 99, LastOutMs: 100, LastShortMs: 101, LastRtoMs: 100, LastTrimMs: 102}
+	perf.filterClearedEvents(100)
+	if perf != (ipcPerformance{LastShortMs: 101, LastTrimMs: 102}) {
+		t.Fatalf("invalid filtered times: %+v", perf)
+	}
+}
+
+func TestMobileDetailedStatsFitXPCBuffer(t *testing.T) {
+	const max = ^uint64(0)
+	const maxInt = int(^uint(0) >> 1)
+	const maxTime = 1<<63 - 1
+	stats := ipcStatsPayload{
+		Sent: max, Received: max, Mem: max, High: max, Peak: max, Heap: max, Inuse: max,
+		Goroutines: maxInt, TCP: maxInt, UDP: maxInt, DW: max,
+		Perf: &ipcPerformance{
+			ManagedBytes: max, LimitBytes: max, LiveBytes: max, AllocBytes: max, GCCycles: max, GCCPUMs: max, Trims: max,
+			TrimUs: max, InFull: max, OutFull: max, ShortDrop: max, TCPTimeouts: max,
+			LastInMs: maxTime, LastOutMs: maxTime, LastShortMs: maxTime, LastRtoMs: maxTime, LastTrimMs: maxTime,
+		},
+	}
+	body, err := json.Marshal(stats)
+	if err != nil || len(body) > 1024 {
+		t.Fatalf("detailed stats %d bytes, XPC buffer 1024: %v", len(body), err)
+	}
+	t.Logf("max stats %d bytes", len(body))
+}
 
 // Exercise the fallback independently of NetworkExtension and of the device VPN.
 func TestMobileDiagnostics(t *testing.T) {

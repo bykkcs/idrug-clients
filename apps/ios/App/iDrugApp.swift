@@ -34,14 +34,26 @@ struct LoginBrowser: UIViewControllerRepresentable {
 
     var body: some Scene {
         WindowGroup {
-            Root(client: client)
-                .preferredColorScheme(appearance == 0 ? nil : appearance == 1 ? .light : .dark)
-                .onOpenURL { url in
-                    if !client.googleCallback(url) {
-                        client.handleURL(url)
-                    }
-                }
+            #if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.environment["IOS_ROW_LAYOUT_FIXTURE"] == "1" {
+                RowLayoutFixture()
+            } else {
+                application
+            }
+            #else
+            application
+            #endif
         }
+    }
+
+    private var application: some View {
+        Root(client: client)
+            .preferredColorScheme(appearance == 0 ? nil : appearance == 1 ? .light : .dark)
+            .onOpenURL { url in
+                if !client.googleCallback(url) {
+                    client.handleURL(url)
+                }
+            }
     }
 }
 

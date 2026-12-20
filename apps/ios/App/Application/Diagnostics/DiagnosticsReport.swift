@@ -45,6 +45,9 @@ extension Client {
             lines.append("PacketTunnel (last available sample, any session) " + last.description)
         }
         if let ipcChannelName = log.ipcChannelName { lines.append("IPC=\(ipcChannelName)") }
+        if let session = measurements.diagnosticSession {
+            lines.append(contentsOf: session.performanceLines)
+        }
         lines.append("App (history)\n" + DiagnosticSummary(log.journal).description)
         lines.append("PacketTunnel (history)\n" + DiagnosticSummary(log.tunnelEvents).description)
         if let lastDisconnect = log.lastDisconnect {

@@ -2,6 +2,7 @@ package tun
 
 import (
 	"encoding/binary"
+	"io"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -137,13 +138,37 @@ func releaseUDP(capacity int32) {
 	mobileUDPBytes.Add(-int64(capacity) - 128)
 }
 
+// PacketPort counts a full FIFO and returns ErrShortWrite. Propagating it
+// through buf.Copy would tear down the association for one lost datagram.
+func (u *udpConnectionHandler) mobileDatagramLost(err error) bool {
+	return u.mobilePort && err == io.ErrShortWrite
+}
+
+// Called with q.mu held. Keep the first slot in the queue itself. A second
+// datagram moves both pointers to normal slice storage. Drop the old reference
+// immediately so a drained queue never pins a packet or its destination.
+func (q *packetQueue) appendMobilePacket(b *buf.Buffer) {
+	if len(q.items) == 0 {
+		q.items = q.first[:]
+		q.items[0] = b
+		return
+	}
+	if q.first[0] != nil {
+		q.items = []*buf.Buffer{q.first[0], b}
+		q.first[0] = nil
+		return
+	}
+	q.items = append(q.items, b)
+}
+
 func (q *packetQueue) discard() {
 	q.close()
 	q.mu.Lock()
 	pending := q.items
 	q.items = nil
 	q.mu.Unlock()
-	for _, b := range pending {
+	for i, b := range pending {
+		pending[i] = nil // The single pending slot may belong to q.first.
 		releaseUDP(b.Cap())
 		b.Release()
 	}

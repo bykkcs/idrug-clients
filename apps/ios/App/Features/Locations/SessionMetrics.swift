@@ -31,31 +31,48 @@ struct SessionMetrics: View {
     let start: Date
     @ObservedObject var traffic: SessionTraffic
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
 
-    @ViewBuilder private var values: some View {
-        Label {
-            Text(start, style: .timer).fixedSize(horizontal: false, vertical: true)
-        } icon: { Image(systemName: "clock") }
-        .accessibilityLabel("Время подключения")
-        .accessibilityValue(Text(start, style: .timer))
-        if let labels = traffic.labels {
-            Label(labels.sent, systemImage: "arrow.up")
-                .accessibilityLabel("Отправлено \(labels.sent)")
-            Label(labels.received, systemImage: "arrow.down")
-                .accessibilityLabel("Получено \(labels.received)")
-        }
-    }
+    private var stacked: Bool { typeSize >= .xxLarge }
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 14) { values }
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 4)
-            VStack(alignment: .leading, spacing: 8) { values }
-                .padding(.horizontal, 4)
+        // Give the live timer a share of the actual list width. Its ideal
+        // width is not a reliable measurement for a fixed-size Label.
+        let layout = stacked
+            ? AnyLayout(VStackLayout(spacing: 8))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
+        layout {
+            metric("clock", Text(start, style: .timer))
+                .accessibilityLabel("Время подключения")
+                .accessibilityValue(Text(start, style: .timer))
+                .accessibilityIdentifier("vpn.elapsed")
+            if let labels = traffic.labels {
+                metric("arrow.up", Text(verbatim: labels.sent))
+                    .accessibilityLabel("Отправлено \(labels.sent)")
+                    .accessibilityIdentifier("vpn.sent")
+                metric("arrow.down", Text(verbatim: labels.received))
+                    .accessibilityLabel("Получено \(labels.received)")
+                    .accessibilityIdentifier("vpn.received")
+            }
         }
         .font(.subheadline.monospacedDigit())
         .foregroundStyle(.secondary)
-        .numericTextTransition(reduceMotion: reduceMotion)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func metric(_ symbol: String, _ value: Text) -> some View {
+        let layout = stacked
+            ? AnyLayout(HStackLayout(spacing: 8))
+            : AnyLayout(VStackLayout(spacing: 4))
+        return layout {
+            Image(systemName: symbol)
+                .accessibilityHidden(true)
+            value
+                .multilineTextAlignment(stacked ? .leading : .center)
+                .fixedSize(horizontal: false, vertical: true)
+                .numericTextTransition(reduceMotion: reduceMotion)
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: stacked ? .leading : .center)
+        .accessibilityElement(children: .ignore)
     }
 }

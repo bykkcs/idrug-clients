@@ -77,18 +77,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let signal: PacketMemoryPolicy.Signal = systemPressure.contains(.critical) ? .critical
             : systemPressure.contains(.warning) ? .warning : .sample
         let now = ProcessInfo.processInfo.systemUptime
-        guard let action = memory.evaluate(bytes: DrugFootprint(), at: now, signal: signal) else { return }
+        let bytes = DrugFootprint()
+        let action = memory.evaluate(bytes: bytes, at: now, signal: signal)
+        let holdGrowth: Int32 = memory.holdingPressure(at: now) ? 1 : 0
+        let restrictFlows: Int32 = memory.restrictFlows ? 1 : 0
+        guard let action else {
+            DrugMemorySample(bytes, -1, holdGrowth, restrictFlows)
+            return
+        }
         switch action {
         case .emergency(let report):
             state.withLock { $0.releaseScratch() }
-            DrugMemoryPressure(2)
+            DrugMemorySample(bytes, 2, holdGrowth, restrictFlows)
             if report { trace(.memoryEmergency, code: signal == .critical ? 2 : 0) }
         case .limit(let report):
             state.withLock { $0.releaseScratch() }
-            DrugMemoryPressure(1)
+            DrugMemorySample(bytes, 1, holdGrowth, restrictFlows)
             if report { trace(.memoryPressure, code: signal == .warning ? 1 : 0) }
         case .healthy(let restore, let beat):
-            if restore { DrugMemoryPressure(0) }
+            DrugMemorySample(bytes, restore ? 0 : -1, holdGrowth, restrictFlows)
             if beat { DrugRecordMemoryBeat(0) }
         }
     }
@@ -485,7 +492,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private func shutdown(stopCore: Bool) {
         pressureSource?.cancel()
         pressureSource = nil
-        if memory.constrained { DrugMemoryPressure(0) }
         memory = PacketMemoryPolicy()
         pathMonitor?.cancel()
         pathMonitor = nil

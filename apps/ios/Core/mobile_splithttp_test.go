@@ -82,3 +82,32 @@ func TestMobileDialLateCompletion(t *testing.T) {
 		t.Fatal("late dial never released its reservation")
 	}
 }
+
+func TestMobileXMUXRotation(t *testing.T) {
+	config := &XmuxConfig{
+		MaxConnections: &RangeConfig{From: 4, To: 4},
+		MaxConcurrency: &RangeConfig{From: 2, To: 2},
+		CMaxReuseTimes: &RangeConfig{From: 2, To: 2},
+	}
+	pool := NewMobileXmuxManager(config, func() XmuxConn { return &mobileMuxConn{} })
+	if pool.connections != 1 || pool.concurrency != 64 || pool.xmuxConfig != config {
+		t.Fatal("wrong mobile settings or copied protobuf")
+	}
+	ctx := t.Context()
+	first := pool.GetXmuxClient(ctx)
+	first.AddRunning()
+	if pool.GetExistingXmuxClient(ctx) != first {
+		t.Fatal("lost reuse")
+	}
+	backing := pool.xmuxClients
+	if pool.GetExistingXmuxClient(ctx) != nil || backing[0] != nil || first.XmuxConn.IsClosed() {
+		t.Fatal("expired client retained or active connection closed")
+	}
+	first.DoneRunning()
+	if !first.XmuxConn.IsClosed() || pool.GetXmuxClient(ctx) == first {
+		t.Fatal("rotation failed")
+	}
+	if NewMobileXmuxManager(nil, func() XmuxConn { return &mobileMuxConn{} }).GetXmuxClient(ctx) == nil {
+		t.Fatal("missing default config")
+	}
+}

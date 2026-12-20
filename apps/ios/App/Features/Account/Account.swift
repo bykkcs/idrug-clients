@@ -100,16 +100,7 @@ extension Root {
 
     private var accessAndDevicesSection: some View {
         Section("Доступ и бонусы") {
-            Button {
-                showDevices = true
-            } label: {
-                LabeledContent {
-                    Text(client.accountDeviceSummary).monospacedDigit()
-                } label: {
-                    SettingsLabel(title: "Мои устройства", symbol: "laptopcomputer.and.iphone", color: .drugMint)
-                }
-                .labeledContentStyle(AdaptiveValueStyle())
-            }
+            AccountDeviceButton(summary: client.accountDeviceSummary) { showDevices = true }
 
             NavigationLink {
                 ReferralProgram()
@@ -190,5 +181,20 @@ extension Root {
 
     var deviceSheet: some View {
         DevicesSheetView(client: client)
+    }
+}
+
+struct AccountDeviceButton: View {
+    let summary: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            IconValueRow(title: Text("Мои устройства"), value: Text(verbatim: summary),
+                         symbol: "laptopcomputer.and.iphone", color: .drugMint)
+                .monospacedDigit()
+                .contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("profile.devices")
     }
 }

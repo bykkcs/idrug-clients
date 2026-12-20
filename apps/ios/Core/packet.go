@@ -5,17 +5,24 @@ import (
 	stdnet "net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	xnet "github.com/xtls/xray-core/common/net"
 )
 
-// Short ACK/DNS packets should not pin a full MTU buffer.
+// ACKs with IPv4/IPv6 + TCP timestamps fit in 96 bytes. Larger DNS
+// replies can still share the short-packet admission reserve.
 // Keep pool entries discardable under GC pressure.
 const (
+	ackCap   = 96
 	shortCap = 256
 	frameCap = 1536
+
+	packetQueueDepth = 64
+	shortReserve     = 8
 )
 
+var ackPool = sync.Pool{New: func() any { return new([ackCap]byte) }}
 var shortPool = sync.Pool{New: func() any { return new([shortCap]byte) }}
 var framePool = sync.Pool{New: func() any { return new([frameCap]byte) }}
 
@@ -60,6 +67,8 @@ func tryHandleMobileIPC(conn stdnet.Conn, src, dst xnet.Destination) bool {
 
 func AcquirePacket(n int) []byte {
 	switch {
+	case n <= ackCap:
+		return ackPool.Get().(*[ackCap]byte)[:n]
 	case n <= shortCap:
 		return shortPool.Get().(*[shortCap]byte)[:n]
 	case n <= frameCap:
@@ -71,6 +80,8 @@ func AcquirePacket(n int) []byte {
 
 func ReleasePacket(b []byte) {
 	switch cap(b) {
+	case ackCap:
+		ackPool.Put((*[ackCap]byte)(b[:ackCap]))
 	case shortCap:
 		shortPool.Put((*[shortCap]byte)(b[:shortCap]))
 	case frameCap:
@@ -84,6 +95,13 @@ type PacketPort struct {
 	outMu   sync.Mutex
 	closed  bool
 
+	inFull                     uint64 // inMu
+	outFull                    uint64 // outMu
+	shortDrop                  uint64 // outMu, subset of outFull
+	tcpTimeouts                atomic.Uint64
+	lastIn, lastOut, lastShort int64 // protected by the respective queue lock
+	lastRTO                    atomic.Int64
+
 	// Both bridge read APIs consume the same FIFO, including a partial batch.
 	readMu     sync.Mutex
 	pendingOut []byte
@@ -93,8 +111,8 @@ var Active atomic.Pointer[PacketPort]
 
 func NewTun(*Config) (Tun, error) {
 	p := &PacketPort{
-		in:  make(chan []byte, 64),
-		out: make(chan []byte, 64),
+		in:  make(chan []byte, packetQueueDepth),
+		out: make(chan []byte, packetQueueDepth+shortReserve),
 	}
 	if !Active.CompareAndSwap(nil, p) {
 		return nil, io.ErrClosedPipe
@@ -134,18 +152,63 @@ func (p *PacketPort) Close() error {
 	return nil
 }
 
+// QueueDrops counts rejected packets over this port's lifetime. Read each
+// direction separately so diagnostics never block both sides at once.
+func (p *PacketPort) QueueDrops() (inFull, outFull, shortDrop uint64) {
+	p.inMu.Lock()
+	inFull = p.inFull
+	p.inMu.Unlock()
+	p.outMu.Lock()
+	outFull, shortDrop = p.outFull, p.shortDrop
+	p.outMu.Unlock()
+	return
+}
+
+// The app may be suspended during a stall. Only the loss paths sample
+// wall time, never ordinary sends. Timestamps are Unix milliseconds.
+func (p *PacketPort) LastLossMillis() (in, out, short, rto int64) {
+	p.inMu.Lock()
+	in = p.lastIn
+	p.inMu.Unlock()
+	p.outMu.Lock()
+	out, short = p.lastOut, p.lastShort
+	p.outMu.Unlock()
+	return in, out, short, p.lastRTO.Load()
+}
+
+func (p *PacketPort) TCPTimeouts() uint64 { return p.tcpTimeouts.Load() }
+
+func (p *PacketPort) recordTCPTimeout() {
+	p.lastRTO.Store(time.Now().UnixMilli())
+	p.tcpTimeouts.Add(1)
+}
+
 func (p *PacketPort) enqueue(mu *sync.Mutex, q chan []byte, h, b []byte) error {
 	mu.Lock()
 	if p.closed {
 		mu.Unlock()
 		return io.ErrClosedPipe
 	}
-	// All producers for this direction hold mu, so this slot stays available through the send.
-	if len(q) == cap(q) {
+	// All producers for this direction hold mu through the send. Keep a
+	// single FIFO so short packets cannot overtake older segments. Only
+	// downlink has extra slots, bounded to 8 * 256 bytes of packet data.
+	size := len(h) + len(b)
+	if depth := len(q); depth == cap(q) || (depth >= packetQueueDepth && size > shortCap) {
+		if q == p.in {
+			p.inFull++
+			p.lastIn = time.Now().UnixMilli()
+		} else {
+			p.outFull++
+			p.lastOut = time.Now().UnixMilli()
+			if size <= shortCap {
+				p.shortDrop++
+				p.lastShort = p.lastOut
+			}
+		}
 		mu.Unlock()
 		return io.ErrShortWrite
 	}
-	v := AcquirePacket(len(h) + len(b))
+	v := AcquirePacket(size)
 	copy(v, h)
 	copy(v[len(h):], b)
 	q <- v
@@ -165,12 +228,15 @@ func (p *PacketPort) FeedBatch(src []byte, sizes []uint16) (accepted int, totalB
 		return 0, 0, true
 	}
 	off := 0
+	dropped := false
 	for _, sz := range sizes {
 		n := int(sz)
 		if n < 1 || off+n > len(src) {
 			break
 		}
 		if len(p.in) == cap(p.in) {
+			p.inFull++
+			dropped = true
 			off += n
 			continue
 		}
@@ -180,6 +246,9 @@ func (p *PacketPort) FeedBatch(src []byte, sizes []uint16) (accepted int, totalB
 		off += n
 		accepted++
 		totalBytes += uint64(n)
+	}
+	if dropped {
+		p.lastIn = time.Now().UnixMilli()
 	}
 	return accepted, totalBytes, false
 }

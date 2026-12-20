@@ -382,6 +382,85 @@ final class SupportResponseTests: XCTestCase {
 }
 
 final class DiagnosticSummaryTests: XCTestCase {
+    func testBackgroundEventTimesStayInCurrentSession() throws {
+        let epoch = Date(timeIntervalSince1970: 1_767_225_600)
+        var session = TunnelDiagnosticSession(token: "private-token", attempt: 9, requestedAt: epoch)
+        session.connectedAt = epoch.addingTimeInterval(1)
+        let payload = Data(#"""
+        {"managedBytes":15,"limitBytes":20,"liveBytes":5,"allocBytes":1000,"gcCycles":100,
+         "gcCpuMs":95,"trims":1,"trimUs":123,"inFull":2,"outFull":3,"shortDrop":1,"tcpTimeouts":1,
+         "lastInMs":1767225600000,"lastOutMs":1767225602001,"lastShortMs":1767225602000,
+         "lastRtoMs":1767225603000,"lastTrimMs":1767225607000}
+        """#.utf8)
+        let metrics = try JSONDecoder().decode(TunnelPerformance.self, from: payload)
+        let receipt = epoch.addingTimeInterval(5)
+        session.performance.record(metrics, at: receipt, physical: 25, heap: 10, sent: 5, received: 80, xpc: true)
+        XCTAssertEqual(session.performanceLines.last,
+                       "PacketTunnel last events · UTC outFull=2026-01-01T00:00:02.001Z shortDrop=2026-01-01T00:00:02.000Z tcpTimeout=2026-01-01T00:00:03.000Z")
+        let cutoff = epoch.addingTimeInterval(3)
+        session.clear(at: cutoff)
+        session.performance.record(metrics, at: receipt, physical: 25, heap: 10, sent: 5, received: 80, xpc: true)
+        XCTAssertEqual(session.performanceLines.count, 2)
+        var reopened = TunnelDiagnosticSession(token: "private-token", attempt: 9, logCutoff: cutoff)
+        reopened.performance.record(metrics, at: epoch.addingTimeInterval(8), physical: 25, heap: 10,
+                                    sent: 5, received: 80, xpc: true)
+        XCTAssertEqual(reopened.performanceLines.last, "PacketTunnel last events · UTC trim=2026-01-01T00:00:07.000Z")
+    }
+
+    func testPressureIncludesOnlyCanonicalTimeAndCounters() {
+        let summary = DiagnosticSummary([
+            "2026-01-02T03:04:05.125Z #45 memoryPressure 23001 KiB code=0 · private",
+            "private #45 memoryEmergency 31001 KiB code=2 · hidden",
+            TunnelCheckpoint.coreBoundary,
+            "2026-01-02T09:10:11Z #45 memoryPressure 99001 KiB code=1"
+        ])
+        XCTAssertEqual(summary.stages, [
+            "2026-01-02T03:04:05.125Z memoryPressure 23001 KiB code=0",
+            "memoryEmergency 31001 KiB code=2"
+        ])
+    }
+
+    func testPerformanceDeltasAndClear() throws {
+        let first = Data(#"{"managedBytes":15,"limitBytes":20,"liveBytes":5,"allocBytes":1000,"gcCycles":100,"gcCpuMs":95,"trims":1,"trimUs":123,"inFull":2,"outFull":3,"shortDrop":1,"tcpTimeouts":1,"private":"ignored"}"#.utf8)
+        let metrics = try JSONDecoder().decode(TunnelPerformance.self, from: first)
+        var session = TunnelDiagnosticSession(token: "private-token", attempt: 9)
+        let date = Date(timeIntervalSince1970: 1_767_225_600)
+        session.performance.record(metrics, at: date, physical: 25, heap: 10, sent: 5, received: 80, xpc: true)
+        let next = TunnelPerformance(managedBytes: 16, limitBytes: 17, liveBytes: 4, allocBytes: 1150, gcCycles: 108, gcCpuMs: 99,
+                                     trims: 2, trimUs: 150, inFull: 4, outFull: 7, shortDrop: 2, tcpTimeouts: 3)
+        session.performance.record(next, at: date.addingTimeInterval(60), physical: 26, heap: 9,
+                                   sent: 7, received: 100, xpc: true)
+        let lines = session.performance.lines
+        XCTAssertEqual(lines.count, 3)
+        XCTAssertTrue(lines[1].contains("gcCycles=100 gcCpuMs=95"))
+        XCTAssertTrue(lines[2].contains("managedBytes=16 limitBytes=17 deltaMs=60000 txBytes=2 rxBytes=20"))
+        XCTAssertTrue(lines[2].contains("allocBytes=150 gcCycles=8 gcCpuMs=4 trims=1 trimUs=27 inFull=2 outFull=4 shortDrop=1 tcpTimeouts=2"))
+        XCTAssertFalse(lines.joined().contains("private"))
+        session.performance.record(next, at: date.addingTimeInterval(61), physical: 26, heap: 9,
+                                   sent: 10, received: 101, xpc: false)
+        XCTAssertFalse(try XCTUnwrap(session.performance.lines.last).contains("rxBytes"))
+        session.clear()
+        XCTAssertTrue(session.performance.lines.isEmpty)
+    }
+
+    func testPerformanceHistoryBoundAndCounterReset() {
+        var history = TunnelPerformanceHistory()
+        func append(_ second: Int, drops: UInt64) {
+            let values = TunnelPerformance(managedBytes: 16, limitBytes: 17, liveBytes: 2, allocBytes: 50, gcCycles: 100, gcCpuMs: 99,
+                                           trims: 0, trimUs: 0, inFull: 0, outFull: drops, shortDrop: 0, tcpTimeouts: 0)
+            history.record(values, at: Date(timeIntervalSince1970: Double(second)), physical: 26, heap: 9,
+                           sent: 0, received: 0, xpc: true)
+        }
+        for i in 1...10 { append(i, drops: UInt64(i)) }
+        XCTAssertEqual(history.lines.count, 9)
+        XCTAssertTrue(history.lines[1].contains("outFull=3"))
+        append(11, drops: 0)
+        XCTAssertEqual(history.lines.count, 2)
+        append(10, drops: 4)
+        XCTAssertEqual(history.lines.count, 2)
+        XCTAssertFalse(history.lines[1].contains("deltaMs"))
+    }
+
     func testOnlyRecognizedMetricsLeaveJournal() {
         let lines = [
             "Test profile · 192.0.2.1 · peakBytes=12400000",
@@ -405,9 +484,11 @@ final class DiagnosticSummaryTests: XCTestCase {
 
     func testLimitsSummaryToRecentStages() {
         XCTAssertEqual(DiagnosticSummary([]).description, "events=0")
-        let summary = DiagnosticSummary((0..<20).map { "time #1 ready \($0) KiB" })
+        let older = ["time #1 ready 22 KiB · peakBytes=50000"]
+        let summary = DiagnosticSummary(older + (0..<20).map { "time #1 ready \($0) KiB" })
         XCTAssertEqual(summary.stages.count, 12)
         XCTAssertEqual(summary.stages.first, "ready 8 KiB")
+        XCTAssertEqual(summary.peakBytes, 50000)
     }
 }
 

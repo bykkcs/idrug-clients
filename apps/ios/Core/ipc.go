@@ -58,30 +58,68 @@ const (
 )
 
 var (
-	ipcSlots    = make(chan struct{}, 4)
-	ipcMu       sync.Mutex
-	ipcPort     atomic.Uint32
-	ipcToken    atomic.Pointer[string]
-	ipcListener net.Listener
-	ipcSent     atomic.Uint64
-	ipcRecv     atomic.Uint64
-	ipcHighMem  atomic.Uint64
-	ipcLastBeat atomic.Int64
+	ipcSlots           = make(chan struct{}, 4)
+	ipcMu              sync.Mutex
+	ipcPort            atomic.Uint32
+	ipcToken           atomic.Pointer[string]
+	ipcListener        net.Listener
+	ipcSent            atomic.Uint64
+	ipcRecv            atomic.Uint64
+	ipcHighMem         atomic.Uint64
+	ipcLastBeat        atomic.Int64
+	ipcLogCutoffMillis atomic.Int64
 )
 
 type ipcStatsPayload struct {
-	Sent       uint64 `json:"sent"`
-	Received   uint64 `json:"received"`
-	Mem        uint64 `json:"mem"`
-	High       uint64 `json:"high"`
-	Peak       uint64 `json:"peak"`
-	Heap       uint64 `json:"heap"`
-	Inuse      uint64 `json:"inuse"`
-	Goroutines int    `json:"goroutines"`
-	TCP        int    `json:"tcp"`
-	UDP        int    `json:"udp"`
-	DW         uint64 `json:"dw"`
-	Verbose    bool   `json:"verbose"`
+	Sent       uint64          `json:"sent"`
+	Received   uint64          `json:"received"`
+	Mem        uint64          `json:"mem"`
+	High       uint64          `json:"high"`
+	Peak       uint64          `json:"peak"`
+	Heap       uint64          `json:"heap"`
+	Inuse      uint64          `json:"inuse"`
+	Goroutines int             `json:"goroutines"`
+	TCP        int             `json:"tcp"`
+	UDP        int             `json:"udp"`
+	DW         uint64          `json:"dw"`
+	Verbose    bool            `json:"verbose"`
+	Perf       *ipcPerformance `json:"perf,omitempty"`
+}
+
+// Only detailed responses include these counters. GC metrics are cumulative
+// for the Go process; packet and trim counters belong to the running tunnel.
+type ipcPerformance struct {
+	ManagedBytes uint64 `json:"managedBytes"`
+	LimitBytes   uint64 `json:"limitBytes"`
+	LiveBytes    uint64 `json:"liveBytes"`
+	AllocBytes   uint64 `json:"allocBytes"`
+	GCCycles     uint64 `json:"gcCycles"`
+	GCCPUMs      uint64 `json:"gcCpuMs"`
+	Trims        uint64 `json:"trims"`
+	TrimUs       uint64 `json:"trimUs"`
+	InFull       uint64 `json:"inFull"`
+	OutFull      uint64 `json:"outFull"`
+	ShortDrop    uint64 `json:"shortDrop"`
+	TCPTimeouts  uint64 `json:"tcpTimeouts"`
+	LastInMs     int64  `json:"lastInMs,omitempty"`
+	LastOutMs    int64  `json:"lastOutMs,omitempty"`
+	LastShortMs  int64  `json:"lastShortMs,omitempty"`
+	LastRtoMs    int64  `json:"lastRtoMs,omitempty"`
+	LastTrimMs   int64  `json:"lastTrimMs,omitempty"`
+}
+
+// Keep the cutoff in the provider as well. The host can restart after a
+// successful log clear while this port and its cumulative counters survive.
+func markPerformanceLogCleared() {
+	ipcLogCutoffMillis.Store(time.Now().UnixMilli())
+}
+
+func (p *ipcPerformance) filterClearedEvents(cutoff int64) {
+	for _, field := range []*int64{&p.LastInMs, &p.LastOutMs, &p.LastShortMs, &p.LastRtoMs, &p.LastTrimMs} {
+		if *field <= cutoff {
+			*field = 0
+		}
+	}
 }
 
 func readProcessMemory() (current, high, peak uint64) {
@@ -109,17 +147,34 @@ func readProcessMemory() (current, high, peak uint64) {
 func resetIPCStats() {
 	ipcSent.Store(0)
 	ipcRecv.Store(0)
+	ipcLogCutoffMillis.Store(0)
 	ipcHighMem.Store(0)
 	ipcLastBeat.Store(time.Now().Unix())
 	readProcessMemory()
 }
 
 func readGoHeapMetrics() (heapAlloc, heapInuse uint64) {
-	samples := [2]metrics.Sample{
+	return readGoMetrics(nil)
+}
+
+// Sample gauges together. Avoid ReadMemStats and leave traffic-only IPC untouched.
+func readGoMetrics(perf *ipcPerformance) (heapAlloc, heapInuse uint64) {
+	samples := [...]metrics.Sample{
 		{Name: "/memory/classes/heap/objects:bytes"},
 		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+		{Name: "/gc/gomemlimit:bytes"},
+		{Name: "/gc/cycles/total:gc-cycles"},
+		{Name: "/gc/heap/live:bytes"},
+		{Name: "/gc/heap/allocs:bytes"},
+		{Name: "/cpu/classes/gc/total:cpu-seconds"},
 	}
-	metrics.Read(samples[:])
+	if perf == nil {
+		metrics.Read(samples[:2])
+	} else {
+		metrics.Read(samples[:])
+	}
 	if samples[0].Value.Kind() == metrics.KindUint64 {
 		heapAlloc = samples[0].Value.Uint64()
 	}
@@ -127,6 +182,23 @@ func readGoHeapMetrics() (heapAlloc, heapInuse uint64) {
 	if samples[1].Value.Kind() == metrics.KindUint64 {
 		heapInuse += samples[1].Value.Uint64()
 	}
+	if perf == nil || samples[8].Value.Kind() != metrics.KindFloat64 {
+		return heapAlloc, heapInuse
+	}
+	for _, sample := range samples[2:8] {
+		if sample.Value.Kind() != metrics.KindUint64 {
+			return heapAlloc, heapInuse
+		}
+	}
+	total, released := samples[2].Value.Uint64(), samples[3].Value.Uint64()
+	if total > released {
+		perf.ManagedBytes = total - released
+	}
+	perf.LimitBytes = samples[4].Value.Uint64()
+	perf.GCCycles = samples[5].Value.Uint64()
+	perf.LiveBytes = samples[6].Value.Uint64()
+	perf.AllocBytes = samples[7].Value.Uint64()
+	perf.GCCPUMs = uint64(samples[8].Value.Float64() * 1000)
 	return heapAlloc, heapInuse
 }
 
@@ -298,6 +370,7 @@ func serveIPCConn(conn net.Conn) {
 			for pair := range strings.SplitSeq(query, "&") {
 				switch pair {
 				case "clear=1":
+					markPerformanceLogCleared()
 					clearDiag()
 					clearTunnelEvents()
 					clearLastError()
@@ -374,9 +447,10 @@ func DrugRecordMemoryBeat(force C.int) {
 
 func coreStats() ipcStatsPayload {
 	cur, high, peak := readProcessMemory()
-	heapAlloc, heapInuse := readGoHeapMetrics()
+	var perf ipcPerformance
+	heapAlloc, heapInuse := readGoMetrics(&perf)
 	tcpN, udpN := tun.FlowCounts()
-	return ipcStatsPayload{
+	stats := ipcStatsPayload{
 		Sent:       ipcSent.Load(),
 		Received:   ipcRecv.Load(),
 		Mem:        cur,
@@ -390,6 +464,17 @@ func coreStats() ipcStatsPayload {
 		DW:         darkWakeCount.Load(),
 		Verbose:    isCoreVerbose(),
 	}
+	if port := tun.Active.Load(); port != nil && perf.ManagedBytes != 0 {
+		perf.InFull, perf.OutFull, perf.ShortDrop = port.QueueDrops()
+		perf.TCPTimeouts = port.TCPTimeouts()
+		perf.Trims = pressureTrimCount.Load()
+		perf.TrimUs = pressureTrimNanos.Load() / 1000
+		perf.LastInMs, perf.LastOutMs, perf.LastShortMs, perf.LastRtoMs = port.LastLossMillis()
+		perf.LastTrimMs = pressureLastTrimMillis.Load()
+		perf.filterClearedEvents(ipcLogCutoffMillis.Load())
+		stats.Perf = &perf
+	}
+	return stats
 }
 
 //export DrugReadCoreStatsJSON

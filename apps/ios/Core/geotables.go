@@ -49,6 +49,50 @@ type geoGroup interface {
 	GetCode() string
 }
 
+// Most rows in a GeoSite are just type (field 1) and value (field 2).
+// Borrow ordinary DNS names for the duration of WriteValue only. Anything
+// else, including attributes, duplicate fields and escapes, must still use
+// the protobuf decoder and JSON string encoder below.
+func plainGeoDomain(raw []byte) (name []byte, prefix string, ok bool) {
+	if len(raw) < 4 || raw[0] != 0x08 || raw[2] != 0x12 {
+		return nil, "", false
+	}
+	switch geodata.Domain_Type(raw[1]) {
+	case geodata.Domain_Domain:
+		prefix = "domain:"
+	case geodata.Domain_Full:
+		prefix = "full:"
+	default:
+		return nil, "", false
+	}
+	name, n := protowire.ConsumeBytes(raw[3:])
+	if n != len(raw)-3 || len(name) == 0 || len(name) > 4096 {
+		return nil, "", false
+	}
+	for _, c := range name {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_') {
+			return nil, "", false
+		}
+	}
+	return name, prefix, true
+}
+
+// Exact two-field CIDR encoding. Unusual encodings fall back to proto.Unmarshal.
+func plainGeoCIDR(raw []byte) (ip []byte, bits uint32, ok bool) {
+	if len(raw) == 0 || raw[0] != 0x0a {
+		return nil, 0, false
+	}
+	ip, n := protowire.ConsumeBytes(raw[1:])
+	if n < 0 || n+1 >= len(raw) || raw[n+1] != 0x10 {
+		return nil, 0, false
+	}
+	prefix, m := protowire.ConsumeVarint(raw[n+2:])
+	if m != len(raw)-n-2 || prefix > 128 {
+		return nil, 0, false
+	}
+	return ip, uint32(prefix), true
+}
+
 // Both GeoIPList and GeoSiteList have groups at field 1, each with rows
 // at field 2. Keep views of the selected groups until they can be emitted
 // in the same sorted key order used by json.Marshal.
@@ -114,6 +158,12 @@ func GeoTables(ipData, siteData []byte) ([]byte, error) {
 	enc := jsontext.NewEncoder(&buf, json.DefaultOptionsV1())
 	decode := proto.UnmarshalOptions{DiscardUnknown: true}
 	writeDomain := func(raw []byte) bool {
+		if name, prefix, ok := plainGeoDomain(raw); ok {
+			b := append(enc.AvailableBuffer(), '"')
+			b = append(b, prefix...)
+			b = append(b, name...)
+			return enc.WriteValue(append(b, '"')) == nil
+		}
 		if decode.Unmarshal(raw, &domain) != nil {
 			return false
 		}
@@ -141,15 +191,19 @@ func GeoTables(ipData, siteData []byte) ([]byte, error) {
 	}
 	address := [64]byte{'"'}
 	writeIP := func(raw []byte) bool {
-		if decode.Unmarshal(raw, &cidr) != nil {
-			return false
+		ip, prefix, plain := plainGeoCIDR(raw)
+		if !plain {
+			if decode.Unmarshal(raw, &cidr) != nil {
+				return false
+			}
+			ip, prefix = cidr.Ip, cidr.Prefix
 		}
-		a, ok := netip.AddrFromSlice(cidr.Ip)
-		if !ok || cidr.Prefix == 0 || cidr.Prefix > uint32(a.BitLen()) {
+		a, ok := netip.AddrFromSlice(ip)
+		if !ok || prefix == 0 || prefix > uint32(a.BitLen()) {
 			return false
 		}
 		// A netip prefix contains only JSON-safe ASCII. Reuse its text buffer.
-		b := netip.PrefixFrom(a, int(cidr.Prefix)).Masked().AppendTo(address[:1])
+		b := netip.PrefixFrom(a, int(prefix)).Masked().AppendTo(address[:1])
 		return enc.WriteValue(append(b, '"')) == nil
 	}
 	total := 0

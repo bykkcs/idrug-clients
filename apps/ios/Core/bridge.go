@@ -20,6 +20,7 @@ import (
 
 	appdns "github.com/xtls/xray-core/app/dns"
 	"github.com/xtls/xray-core/common/idrugpath"
+	"github.com/xtls/xray-core/common/mobilebudget"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/mobilejson"
 	"github.com/xtls/xray-core/proxy/tun"
@@ -70,20 +71,22 @@ var (
 	devSleeping  atomic.Bool
 	startGen     atomic.Uint64
 
-	sleepMu         sync.Mutex
-	sleepSeq        uint64
-	sleepTimer      *time.Timer
-	sleepStartedAt  time.Time
-	sleepWallUnix   int64
-	sleepGraceSec   int64
-	lastSleepRetire time.Time
-	lastEmergency   time.Time
-	darkWakeCount   atomic.Uint64
+	sleepMu                sync.Mutex
+	sleepSeq               uint64
+	sleepTimer             *time.Timer
+	sleepStartedAt         time.Time
+	sleepWallUnix          int64
+	sleepGraceSec          int64
+	lastSleepRetire        time.Time
+	lastEmergency          time.Time
+	darkWakeCount          atomic.Uint64
+	pressureTrimCount      atomic.Uint64
+	pressureTrimNanos      atomic.Uint64
+	pressureLastTrimMillis atomic.Int64
 )
 
 const (
-	normalGoBudget      = 10 << 20
-	pressureGoBudget    = 7 << 20
+	normalGoBudget      = mobilebudget.Initial
 	sleepGracePeriod    = 20 * time.Second
 	sleepRetireCooldown = 2 * time.Minute
 	emergencyCooldown   = 20 * time.Second
@@ -97,17 +100,31 @@ func init() {
 	debug.SetMemoryLimit(normalGoBudget)
 }
 
-//export DrugMemoryPressure
-func DrugMemoryPressure(active C.int) {
+// Called only by the serial provider control queue. Action -1 observes,
+// 0 restores admission, 1 handles a threshold, 2 handles an emergency.
+// A warning from the OS takes priority over an ordinary traffic sample.
+//
+//export DrugMemorySample
+func DrugMemorySample(footprint C.uint64_t, active, holdGrowth, restrictFlows C.int) {
+	reading := mobilebudget.Read()
+	current := debug.SetMemoryLimit(-1)
+	if target := reading.Target(uint64(footprint), current, holdGrowth != 0); target != current {
+		debug.SetMemoryLimit(target)
+	}
+	tun.SetMobilePressure(restrictFlows != 0)
 	if active == 0 {
-		tun.SetMobilePressure(false)
-		debug.SetMemoryLimit(normalGoBudget)
-		appendDiag("pressure off (budget=10MiB)")
+		appendDiag("pressure off")
 		return
 	}
-	// The Go target is soft and excludes Swift, packetFlow and Mach dirty pages.
-	tun.SetMobilePressure(true)
-	debug.SetMemoryLimit(pressureGoBudget)
+	if active < 1 {
+		return
+	}
+	// Mild internal threshold crossings do not justify evicting hot pools
+	// or a synchronous full GC if few free pages can actually be reclaimed.
+	if active == 1 && holdGrowth == 0 && reading.Free < 2*mobilebudget.MiB {
+		return
+	}
+	start := time.Now()
 	if active >= 2 {
 		sleepMu.Lock()
 		canRetire := time.Since(lastEmergency) >= emergencyCooldown
@@ -128,6 +145,9 @@ func DrugMemoryPressure(active C.int) {
 		}
 	}
 	debug.FreeOSMemory()
+	pressureTrimNanos.Add(uint64(time.Since(start)))
+	pressureLastTrimMillis.Store(time.Now().UnixMilli())
+	pressureTrimCount.Add(1)
 	// Throttle diagnostic heartbeat on repeated trims so diagRing isn't flooded.
 	if time.Now().Unix()-ipcLastBeat.Load() >= 30 {
 		recordMemoryHeartbeat(true)
@@ -153,6 +173,10 @@ func resetSleepState() {
 	devSleeping.Store(false)
 	sleepMu.Unlock()
 	darkWakeCount.Store(0)
+	pressureLastTrimMillis.Store(0)
+	pressureTrimCount.Store(0)
+	pressureTrimNanos.Store(0)
+	debug.SetMemoryLimit(normalGoBudget)
 	tun.SetMobilePressure(false)
 }
 
@@ -360,9 +384,8 @@ func DrugNetworkChanged(available C.int) {
 	}
 	// A real loss should return idle pages promptly. On reconnects and path
 	// switches let the normal Xray budget pace GC while pools are rebuilt.
-	// A negative argument reads the active limit without changing it.
 	lostPath := wasUp && !isUp
-	if !devSleeping.Load() && (!hasXray || lostPath || debug.SetMemoryLimit(-1) != normalGoBudget) {
+	if !devSleeping.Load() && (!hasXray || lostPath) {
 		debug.FreeOSMemory()
 	}
 }
@@ -628,6 +651,7 @@ func DrugRecentLogs(buf unsafe.Pointer, capBytes C.int) C.int {
 
 //export DrugClearLogs
 func DrugClearLogs() {
+	markPerformanceLogCleared()
 	clearDiag()
 	clearTunnelEvents()
 	clearLastError()

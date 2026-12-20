@@ -1,6 +1,52 @@
 import XCTest
 
 final class ClientTests: XCTestCase {
+    #if DEBUG && targetEnvironment(simulator)
+    @MainActor func testSessionAndProfileRowLayout() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment["IOS_ROW_LAYOUT_FIXTURE"] = "1"
+        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let elements = app.descendants(matching: .any)
+        let metrics = ["vpn.elapsed", "vpn.sent", "vpn.received"].map {
+            elements.matching(identifier: $0).firstMatch
+        }
+        let rows = ["profile.devices", "profile.linked.Telegram", "profile.linked.Google"].map {
+            elements.matching(identifier: $0).firstMatch
+        }
+        for item in metrics + rows {
+            XCTAssertTrue(item.waitForExistence(timeout: 10))
+            XCTAssertTrue(item.isHittable)
+        }
+        XCTAssertFalse((metrics[0].value as? String ?? "").isEmpty)
+        XCTAssertTrue(metrics[1].label.contains("4.0 KB"))
+        XCTAssertTrue(metrics[2].label.contains("10.0 MB"))
+        for metric in metrics {
+            XCTAssertGreaterThan(metric.frame.width, 48)
+            XCTAssertLessThan(metric.frame.height, 80)
+            XCTAssertEqual(metric.frame.midY, metrics[0].frame.midY, accuracy: 3)
+        }
+        for (index, row) in rows.enumerated() {
+            let spoken = row.label + " " + (row.value as? String ?? "")
+            XCTAssertTrue(spoken.contains(["My devices", "Telegram", "Google"][index]))
+            XCTAssertTrue(spoken.contains(index == 0 ? "4 of 5" : "Linked"))
+            XCTAssertLessThan(row.frame.height, 88, "Название не должно разбираться по одной букве на строку")
+        }
+        photo("SessionAndProfileRows")
+        if #available(iOS 17, *) {
+            try app.performAccessibilityAudit(for: [.textClipped])
+        }
+        app.buttons["fixture.type"].tap()
+        for (first, next) in zip(metrics, metrics.dropFirst()) {
+            XCTAssertLessThanOrEqual(first.frame.maxY, next.frame.minY)
+        }
+        photo("SessionAndProfileRowsLargeType")
+        if #available(iOS 17, *) {
+            try app.performAccessibilityAudit(for: [.textClipped])
+        }
+    }
+    #endif
+
     @MainActor func photo(_ name: String) {
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name

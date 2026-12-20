@@ -14,7 +14,7 @@ struct LinkedAccounts: View {
     var body: some View {
         Section("Связанные аккаунты") {
             if client.profile.links.telegram {
-                linkedService("Telegram")
+                LinkedServiceRow(name: "Telegram")
             } else if awaitingTelegram {
                 // Keep a manual check if opening Telegram produces no scene transition.
                 Button { checkTelegram() } label: {
@@ -36,7 +36,7 @@ struct LinkedAccounts: View {
                 }
             }
             if client.profile.links.google {
-                linkedService("Google")
+                LinkedServiceRow(name: "Google")
             } else {
                 Button { client.linkGoogle() } label: {
                     Label("Привязать Google", systemImage: "link")
@@ -52,25 +52,20 @@ struct LinkedAccounts: View {
         }
     }
 
-    private func linkedService(_ name: String) -> some View {
-        LabeledContent {
-            Text("Привязан")
-        } label: {
-            Label {
-                Text(verbatim: name)
-            } icon: {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(Color.drugLeaf)
-                    .accessibilityHidden(true)
-            }
-        }
-        .labeledContentStyle(AdaptiveValueStyle())
-    }
-
     private func checkTelegram() {
         guard readyToCheck, awaitingTelegram else { return }
         awaitingTelegram = false
         guard !client.profile.links.telegram, client.signedIn, let token = Vault.token else { return }
         client.run { try await client.refreshLinkedAccounts(token) }
+    }
+}
+
+struct LinkedServiceRow: View {
+    let name: String
+
+    var body: some View {
+        IconValueRow(title: Text(verbatim: name), value: Text("Привязан"),
+                     symbol: "checkmark.circle.fill", color: .drugLeaf)
+            .accessibilityIdentifier("profile.linked.\(name)")
     }
 }

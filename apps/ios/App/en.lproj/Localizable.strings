@@ -421,7 +421,7 @@
 "пик замеров" = "sample peak";
 "пик процесса" = "process peak";
 "превышен лимит правил" = "rule limit exceeded";
-"предел 40 МБ достигнут" = "40 MB limit reached";
+"пик VPN достиг порога предупреждения 40 МБ" = "VPN peak reached the 40 MB warning threshold";
 "Связанные аккаунты" = "Linked accounts";
 "Привязать Telegram" = "Link Telegram";
 "Привязать Google" = "Link Google";

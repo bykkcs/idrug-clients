@@ -443,6 +443,27 @@ final class DiagnosticSummaryTests: XCTestCase {
         XCTAssertTrue(session.performance.lines.isEmpty)
     }
 
+    func testGCPacingGaugesAndCounterDeltas() throws {
+        let payload = Data(#"{"managedBytes":15,"limitBytes":20,"liveBytes":5,"allocBytes":1000,"gcCycles":100,"gcCpuMs":95,"trims":1,"trimUs":123,"inFull":2,"outFull":3,"shortDrop":1,"tcpTimeouts":1,"goalBytes":10,"freeBytes":1,"gcForced":4,"gcAssistMs":9}"#.utf8)
+        var sample = try JSONDecoder().decode(TunnelPerformance.self, from: payload)
+        var history = TunnelPerformanceHistory()
+        func append(_ second: Double) {
+            history.record(sample, at: Date(timeIntervalSince1970: second), physical: 25, heap: 6,
+                           sent: 0, received: 0, xpc: true)
+        }
+        append(1)
+        sample.goalBytes = 12
+        sample.freeBytes = 0
+        sample.gcForced = 5
+        sample.gcAssistMs = 12
+        append(2)
+        XCTAssertTrue(history.lines[1].contains("goalBytes=10 freeBytes=1 gcForced=4 gcAssistMs=9"))
+        XCTAssertTrue(history.lines[2].contains("goalBytes=12 freeBytes=0 gcForced=1 gcAssistMs=3"))
+        sample.gcAssistMs = 1
+        append(3)
+        XCTAssertFalse(history.lines[3].contains("gcAssistMs="))
+    }
+
     func testPerformanceHistoryBoundAndCounterReset() {
         var history = TunnelPerformanceHistory()
         func append(_ second: Int, drops: UInt64) {

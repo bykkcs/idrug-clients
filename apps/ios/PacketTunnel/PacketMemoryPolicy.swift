@@ -14,11 +14,11 @@ struct PacketMemoryPolicy: Sendable {
     private var emergencyReported = false
     private var lastAction = -Double.infinity
     private var lastForced = -Double.infinity
-    private var lastPressure = -Double.infinity
+    private var lastSystemPressure = -Double.infinity
 
     // A warning can arrive just after a soft crossing that reclaimed nothing.
     // Keep its cooldown separate, and do not grow the Go limit on the next poll.
-    func holdingPressure(at now: Double) -> Bool { now - lastPressure < 10 }
+    func holdingPressure(at now: Double) -> Bool { now - lastSystemPressure < 10 }
 
     private var lastEmergency = -Double.infinity
     private var previousBytes: UInt64 = 0
@@ -27,8 +27,11 @@ struct PacketMemoryPolicy: Sendable {
     mutating func evaluate(bytes: UInt64, at now: Double, signal: Signal = .sample) -> Action? {
         // Do not keep admission halved indefinitely if the steady working
         // set after a burst is above the ordinary 24 MB observation threshold.
+        // Go independently blocks growth at 32 MB. Once a local spike
+        // recedes, re-evaluate the live set on the next traffic sample.
+        // Only a real OS warning needs a further ten-second hold.
+        if signal != .sample { lastSystemPressure = now }
         if signal != .sample || bytes >= 32_000_000 {
-            lastPressure = now
             restrictFlows = true
             recoverySince = nil
         } else if restrictFlows {

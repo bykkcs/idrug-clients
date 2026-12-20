@@ -248,6 +248,19 @@ final class PacketLifecycleTests: XCTestCase {
 }
 
 final class PacketMemoryPolicyTests: XCTestCase {
+    func testLocalSpikeDoesNotFreezeGCAllowanceAfterRecovery() {
+        var policy = PacketMemoryPolicy()
+        XCTAssertEqual(policy.evaluate(bytes: 32_473_088, at: 0), .emergency(report: true))
+        XCTAssertNil(policy.evaluate(bytes: 30_851_856, at: 2))
+        XCTAssertFalse(policy.holdingPressure(at: 2))
+        XCTAssertTrue(policy.restrictFlows)
+        // A system warning must take effect even if cleanup is rate-limited.
+        XCTAssertNil(policy.evaluate(bytes: 30_851_856, at: 3, signal: .warning))
+        _ = policy.evaluate(bytes: 32_500_000, at: 6)
+        XCTAssertTrue(policy.holdingPressure(at: 12.9))
+        XCTAssertFalse(policy.holdingPressure(at: 13))
+    }
+
     func testRecoveryRearmsEmergencyEvenDuringThePreviousCooldown() {
         var policy = PacketMemoryPolicy()
         XCTAssertEqual(policy.evaluate(bytes: 32_000_000, at: 0), .emergency(report: true))

@@ -31,9 +31,13 @@ bash -eu -o pipefail "$tmp/prepare.sh" > "$tmp/patch.log" || { tail -20 "$tmp/pa
 sed -i 's/^func NewTun(/func newLinuxTun(/' proxy/tun/tun_linux.go
 cp "$suite/tun/"*_test.go proxy/tun/
 cp "$suite/splithttp/"*_test.go transport/internet/splithttp/
-go test -timeout 90s -count="${REPEATS:-1}" -v -run '^TestAudit(H2|ShortResponse|LocalRecovery)$' \
+go test -timeout 90s -count="${REPEATS:-1}" -v -run '^Test(Audit(H2|ShortResponse|LocalRecovery|TCPRetention|TCPReplay)|MobileUpload.*)$' \
    ./proxy/tun ./transport/internet/splithttp
 go test -c -o "$tmp/h2" ./transport/internet/splithttp
+if [[ -n ${AUDIT_REPLAY:-} ]]; then
+    "$tmp/h2" -test.v -test.run '^TestAuditGCReplay$' -test.timeout 90s
+    exit 0
+fi
 for ((trial=1; trial<=${TRIALS:-1}; trial++)); do
     if ((trial % 2)); then limits=(7 10 18 24 adaptive); else limits=(adaptive 24 18 10 7); fi
     for limit in "${limits[@]}"; do

@@ -515,6 +515,8 @@ struct TunnelPerformance: Decodable, Sendable {
     let gcCycles, gcCpuMs, trims, trimUs: UInt64
     let inFull, outFull, shortDrop, tcpTimeouts: UInt64
     var lastInMs, lastOutMs, lastShortMs, lastRtoMs, lastTrimMs: Int64?
+    // Older extensions omit these fields. A zero is a valid observation.
+    var goalBytes, freeBytes, gcForced, gcAssistMs: UInt64?
 
     func follows(_ previous: Self) -> Bool {
         allocBytes >= previous.allocBytes && gcCycles >= previous.gcCycles && gcCpuMs >= previous.gcCpuMs &&
@@ -583,6 +585,18 @@ struct TunnelPerformanceHistory {
             line += " trims=\(current.trims - (old?.trims ?? 0)) trimUs=\(current.trimUs - (old?.trimUs ?? 0))"
             line += " inFull=\(current.inFull - (old?.inFull ?? 0)) outFull=\(current.outFull - (old?.outFull ?? 0))"
             line += " shortDrop=\(current.shortDrop - (old?.shortDrop ?? 0)) tcpTimeouts=\(current.tcpTimeouts - (old?.tcpTimeouts ?? 0))"
+            if let goal = current.goalBytes, let free = current.freeBytes {
+                line += " goalBytes=\(goal) freeBytes=\(free)"
+            }
+            if let forced = current.gcForced, let assist = current.gcAssistMs {
+                if let old {
+                    if let before = old.gcForced, let cpu = old.gcAssistMs, forced >= before, assist >= cpu {
+                        line += " gcForced=\(forced - before) gcAssistMs=\(assist - cpu)"
+                    }
+                } else {
+                    line += " gcForced=\(forced) gcAssistMs=\(assist)"
+                }
+            }
             result.append(line)
             previous = sample
         }

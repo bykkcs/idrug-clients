@@ -95,6 +95,10 @@ type ipcPerformance struct {
 	AllocBytes   uint64 `json:"allocBytes"`
 	GCCycles     uint64 `json:"gcCycles"`
 	GCCPUMs      uint64 `json:"gcCpuMs"`
+	GoalBytes    uint64 `json:"goalBytes"`
+	FreeBytes    uint64 `json:"freeBytes"`
+	GCForced     uint64 `json:"gcForced"`
+	GCAssistMs   uint64 `json:"gcAssistMs"`
 	Trims        uint64 `json:"trims"`
 	TrimUs       uint64 `json:"trimUs"`
 	InFull       uint64 `json:"inFull"`
@@ -169,6 +173,10 @@ func readGoMetrics(perf *ipcPerformance) (heapAlloc, heapInuse uint64) {
 		{Name: "/gc/heap/live:bytes"},
 		{Name: "/gc/heap/allocs:bytes"},
 		{Name: "/cpu/classes/gc/total:cpu-seconds"},
+		{Name: "/gc/heap/goal:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+		{Name: "/gc/cycles/forced:gc-cycles"},
+		{Name: "/cpu/classes/gc/mark/assist:cpu-seconds"},
 	}
 	if perf == nil {
 		metrics.Read(samples[:2])
@@ -199,6 +207,13 @@ func readGoMetrics(perf *ipcPerformance) (heapAlloc, heapInuse uint64) {
 	perf.LiveBytes = samples[6].Value.Uint64()
 	perf.AllocBytes = samples[7].Value.Uint64()
 	perf.GCCPUMs = uint64(samples[8].Value.Float64() * 1000)
+	if samples[9].Value.Kind() == metrics.KindUint64 && samples[10].Value.Kind() == metrics.KindUint64 &&
+		samples[11].Value.Kind() == metrics.KindUint64 && samples[12].Value.Kind() == metrics.KindFloat64 {
+		perf.GoalBytes = samples[9].Value.Uint64()
+		perf.FreeBytes = samples[10].Value.Uint64()
+		perf.GCForced = samples[11].Value.Uint64()
+		perf.GCAssistMs = uint64(samples[12].Value.Float64() * 1000)
+	}
 	return heapAlloc, heapInuse
 }
 

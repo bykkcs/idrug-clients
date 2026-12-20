@@ -19,7 +19,7 @@ func TestMobileBudgetBounds(t *testing.T) {
 		want      int64
 	}{
 		{"headroom", 25_330_000, 10 * m, false, 21 * m},
-		{"near emergency", 32_000_000 - m, 10 * m, false, 20 * m},
+		{"near emergency", 32_000_000 - m, 10 * m, false, 20*m + 3*m/4},
 		{"warning", 25_330_000, 10 * m, true, 10 * m},
 		{"critical", 32_000_000, 10 * m, false, 10 * m},
 		{"no positive headroom", 34_000_000, 22 * m, false, 19 * m},
@@ -35,11 +35,37 @@ func TestMobileBudgetBounds(t *testing.T) {
 		t.Errorf("retained temporary objects: %d", got)
 	}
 	heap.Live, heap.Objects, heap.Managed = 25*m, 25*m, 31*m
-	if got := heap.Target(25_000_000, 10*m, false); got != 23*m {
+	if got := heap.Target(25_000_000, 10*m, false); got != 31*m {
 		t.Errorf("ceiling: %d", got)
 	}
 	if got := (mobilebudget.Reading{}).Target(25_000_000, 13*m, false); got != 13*m {
 		t.Errorf("unknown reading: %d", got)
+	}
+}
+
+func TestMobileBudgetLiveSetAfterVideoBurst(t *testing.T) {
+	const old = 23 * mobilebudget.MiB
+	for _, sample := range []struct {
+		physical uint64
+		r        mobilebudget.Reading
+	}{
+		{30_851_856, mobilebudget.Reading{Live: 19_304_288, Objects: 19_303_600, Managed: 29_944_056}},
+		{28_066_576, mobilebudget.Reading{Live: 16_746_240, Objects: 16_745_392, Managed: 27_175_160}},
+	} {
+		r := sample.r
+		limit := r.Target(sample.physical, old, false)
+		// Near these sizes Go 1.27 withholds 1 MiB from the heap goal.
+		growth := limit - int64(r.Managed) - mobilebudget.MiB
+		if growth < 768<<10 || uint64(growth)+sample.physical > 32_000_000-256*1024 {
+			t.Fatalf("physical=%d target=%d growth=%d", sample.physical, limit, growth)
+		}
+		if r.Target(sample.physical, old, true) != old {
+			t.Fatal("raised the limit while the OS pressure hold was active")
+		}
+	}
+	peak := mobilebudget.Reading{Live: 34_369_032, Objects: 34_368_184, Managed: 45_500_664}
+	if peak.Target(46_416_656, old, false) != old {
+		t.Fatal("raising a limit above the emergency threshold cannot free live objects")
 	}
 }
 

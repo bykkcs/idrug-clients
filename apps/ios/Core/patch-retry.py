@@ -114,7 +114,7 @@ replace_once("udp_fullcone.go", "conn.queue.close()", "conn.queue.discard()")
 replace_once("stack.go", "flow.queue.close()", "flow.queue.discard()")
 replace_once("stack.go", "u.queue.close()\n\t}", "u.queue.discard()\n\t}")
 replace_once("stack.go", "u.queue.close()\n\treturn nil", "u.queue.discard()\n\treturn nil")
-for source in ("udp_mobile.go", "udp_budget_test.go", "udp_admission_test.go", "tcp_load_test.go"):
+for source in ("tcp_mobile.go", "udp_mobile.go", "udp_budget_test.go", "udp_admission_test.go", "tcp_load_test.go"):
     shutil.copyfile(Path(__file__).with_name(source), Path("proxy/tun", source))
 
 # 5. Retire one-shot DNS flows above the tiny hot set immediately on reply.
@@ -212,6 +212,9 @@ replace_once("tcp_lightweight.go", """\t\th.data.Release()
 \tif len(c.rcvHeld) == 0 {
 \t\tc.rcvHeld = nil
 \t}""")
+# Pack small writes only after the port has copied the original segments.
+replace_once("tcp_lightweight.go", '\tc.release()\n\treturn nil\n}\n\n// Write implements net.Conn',
+             '\tc.release()\n\tc.compactMobileTail(len(mb))\n\treturn nil\n}\n\n// Write implements net.Conn')
 # Track only an unsent local head segment, independently from RTO backoff.
 # Fast recovery, path-MTU retransmission or an ACK may precede the timer.
 replace_once("tcp_lightweight.go", "\testablished bool", "\testablished bool\n\tlocalHeadDrop bool")
@@ -896,6 +899,35 @@ replace_exact("transport/internet/splithttp/client.go", """    w.mu.Lock()
     if cancel != nil { cancel() }
     if rc != nil { return rc.Close() }
     return nil""")
+
+# The upload pipe accounts for payload bytes. Avoid retaining one full
+# Xray buffer for every short write while the HTTP client is backlogged.
+for source in ("mobile_upload.go", "mobile_upload_test.go"):
+    shutil.copyfile(Path(__file__).with_name(source), Path("transport/internet/splithttp", source))
+replace_exact("transport/internet/splithttp/dialer.go", """func (w uploadWriter) Write(b []byte) (int, error) {
+\t/*
+\t\tcapacity := int(w.maxLen - w.Len())
+\t\tif capacity > 0 && capacity < len(b) {
+\t\t\tb = b[:capacity]
+\t\t}
+\t*/
+
+\tbuffer := buf.MultiBufferContainer{}
+\tcommon.Must2(buffer.Write(b))
+
+\tvar writed int
+\tfor _, buff := range buffer.MultiBuffer {
+\t\tn := int(buff.Len())
+\t\terr := w.WriteMultiBuffer(buf.MultiBuffer{buff})
+\t\tif err != nil {
+\t\t\treturn writed, err
+\t\t}
+\t\twrited += n
+\t}
+\treturn writed, nil
+}""", """func (w uploadWriter) Write(b []byte) (int, error) {
+\treturn w.writeMobileUpload(b)
+}""")
 
 # 9b. Cap gRPC HTTP/2 windows (disabling 16 MiB dynamic BDP growth), disable PermitWithoutStream wakelock,
 # and clear retained protobuf backing slices in hunkconn/multiconn once handed off.

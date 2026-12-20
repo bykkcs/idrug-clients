@@ -33,6 +33,9 @@ func TestMobilePerformanceStats(t *testing.T) {
 	if perf == nil || perf.ManagedBytes < stats.Heap || perf.LimitBytes == 0 || perf.AllocBytes == 0 {
 		t.Fatalf("missing runtime gauges: %+v", perf)
 	}
+	if perf.GoalBytes == 0 || perf.FreeBytes > perf.ManagedBytes || perf.GCForced > perf.GCCycles || perf.GCAssistMs > perf.GCCPUMs {
+		t.Fatalf("invalid pacing metrics: %+v", perf)
+	}
 	in, out, short := port.QueueDrops()
 	if in == 0 || out == 0 || short == 0 || perf.InFull != in || perf.OutFull != out ||
 		perf.ShortDrop != short || perf.TCPTimeouts != port.TCPTimeouts() {
@@ -66,6 +69,7 @@ func TestMobileDetailedStatsFitXPCBuffer(t *testing.T) {
 		Perf: &ipcPerformance{
 			ManagedBytes: max, LimitBytes: max, LiveBytes: max, AllocBytes: max, GCCycles: max, GCCPUMs: max, Trims: max,
 			TrimUs: max, InFull: max, OutFull: max, ShortDrop: max, TCPTimeouts: max,
+			GoalBytes: max, FreeBytes: max, GCForced: max, GCAssistMs: max,
 			LastInMs: maxTime, LastOutMs: maxTime, LastShortMs: maxTime, LastRtoMs: maxTime, LastTrimMs: maxTime,
 		},
 	}

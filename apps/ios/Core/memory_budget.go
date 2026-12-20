@@ -7,7 +7,7 @@ import "runtime/metrics"
 const (
 	MiB       = 1 << 20
 	Initial   = 10 * MiB
-	ceiling   = 23 * MiB
+	ceiling   = 31 * MiB
 	emergency = 32_000_000 // matches PacketMemoryPolicy
 )
 
@@ -48,12 +48,17 @@ func (r Reading) Target(footprint uint64, current int64, systemPressure bool) in
 	used := r.Managed - r.Free
 	overhead := used - r.Objects
 	base := min(r.Live, r.Objects) + overhead
-	// Smaller margins left the pacer collecting almost continuously on
-	// both replay sizes. Two MiB avoids reserving a percent of a large heap.
+	// Go 1.27 reserves at least 1 MiB from the soft limit before setting
+	// heapGoal. Keeping the old 23 MiB cap below the live set plus overhead
+	// forced a collection every ~64 KiB on the device. Budget for at most
+	// one extra MiB of objects, even for an unusually large live heap.
 	const allowance = 2 * MiB
 	spare := uint64(0)
 	if footprint < emergency && !systemPressure {
-		spare = emergency - footprint
+		// Credit only part of the pacer's built-in reserve. This keeps
+		// 256 KiB below the process threshold in the projected heap goal.
+		// Unlike heapGoal, a Go memory limit covers stacks and metadata.
+		spare = emergency - footprint + 3*MiB/4
 	}
 	target := int64(min(uint64(ceiling), max(uint64(Initial), min(base+allowance, used+spare))))
 	if target > current && (systemPressure || footprint >= emergency) {

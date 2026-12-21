@@ -26,7 +26,7 @@ var Record func(Stage, int64, int)
 type H2Event uint8
 
 const (
-	Buffer H2Event = iota
+	Socket H2Event = iota
 	Response
 	Rotate
 )

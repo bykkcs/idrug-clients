@@ -16,20 +16,18 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/reality"
+	"github.com/xtls/xray-core/transport/internet/splithttp/streamh2"
 	"golang.org/x/net/http2"
 )
 
-// Check the first read of a one-byte marker (512 KiB on stock Go, 1 KiB
-// on demand). AUDIT_H2_BLOCK varies the later writes at fixed total bytes.
-// Both sides use one net.Pipe, no DNS or system sockets.
+// Measure live heap after all streams have exchanged their first bytes.
+// Both endpoints of the one net.Pipe are included. AUDIT_H2_BLOCK varies
+// the later writes at fixed total bytes; no DNS or system sockets are used.
 func TestAuditStreamScratch(t *testing.T) {
-	raw := os.Getenv("AUDIT_H2_SCRATCH")
-	if raw == "" {
-		t.Skip("set AUDIT_H2_SCRATCH to expected request scratch bytes")
-	}
-	want, err := strconv.Atoi(raw)
-	if err != nil || want < 1 {
-		t.Fatalf("invalid AUDIT_H2_SCRATCH=%q", raw)
+	if raw := os.Getenv("AUDIT_H2_SCRATCH"); raw == "" {
+		t.Skip("set AUDIT_H2_SCRATCH=1 to measure idle streams and verify uploads")
+	} else if raw != "1" {
+		t.Fatalf("invalid AUDIT_H2_SCRATCH=%q, expected 1", raw)
 	}
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	const streams = 55
@@ -37,10 +35,11 @@ func TestAuditStreamScratch(t *testing.T) {
 	const total = streams * perStream
 	chunk := 64 << 10
 	if block := os.Getenv("AUDIT_H2_BLOCK"); block != "" {
-		chunk, err = strconv.Atoi(block)
-		if err != nil || chunk < 8192 || chunk > 65536 || perStream%chunk != 0 {
+		n, err := strconv.Atoi(block)
+		if err != nil || n < 8192 || n > 65536 || perStream%n != 0 {
 			t.Fatalf("invalid AUDIT_H2_BLOCK=%q, expected 8192, 16384, 32768 or 65536", block)
 		}
+		chunk = n
 	}
 	rounds := perStream / chunk
 	content := make([]byte, chunk)
@@ -58,10 +57,6 @@ func TestAuditStreamScratch(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor != 2 {
 			t.Errorf("unexpected HTTP version %d", r.ProtoMajor)
-			return
-		}
-		if r.Method == "GET" {
-			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		var tag [1]byte
@@ -104,20 +99,13 @@ func TestAuditStreamScratch(t *testing.T) {
 	tr.DialTLSContext = func(context.Context, string, string) (net.Conn, error) {
 		dials.Add(1)
 		local, peer := net.Pipe()
+		context.AfterFunc(c.lifetime, func() { local.Close() })
 		// With Go 1.27 x/net/http2 delegates ServeConn to net/http.Server.
 		// Leave the peer's advertised max frame size at its default.
 		go new(http2.Server).ServeConn(peer, &http2.ServeConnOpts{Handler: handler})
-		return c.mobileConn(local), nil
+		return local, nil
 	}
 	const url = "https://local.invalid/"
-	resp, err := c.client.Get(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.ProtoMajor != 2 || resp.StatusCode != 204 {
-		t.Fatal("failed to warm HTTP/2")
-	}
 	sample := func() runtime.MemStats {
 		runtime.GC()
 		runtime.GC()
@@ -126,42 +114,35 @@ func TestAuditStreamScratch(t *testing.T) {
 		return m
 	}
 	before := sample()
-	type stream struct {
-		w io.WriteCloser
-		r io.ReadCloser
-	}
-	var links [streams]stream
+	var links [streams]*streamh2.Stream
 	for i := range streams {
-		body, w := newMobileH2Pipe()
-		defer w.Close()
-		rc, _, _, err := c.OpenStream(t.Context(), url, "", body, false)
+		link, err := c.openH2(t.Context(), url, "", streamh2.Duplex)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("open stream %d: %v", i, err)
 		}
-		defer rc.Close()
-		if _, err := w.Write([]byte{byte(i)}); err != nil {
-			t.Fatal(err)
+		defer link.Close()
+		if n, err := link.Write([]byte{byte(i)}); n != 1 || err != nil {
+			t.Fatalf("stream %d marker: n=%d err=%v", i, n, err)
 		}
 		var echo [1]byte
-		if _, err := io.ReadFull(rc, echo[:]); err != nil || echo[0] != byte(i) {
+		if _, err := io.ReadFull(link, echo[:]); err != nil || echo[0] != byte(i) {
 			t.Fatalf("missing echo for %d: %v", i, err)
 		}
-		c.mobileSockets.mu.Lock()
-		got := body.progress.firstBuffer
-		c.mobileSockets.mu.Unlock()
-		if got != want {
-			t.Fatalf("stream %d scratch=%d, wanted %d", i, got, want)
-		}
-		links[i] = stream{w, rc}
+		links[i] = link
 	}
 	idle := sample()
+	delta := int64(idle.HeapAlloc) - int64(before.HeapAlloc)
+	const maxIdleHeap = 5 << 20
+	if delta > maxIdleHeap {
+		t.Fatalf("%d idle streams grew live heap by %d bytes, limit %d", streams, delta, maxIdleHeap)
+	}
 	started := time.Now()
 	close(start)
 	complete := make(chan error, streams)
 	for _, link := range links {
 		go func() {
 			for range rounds {
-				n, err := link.w.Write(content)
+				n, err := link.Write(content)
 				if err != nil || n != len(content) {
 					if err == nil {
 						err = io.ErrShortWrite
@@ -170,7 +151,7 @@ func TestAuditStreamScratch(t *testing.T) {
 					return
 				}
 			}
-			complete <- link.w.Close()
+			complete <- link.CloseWrite()
 		}()
 	}
 	for range streams {
@@ -179,11 +160,10 @@ func TestAuditStreamScratch(t *testing.T) {
 		}
 	}
 	for i, link := range links {
-		data, err := io.ReadAll(link.r)
+		data, err := io.ReadAll(io.LimitReader(link, 2))
 		if err != nil || len(data) != 1 || data[0] != byte(i) {
 			t.Fatalf("bad stream acknowledgement %d: %v", i, err)
 		}
-		link.r.Close()
 	}
 	elapsed := time.Since(started)
 	var end runtime.MemStats
@@ -191,9 +171,8 @@ func TestAuditStreamScratch(t *testing.T) {
 	if dials.Load() != 1 || accepted.Load() != streams || delivered.Load() != total {
 		t.Fatalf("connections=%d EOFs=%d bytes=%d", dials.Load(), accepted.Load(), delivered.Load())
 	}
-	delta := int64(idle.HeapAlloc) - int64(before.HeapAlloc)
-	t.Logf("streams=%d firstRead=%d blockBytes=%d heapDelta=%d heapPerStream=%d verifiedBytes=%d elapsedMs=%.1f MiB/s=%.2f gc=%d",
-		streams, want, chunk, delta, delta/streams, total, elapsed.Seconds()*1e3,
+	t.Logf("streams=%d blockBytes=%d heapDelta=%d heapPerStream=%d verifiedBytes=%d elapsedMs=%.1f MiB/s=%.2f gc=%d",
+		streams, chunk, delta, delta/streams, total, elapsed.Seconds()*1e3,
 		total/(1<<20)/elapsed.Seconds(), end.NumGC-idle.NumGC)
 	runtime.KeepAlive(content)
 }

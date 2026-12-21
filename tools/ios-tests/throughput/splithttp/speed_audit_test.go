@@ -1,10 +1,12 @@
 package splithttp
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -12,6 +14,7 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/reality"
+	"github.com/xtls/xray-core/transport/internet/splithttp/streamh2"
 	"golang.org/x/net/http2"
 )
 
@@ -111,5 +114,106 @@ func TestAuditH2(t *testing.T) {
 				t.Logf("RTT=%s window=%d KiB video=%s small=%s speed=%.2f Mbps", delay, tr.HTTP2.MaxReceiveBufferPerStream>>10, large, small, float64(len(payload)*8)/large.Seconds()/1e6)
 			})
 		}
+	}
+}
+
+// Exercise the actual streaming transport alongside TestAuditH2's net/http
+// baseline. Only the client-to-peer direction incurs the artificial delay,
+// so the first DATA and a short download should each cost exactly one RTT.
+func TestMobileH2Video(t *testing.T) {
+	for _, delay := range []time.Duration{40 * time.Millisecond, 100 * time.Millisecond} {
+		synctest.Test(t, func(t *testing.T) {
+			c := createHTTPClient(xnet.TCPDestination(xnet.LocalHostIP, 443), &internet.MemoryStreamConfig{
+				SecuritySettings: &reality.Config{}, ProtocolSettings: &Config{},
+			}).(*DefaultDialerClient)
+			done := make(chan struct{})
+			defer func() { close(done); time.Sleep(2 * delay); synctest.Wait() }()
+			defer c.Close()
+			video := make([]byte, 1<<20)
+			for i := range video {
+				video[i] = byte(i*29 + i/251)
+			}
+			small := video[:8<<10]
+			var dials atomic.Int32
+			c.client.Transport.(*http.Transport).DialTLSContext = func(context.Context, string, string) (net.Conn, error) {
+				dials.Add(1)
+				client, server := net.Pipe()
+				w := &auditWire{client, make(chan auditFrame, 512), delay, done}
+				go w.relay()
+				go new(http2.Server).ServeConn(server, &http2.ServeConnOpts{Handler: http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/small" {
+						rw.Write(small)
+						return
+					}
+					rw.Write(video)
+				})})
+				return w, nil
+			}
+
+			type measurement struct {
+				first, total time.Duration
+				err          error
+			}
+			get := func(path string, want []byte) <-chan measurement {
+				result := make(chan measurement, 1)
+				start := time.Now()
+				go func() {
+					stream, err := c.openH2(t.Context(), "https://local.invalid/"+path, "", streamh2.Download)
+					if err != nil {
+						result <- measurement{err: err}
+						return
+					}
+					defer stream.Close()
+					var buf [8192]byte
+					var first time.Duration
+					for {
+						n, err := stream.Read(buf[:])
+						if n > 0 && first == 0 {
+							first = time.Since(start)
+						}
+						if n > len(want) || !bytes.Equal(buf[:n], want[:n]) {
+							result <- measurement{err: io.ErrUnexpectedEOF}
+							return
+						}
+						want = want[n:]
+						if err != nil {
+							if err == io.EOF && len(want) == 0 {
+								err = nil
+							}
+							result <- measurement{first: first, total: time.Since(start), err: err}
+							return
+						}
+					}
+				}()
+				return result
+			}
+			wait := func(result <-chan measurement, limit time.Duration) measurement {
+				t.Helper()
+				select {
+				case m := <-result:
+					if m.err != nil || m.first != delay || m.total > limit {
+						t.Fatalf("RTT=%s first=%s total=%s limit=%s error=%v", delay, m.first, m.total, limit, m.err)
+					}
+					return m
+				case <-time.After(limit + delay):
+					t.Fatal("HTTP/2 download stalled")
+					return measurement{}
+				}
+			}
+			wait(get("small", small), delay)
+			large := get("large", video)
+			time.Sleep(2*delay + time.Millisecond)
+			short := wait(get("small", small), delay)
+			if len(large) != 0 {
+				t.Fatal("small request did not complete during the video download")
+			}
+			// One initial 64 KiB window, then five full 192 KiB windows.
+			// Leave room for non-aligned reads and WINDOW_UPDATE batching.
+			m := wait(large, 8*delay)
+			if dials.Load() != 1 {
+				t.Fatalf("expected one shared connection, got %d", dials.Load())
+			}
+			t.Logf("RTT=%s first=%s video=%s small=%s speed=%.2f Mbps", delay, m.first, m.total, short.total, float64(len(video)*8)/m.total.Seconds()/1e6)
+		})
 	}
 }

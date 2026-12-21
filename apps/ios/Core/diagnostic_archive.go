@@ -54,9 +54,9 @@ func init() {
 		if a == nil {
 			return
 		}
-		names := [...]string{"buffer", "response", "rotate"}
+		names := [...]string{"open", "response", "rotate"}
 		if int(event) < len(names) {
-			a.add(fmt.Sprintf("h2 event=%s socket=%d pending=%d unread=%d firstReadMaxBytes=%d elapsedMs=%d",
+			a.add(fmt.Sprintf("h2 event=%s socket=%d pending=%d unread=%d frameBytes=%d elapsedMs=%d",
 				names[event], socket, pending, unread, scratch, elapsedMs))
 		}
 	}

@@ -16,8 +16,6 @@ for name in \
   core \
   activity-timer-lifetime \
   transports \
-  xhttp-drain \
-  xhttp-reader-lifetime \
   dns \
   dns-tcp-cancellation \
   dns-owner-lifetime \
@@ -32,7 +30,21 @@ for name in \
   observatory_network \
   burst-network-lifetime \
   burst-config-bounds; do
-  patch --batch --forward -p1 < "$patches/$name.patch"
+  if [[ $name == transports ]]; then
+    # iOS supplies its own XHTTP sources. Only share the core and gRPC
+    # changes and fail if the shared file introduces an unknown target.
+    awk '
+      /^--- a\// {
+        keep = ($2 == "a/core/xray.go" || $2 == "a/transport/internet/grpc/dial.go")
+        if (keep) targets++
+        else if ($2 !~ /^a\/transport\/internet\/splithttp\//) exit 1
+      }
+      keep
+      END { if (targets != 2) exit 1 }
+    ' "$patches/$name.patch" | patch --batch --forward -p1
+  else
+    patch --batch --forward -p1 < "$patches/$name.patch"
+  fi
 done
 
 mkdir -p common/idrugpath
@@ -44,7 +56,6 @@ cp "$patches/dns_runtime.go" app/dns/idrug_runtime.go
 cp "$patches/dns_owner_lifetime.go" app/dns/idrug_owner_lifetime.go
 cp "$patches/hysteria_runtime.go" transport/internet/hysteria/idrug_runtime.go
 cp "$patches/grpc_runtime.go" transport/internet/grpc/idrug_runtime.go
-cp "$patches/xhttp_runtime.go" transport/internet/splithttp/idrug_runtime.go
 
 # Hook CompactGeo into geodata registries + drop unused hot-reload protobuf rule slices (~35 MiB peak RAM savings in 50 MiB NE).
 python3 - <<'PY'
@@ -87,8 +98,6 @@ cp "$root/Core/ipc.go" mobile/ipc.go
 cp "$root/Core/awg.go" mobile/awg.go
 cp "$root/Core/awg_ios.go" mobile/awg_ios.go
 go get github.com/amnezia-vpn/amneziawg-go/v3/device@v3.1.20260814
-overlay_dir="$root/build/h2-overlay"
-python3 "$root/Core/prepare-h2-overlay.py" "$overlay_dir"
 export GOOS=ios GOARCH=arm64 CGO_ENABLED=1
 for sdk in iphoneos iphonesimulator; do
   if [[ ${IOS_SIMULATOR_ONLY:-0} == 1 && $sdk == iphoneos ]]; then continue; fi
@@ -103,6 +112,6 @@ for sdk in iphoneos iphonesimulator; do
   go build -trimpath -buildmode=c-archive -ldflags="-s -w" -o "../$sdk/libDrug.a" ./mobile
   lipo "../$sdk/libDrug.a" -verify_arch arm64
   # PacketTunnel links libDrugTunnel.a (-tags tunnel: zero infra/conf, zero server inbounds).
-  go build -trimpath -tags tunnel -overlay="$overlay_dir/overlay.json" -buildmode=c-archive -ldflags="-s -w" -o "../$sdk/libDrugTunnel.a" ./mobile
+  go build -trimpath -tags tunnel -buildmode=c-archive -ldflags="-s -w" -o "../$sdk/libDrugTunnel.a" ./mobile
   lipo "../$sdk/libDrugTunnel.a" -verify_arch arm64
 done

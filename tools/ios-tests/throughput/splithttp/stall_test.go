@@ -1,5 +1,3 @@
-//go:build tunnel
-
 package splithttp
 
 import (
@@ -20,8 +18,7 @@ import (
 	"golang.org/x/net/http2"
 )
 
-// Arm only after the handshake and a successful exchange. The first blocked
-// HEADERS write holds HTTP/2's request lock before any of the new body reads.
+// Arm only after the handshake and a successful exchange.
 type mobileH2WriteGate struct {
 	stdnet.Conn
 	armed, blocked atomic.Bool
@@ -36,179 +33,288 @@ func (g *mobileH2WriteGate) Write(p []byte) (int, error) {
 	return g.Conn.Write(p)
 }
 
-func TestMobileH2StalledHeadersRotateOnceAndDrain(t *testing.T) {
-	testMobileH2Stall(t, false)
+type mobileH2Scenario struct {
+	t                *testing.T
+	dest             net.Destination
+	cfg              *internet.MemoryStreamConfig
+	client           *DefaultDialerClient
+	clients, sockets atomic.Int32
+	gate             mobileH2WriteGate
+	peers            [4]stdnet.Conn // physical socket IDs start at 1
+	closed           [4]atomic.Bool
+	release          [4]chan struct{}
+	unblock          [4]func()
+	streams          [12]stdnet.Conn // marker is the first payload byte
+	arrived          [12]atomic.Int32
+	written          [12]atomic.Bool
+	hold             [12]bool
 }
 
-func TestMobileH2BlockedHeaderWriteRotateOnceAndDrain(t *testing.T) {
-	testMobileH2Stall(t, true)
-}
-
-func testMobileH2Stall(t *testing.T, blockWrite bool) {
+func runMobileH2Scenario(t *testing.T, hold []byte, run func(*mobileH2Scenario)) {
 	t.Helper()
-	// Start Xray's process logger outside the virtual clock.
+	// Keep Xray's asynchronous process logger outside the virtual clock.
 	xerrors.LogInfo(t.Context(), "testing XHTTP stalled headers over net.Pipe")
 	synctest.Test(t, func(t *testing.T) {
-		dest := net.TCPDestination(net.LocalHostIP, 443)
-		cfg := &internet.MemoryStreamConfig{SecuritySettings: &reality.Config{}, ProtocolSettings: &Config{
-			Mode: "stream-one", Host: "local.invalid",
-		}}
-		release := make(chan struct{})
-		unblock := sync.OnceFunc(func() { close(release) })
-		gate := &mobileH2WriteGate{release: release}
-		var clients, sockets atomic.Int32
-		var firstClosed atomic.Bool
-		var arrived [8]atomic.Int32
+		s := &mobileH2Scenario{t: t, dest: net.TCPDestination(net.LocalHostIP, 443),
+			cfg: &internet.MemoryStreamConfig{SecuritySettings: &reality.Config{}, ProtocolSettings: &Config{Mode: "stream-one", Host: "local.invalid"}},
+		}
+		for _, marker := range hold {
+			s.hold[marker] = true
+		}
+		for id := range s.release {
+			s.release[id] = make(chan struct{})
+			s.unblock[id] = sync.OnceFunc(func() { close(s.release[id]) })
+		}
+		s.gate.release = s.release[1]
 		manager := NewMobileXmuxManager(nil, func() XmuxConn {
-			clients.Add(1)
-			c := createHTTPClient(dest, cfg).(*DefaultDialerClient)
+			s.clients.Add(1)
+			c := createHTTPClient(s.dest, s.cfg).(*DefaultDialerClient)
 			c.client.Transport.(*http.Transport).DialTLSContext = func(context.Context, string, string) (stdnet.Conn, error) {
-				id := sockets.Add(1)
+				id := s.sockets.Add(1)
+				if id >= int32(len(s.peers)) {
+					t.Errorf("physical socket budget exceeded: %d", id)
+					return nil, stdnet.ErrClosed
+				}
 				local, peer := stdnet.Pipe()
+				s.peers[id] = peer
 				// This hook bypasses the production dialer's socket ownership.
 				context.AfterFunc(c.lifetime, func() { local.Close() })
-				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					var b [1]byte
-					if _, err := io.ReadFull(r.Body, b[:]); err != nil {
-						t.Error(err)
-						return
-					}
-					if int(b[0]) >= len(arrived) || !arrived[b[0]].CompareAndSwap(0, id) {
-						t.Errorf("unexpected or repeated marker %d on socket %d", b[0], id)
-						return
-					}
-					if id == 1 && !blockWrite {
-						// GotConn and upload succeeded, but no response headers.
-						select {
-						case <-release:
-						case <-r.Context().Done():
-							return
-						}
-					}
-					w.Write(b[:])
-					w.(http.Flusher).Flush()
-					<-r.Context().Done()
-				})
-				go func() {
-					(&http2.Server{}).ServeConn(peer, &http2.ServeConnOpts{Handler: handler})
-					if id == 1 {
-						firstClosed.Store(true)
-					}
-				}()
-				if id == 1 && blockWrite {
-					gate.Conn = local
-					return c.mobileConn(gate), nil
+				go s.serve(id, peer)
+				if id == 1 {
+					s.gate.Conn = local
+					return &s.gate, nil
 				}
-				return c.mobileConn(local), nil
+				return local, nil
 			}
 			return c
 		})
-		globalDialerMap = map[dialerConf]*XmuxManager{{dest, cfg}: manager}
+		globalDialerMap = map[dialerConf]*XmuxManager{{s.dest, s.cfg}: manager}
 		defer CloseRuntimeDialers()
-		client := manager.newXmuxClient().XmuxConn.(*DefaultDialerClient)
-		var streams [8]stdnet.Conn
-		var written [8]atomic.Bool
+		s.client = manager.newXmuxClient().XmuxConn.(*DefaultDialerClient)
 		defer func() {
-			unblock()
+			for _, unblock := range s.unblock {
+				unblock()
+			}
 			synctest.Wait()
-			for _, conn := range streams {
-				if conn != nil {
-					conn.Close()
-				}
+			for i := range s.streams {
+				s.stop(byte(i))
 			}
 		}()
-		open := func(marker byte) {
-			t.Helper()
-			conn, err := Dial(t.Context(), dest, cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			streams[marker] = conn
-			go func() {
-				if n, err := conn.Write([]byte{marker}); err != nil || n != 1 {
-					t.Errorf("stream %d write: n=%d err=%v", marker, n, err)
-					return
-				}
-				written[marker].Store(true)
-			}()
-			synctest.Wait()
+		run(s)
+	})
+}
+
+func (s *mobileH2Scenario) serve(id int32, peer stdnet.Conn) {
+	defer s.closed[id].Store(true)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b [1]byte
+		if _, err := io.ReadFull(r.Body, b[:]); err != nil {
+			return
 		}
-		checkArrival := func(marker byte, socket int32) {
-			t.Helper()
-			if got := arrived[marker].Load(); got != socket || written[marker].Load() != (socket != 0) {
-				t.Fatalf("stream %d expected socket %d, got %d, write completed=%v", marker, socket, got, written[marker].Load())
-			}
+		marker := b[0]
+		if int(marker) >= len(s.arrived) || !s.arrived[marker].CompareAndSwap(0, id) {
+			s.t.Errorf("unexpected or repeated marker %d on socket %d", marker, id)
+			return
 		}
-		readEcho := func(marker byte, socket int32) {
-			t.Helper()
-			checkArrival(marker, socket)
-			var b [1]byte
-			done := make(chan error, 1)
-			go func() {
-				_, err := io.ReadFull(streams[marker], b[:])
-				done <- err
-			}()
-			synctest.Wait()
+		if s.hold[marker] {
 			select {
-			case err := <-done:
-				if err != nil || b[0] != marker {
-					t.Fatalf("stream %d received %d, error %v", marker, b[0], err)
-				}
-			default:
-				t.Fatalf("stream %d still waiting for the response", marker)
+			case <-s.release[id]:
+			case <-r.Context().Done():
+				return
 			}
 		}
-
-		want := int32(1)
-		if blockWrite {
-			open(0)
-			readEcho(0, 1)
-			gate.armed.Store(true)
-			want = 0 // No body can be consumed while writing HEADERS.
-		}
-		for marker := byte(1); marker <= 3; marker++ {
-			open(marker)
-			checkArrival(marker, want)
-		}
-		if blockWrite && !gate.blocked.Load() {
-			t.Fatal("first socket never attempted to write HEADERS")
-		}
-		time.Sleep(2 * time.Second)
-		open(4)
-		checkArrival(4, want)
-		time.Sleep(2 * time.Second)
-		synctest.Wait()
-		if sockets.Load() != 1 {
-			t.Fatal("transport dialed before the next request")
-		}
-		open(5)
-		readEcho(5, 2)
-		open(6)
-		readEcho(6, 2)
-		if firstClosed.Load() {
-			t.Fatal("retired socket closed while it still had live streams")
-		}
-
-		// New streams succeed even before the old socket recovers.
-		unblock()
-		synctest.Wait()
-		for marker := byte(1); marker <= 4; marker++ {
-			readEcho(marker, 1)
-			streams[marker].Close()
-			streams[marker] = nil
-		}
-		if blockWrite {
-			streams[0].Close()
-			streams[0] = nil
-		}
-		synctest.Wait()
-		if !firstClosed.Load() {
-			t.Fatal("retired socket still open after its last stream closed")
-		}
-		open(7)
-		readEcho(7, 2)
-		if clients.Load() != 1 || sockets.Load() != 2 || client.IsClosed() {
-			t.Fatalf("expected one live client and two sockets, clients=%d sockets=%d closed=%v", clients.Load(), sockets.Load(), client.IsClosed())
+		for {
+			if _, err := w.Write(b[:]); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			if _, err := io.ReadFull(r.Body, b[:]); err != nil {
+				return
+			}
 		}
 	})
+	(&http2.Server{}).ServeConn(peer, &http2.ServeConnOpts{Handler: handler})
+}
+
+func (s *mobileH2Scenario) stop(marker byte) {
+	if conn := s.streams[marker]; conn != nil {
+		conn.Close()
+		s.streams[marker] = nil
+	}
+}
+
+func (s *mobileH2Scenario) open(marker byte, socket int32) {
+	s.t.Helper()
+	conn, err := Dial(s.t.Context(), s.dest, s.cfg)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	s.streams[marker] = conn
+	go func() {
+		if n, err := conn.Write([]byte{marker}); err != nil || n != 1 {
+			s.t.Errorf("stream %d write: n=%d err=%v", marker, n, err)
+			return
+		}
+		s.written[marker].Store(true)
+	}()
+	synctest.Wait()
+	if got := s.arrived[marker].Load(); got != socket || s.written[marker].Load() != (socket != 0) {
+		s.t.Fatalf("stream %d expected socket %d, got %d, write completed=%v", marker, socket, got, s.written[marker].Load())
+	}
+}
+
+// A follow-up byte checks an existing stream without opening a new request.
+func (s *mobileH2Scenario) echo(marker, payload byte) {
+	s.t.Helper()
+	conn := s.streams[marker]
+	var b [1]byte
+	done := make(chan error, 1)
+	go func() {
+		if payload != marker {
+			if _, err := conn.Write([]byte{payload}); err != nil {
+				done <- err
+				return
+			}
+		}
+		_, err := io.ReadFull(conn, b[:])
+		done <- err
+	}()
+	synctest.Wait()
+	select {
+	case err := <-done:
+		if err != nil || b[0] != payload {
+			s.t.Fatalf("stream %d expected %d, got %d, error %v", marker, payload, b[0], err)
+		}
+	default:
+		s.t.Fatalf("stream %d stalled waiting for %d", marker, payload)
+	}
+}
+
+func (s *mobileH2Scenario) drain(id int32, first, last byte) {
+	s.t.Helper()
+	s.unblock[id]()
+	synctest.Wait()
+	for marker := first; marker <= last; marker++ {
+		if s.arrived[marker].Load() != id || !s.written[marker].Load() {
+			s.t.Fatalf("stream %d failed to drain on socket %d", marker, id)
+		}
+		s.echo(marker, marker)
+		s.stop(marker)
+	}
+	synctest.Wait()
+}
+
+func (s *mobileH2Scenario) checkPool(want int32) {
+	s.t.Helper()
+	if s.clients.Load() != 1 || s.sockets.Load() != want || s.client.IsClosed() {
+		s.t.Fatalf("expected one live client and %d socket dials, clients=%d sockets=%d closed=%v", want, s.clients.Load(), s.sockets.Load(), s.client.IsClosed())
+	}
+}
+
+func TestMobileH2StalledHeadersRotateOnceAndDrain(t *testing.T) {
+	runMobileH2Scenario(t, []byte{1, 2, 3, 4}, func(s *mobileH2Scenario) { s.firstRotation(false) })
+}
+
+func TestMobileH2BlockedHeaderWriteRotateOnceAndDrain(t *testing.T) {
+	runMobileH2Scenario(t, nil, func(s *mobileH2Scenario) { s.firstRotation(true) })
+}
+
+func (s *mobileH2Scenario) firstRotation(blockWrite bool) {
+	want := int32(1)
+	if blockWrite {
+		s.open(0, 1)
+		s.echo(0, 0)
+		s.gate.armed.Store(true)
+		want = 0 // The transport cannot consume request bodies before HEADERS.
+	}
+	for i := byte(1); i <= 3; i++ {
+		s.open(i, want)
+	}
+	if blockWrite && !s.gate.blocked.Load() {
+		s.t.Fatal("no HEADERS write on the first socket")
+	}
+	time.Sleep(2 * time.Second)
+	s.open(4, want)
+	time.Sleep(2 * time.Second)
+	synctest.Wait()
+	s.checkPool(1)
+	s.open(5, 2)
+	s.echo(5, 5)
+	s.open(6, 2)
+	s.echo(6, 6)
+	if s.closed[1].Load() {
+		s.t.Fatal("old socket closed with active streams")
+	}
+	s.drain(1, 1, 4)
+	s.stop(0)
+	synctest.Wait()
+	if !s.closed[1].Load() {
+		s.t.Fatal("old socket still open after its last stream closed")
+	}
+	s.open(7, 2)
+	s.echo(7, 7)
+	s.checkPool(2)
+}
+
+func TestMobileH2RepeatedStall(t *testing.T) {
+	for _, old := range []string{"pending", "live", "peer_closed"} {
+		t.Run(old, func(t *testing.T) {
+			runMobileH2Scenario(t, []byte{1, 2, 3, 5, 6, 7}, func(s *mobileH2Scenario) {
+				s.open(0, 1)
+				s.echo(0, 0)
+				for i := byte(1); i <= 3; i++ {
+					s.open(i, 1)
+				}
+				time.Sleep(4 * time.Second)
+				s.echo(0, 100) // Body progress alone doesn't unblock new requests.
+				s.open(4, 2)
+				s.echo(4, 4)
+
+				switch old {
+				case "live":
+					s.drain(1, 1, 3)
+					s.echo(0, 101)
+				case "peer_closed":
+					s.peers[1].Close()
+					synctest.Wait()
+					for i := byte(0); i <= 3; i++ {
+						s.stop(i)
+					}
+					s.echo(4, 104)
+				}
+				s.checkPool(2)
+				for i := byte(5); i <= 7; i++ {
+					s.open(i, 2)
+				}
+				time.Sleep(4 * time.Second)
+				s.open(8, 2) // Still inside the rotation cooldown.
+				s.echo(8, 8)
+				time.Sleep(time.Minute)
+				s.echo(4, 105)
+				s.checkPool(2)
+				s.open(9, 3)
+				s.echo(9, 9)
+				s.checkPool(3)
+
+				if old == "pending" {
+					s.drain(1, 1, 3)
+				}
+				if old != "peer_closed" {
+					s.echo(0, 102)
+					s.stop(0)
+				}
+				s.drain(2, 5, 7)
+				s.echo(4, 106)
+				s.stop(4)
+				s.stop(8)
+				synctest.Wait()
+				if !s.closed[1].Load() || !s.closed[2].Load() {
+					s.t.Fatal("old socket retained after drain")
+				}
+				s.open(10, 3)
+				s.echo(10, 10)
+				s.checkPool(3)
+			})
+		})
+	}
 }

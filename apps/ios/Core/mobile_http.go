@@ -20,23 +20,12 @@ const mobilePostGrace = 20 * time.Second
 type mobilePostKey struct{}
 
 func (c *DefaultDialerClient) mobileResponse(req *http.Request, stage mobileevents.Stage, uploadOnly bool) (*http.Response, error) {
-	var body *mobileH2Body
-	if stream, ok := req.Body.(*mobileH2Reader); ok && c.httpVersion == "2" {
-		req = req.WithContext(stream.uploadContext(req.Context()))
-		if !uploadOnly && stage == mobileevents.Headers {
-			body = &stream.progress
-			body.group = &c.mobileSockets
-		}
-	}
 	// A streaming uplink may legitimately receive no response until EOF.
 	if uploadOnly {
 		return c.client.Do(req)
 	}
 	start := stage.Start()
 	resp, err := c.client.Do(req)
-	if body != nil {
-		body.finished(resp != nil)
-	}
 	code := -1
 	if req.Context().Err() != nil {
 		code = -2

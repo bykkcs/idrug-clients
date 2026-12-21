@@ -90,10 +90,11 @@ func ReleasePacket(b []byte) {
 }
 
 type PacketPort struct {
-	in, out chan []byte
-	inMu    sync.Mutex
-	outMu   sync.Mutex
-	closed  bool
+	fragments mobileReassembly
+	in, out   chan []byte
+	inMu      sync.Mutex
+	outMu     sync.Mutex
+	closed    bool
 
 	inFull                     uint64 // inMu
 	outFull                    uint64 // outMu
@@ -122,6 +123,7 @@ func NewTun(*Config) (Tun, error) {
 }
 
 func (p *PacketPort) Start() error          { return nil }
+func (p *PacketPort) PruneFragments()       { p.fragments.prune() }
 func (p *PacketPort) Name() (string, error) { return "packetFlow", nil }
 func (p *PacketPort) Index() (int, error)   { return 0, nil }
 
@@ -140,6 +142,7 @@ func (p *PacketPort) Close() error {
 	close(p.out)
 	p.outMu.Unlock()
 	p.inMu.Unlock()
+	p.fragments.close()
 	for v := range p.in {
 		ReleasePacket(v)
 	}

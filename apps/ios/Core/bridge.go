@@ -107,6 +107,9 @@ func init() {
 //export DrugMemorySample
 func DrugMemorySample(footprint C.uint64_t, active, holdGrowth, restrictFlows C.int) {
 	defer recordTrafficHistory(uint64(footprint), int(active))
+	if port := tun.Active.Load(); port != nil {
+		port.PruneFragments()
+	}
 	reading := mobilebudget.Read()
 	current := debug.SetMemoryLimit(-1)
 	if target := reading.Target(uint64(footprint), current, holdGrowth != 0); target != current {

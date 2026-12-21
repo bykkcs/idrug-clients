@@ -87,6 +87,8 @@ cp "$root/Core/ipc.go" mobile/ipc.go
 cp "$root/Core/awg.go" mobile/awg.go
 cp "$root/Core/awg_ios.go" mobile/awg_ios.go
 go get github.com/amnezia-vpn/amneziawg-go/v3/device@v3.1.20260814
+overlay_dir="$root/build/h2-overlay"
+python3 "$root/Core/prepare-h2-overlay.py" "$overlay_dir"
 export GOOS=ios GOARCH=arm64 CGO_ENABLED=1
 for sdk in iphoneos iphonesimulator; do
   if [[ ${IOS_SIMULATOR_ONLY:-0} == 1 && $sdk == iphoneos ]]; then continue; fi
@@ -101,6 +103,6 @@ for sdk in iphoneos iphonesimulator; do
   go build -trimpath -buildmode=c-archive -ldflags="-s -w" -o "../$sdk/libDrug.a" ./mobile
   lipo "../$sdk/libDrug.a" -verify_arch arm64
   # PacketTunnel links libDrugTunnel.a (-tags tunnel: zero infra/conf, zero server inbounds).
-  go build -trimpath -tags tunnel -buildmode=c-archive -ldflags="-s -w" -o "../$sdk/libDrugTunnel.a" ./mobile
+  go build -trimpath -tags tunnel -overlay="$overlay_dir/overlay.json" -buildmode=c-archive -ldflags="-s -w" -o "../$sdk/libDrugTunnel.a" ./mobile
   lipo "../$sdk/libDrugTunnel.a" -verify_arch arm64
 done

@@ -19,6 +19,7 @@ import (
 	"unsafe"
 
 	"github.com/xtls/xray-core/common/mobileevents"
+	"github.com/xtls/xray-core/proxy/tun"
 )
 
 // Only allow-listed technical events enter this store. The app and extension
@@ -48,6 +49,17 @@ type eventArchive struct {
 var archive atomic.Pointer[eventArchive]
 
 func init() {
+	mobileevents.H2 = func(event mobileevents.H2Event, socket uint64, pending, unread, scratch int, elapsedMs int64) {
+		a := archive.Load()
+		if a == nil {
+			return
+		}
+		names := [...]string{"buffer", "response", "rotate"}
+		if int(event) < len(names) {
+			a.add(fmt.Sprintf("h2 event=%s socket=%d pending=%d unread=%d firstReadMaxBytes=%d elapsedMs=%d",
+				names[event], socket, pending, unread, scratch, elapsedMs))
+		}
+	}
 	mobileevents.Record = func(stage mobileevents.Stage, elapsed int64, code int) {
 		a := archive.Load()
 		if a == nil {
@@ -456,13 +468,19 @@ func recordTrafficHistory(physical uint64, action int) {
 		a.add(fmt.Sprintf("sample phys=%d tx=%d rx=%d action=%d", physical, s.Sent, s.Received, action))
 		return
 	}
+	var admissionDNS, admissionOther, queueDNS, queueOther uint64
+	if port := tun.Active.Load(); port != nil {
+		admissionDNS, admissionOther, queueDNS, queueOther = port.UDPRejections()
+	}
 	a.add(fmt.Sprintf("sample phys=%d live=%d managed=%d goal=%d limit=%d tx=%d rx=%d tcp=%d udp=%d "+
 		"gc=%d forced=%d gcMs=%d assistMs=%d trims=%d trimUs=%d inFull=%d outFull=%d shortDrop=%d rto=%d action=%d "+
-		"dnsPending=%d connectPending=%d headersPending=%d postHeadersPending=%d postBodyPending=%d alloc=%d goroutines=%d",
+		"dnsPending=%d connectPending=%d headersPending=%d postHeadersPending=%d postBodyPending=%d alloc=%d goroutines=%d "+
+		"udpAdmissionDNS=%d udpAdmissionOther=%d udpQueueDNS=%d udpQueueOther=%d",
 		physical, p.LiveBytes, p.ManagedBytes, p.GoalBytes, p.LimitBytes, s.Sent, s.Received, s.TCP, s.UDP,
 		p.GCCycles, p.GCForced, p.GCCPUMs, p.GCAssistMs, p.Trims, p.TrimUs, p.InFull, p.OutFull, p.ShortDrop, p.TCPTimeouts, action,
 		mobileevents.DNS.Waiting(), mobileevents.Connect.Waiting(), mobileevents.Headers.Waiting(),
-		mobileevents.Post.Waiting(), mobileevents.PostBody.Waiting(), p.AllocBytes, s.Goroutines))
+		mobileevents.Post.Waiting(), mobileevents.PostBody.Waiting(), p.AllocBytes, s.Goroutines,
+		admissionDNS, admissionOther, queueDNS, queueOther))
 }
 
 //export DrugHistoryStage

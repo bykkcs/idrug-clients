@@ -56,6 +56,33 @@ func FlowCounts() (tcp, udp int) {
 	return int(activeTCPFlows.Load()), udp
 }
 
+// Unlike the process-wide flow budget, rejection counters belong to one
+// PacketPort. An old dispatcher cannot charge its replacement after a restart.
+type mobileUDPRejections struct {
+	admission, queue mobileUDPRejectCount
+}
+
+type mobileUDPRejectCount struct {
+	dns, other atomic.Uint64
+}
+
+func (c *mobileUDPRejectCount) add(dns bool) {
+	if dns {
+		c.dns.Add(1)
+	} else {
+		c.other.Add(1)
+	}
+}
+
+// UDPRejections counts uplink datagrams discarded after the PacketPort FIFO.
+// Admission means no slot for a new flow. Queue includes the first datagram
+// and failures of either the per-flow queue or the shared buffer budget.
+// Classify each destination by port 53: a full-cone flow can mix destinations.
+func (p *PacketPort) UDPRejections() (admissionDNS, admissionOther, queueDNS, queueOther uint64) {
+	r := &p.udpRejections
+	return r.admission.dns.Load(), r.admission.other.Load(), r.queue.dns.Load(), r.queue.other.Load()
+}
+
 func mobileTCPCap() int {
 	limit := int(mobileMaxTCPFlows.Load())
 	if limit <= 0 {
@@ -141,7 +168,7 @@ func releaseUDP(capacity int32) {
 // PacketPort counts a full FIFO and returns ErrShortWrite. Propagating it
 // through buf.Copy would tear down the association for one lost datagram.
 func (u *udpConnectionHandler) mobileDatagramLost(err error) bool {
-	return u.mobilePort && err == io.ErrShortWrite
+	return u.mobilePort != nil && err == io.ErrShortWrite
 }
 
 // Called with q.mu held. Keep the first slot in the queue itself. A second

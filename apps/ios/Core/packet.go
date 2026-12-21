@@ -98,6 +98,7 @@ type PacketPort struct {
 	inFull                     uint64 // inMu
 	outFull                    uint64 // outMu
 	shortDrop                  uint64 // outMu, subset of outFull
+	udpRejections              mobileUDPRejections
 	tcpTimeouts                atomic.Uint64
 	lastIn, lastOut, lastShort int64 // protected by the respective queue lock
 	lastRTO                    atomic.Int64

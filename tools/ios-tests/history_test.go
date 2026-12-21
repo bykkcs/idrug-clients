@@ -276,7 +276,8 @@ func TestMobileHistoryActiveDay(t *testing.T) {
 	default:
 		t.Fatal("missing traffic sample")
 	}
-	for _, field := range []string{"phys=30851856 ", "live=", "managed=", "goal=", "gc=", "assistMs=", "outFull=", "rto=", "dnsPending=", "postBodyPending=1 ", "goroutines="} {
+	for _, field := range []string{"phys=30851856 ", "live=", "managed=", "goal=", "gc=", "assistMs=", "outFull=", "rto=", "dnsPending=", "postBodyPending=1 ", "goroutines=",
+		"udpAdmissionDNS=0 ", "udpAdmissionOther=0 ", "udpQueueDNS=0 ", "udpQueueOther=0"} {
 		if !strings.Contains(line, field) {
 			t.Fatalf("no %q in %q", field, line)
 		}

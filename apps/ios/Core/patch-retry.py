@@ -82,9 +82,9 @@ replace_once("handler.go", "\tsource := net.DestinationFromAddr(conn.RemoteAddr(
 # Local saturation drops that datagram only. Keep the error visible to the
 # DNS retirement check below, which requires an actually queued response.
 replace_once("udp_fullcone.go", "type udpConnectionHandler struct {",
-             "type udpConnectionHandler struct {\n\tmobilePort bool")
+             "type udpConnectionHandler struct {\n\tmobilePort *PacketPort")
 replace_once("stack.go", "s.udp = newUdpConnectionHandler(s.handle, s.writeUDP)",
-             "s.udp = newUdpConnectionHandler(s.handle, s.writeUDP)\n\t\t_, s.udp.mobilePort = s.tun.(*PacketPort)")
+             "s.udp = newUdpConnectionHandler(s.handle, s.writeUDP)\n\t\ts.udp.mobilePort, _ = s.tun.(*PacketPort)")
 replace_once("udp_fullcone.go", "if err != nil {\n\t\t\tbuf.ReleaseMulti(mb[i:])",
              "if err != nil && !c.handler.mobileDatagramLost(err) {\n\t\t\tbuf.ReleaseMulti(mb[i:])")
 replace_once("udp_fullcone.go", "err := c.handler.writePacket(p, c.dst, c.src)",
@@ -100,6 +100,7 @@ replace_once("udp_fullcone.go", """\t\tconn = &udpConn{handler: u, queue: newPac
 
 		go u.handleConnection(conn, dst)""", """\t\tisDNS := dst.Port == 53
 		if !reserveUDPHandler(isDNS) {
+			if p := u.mobilePort; p != nil { p.udpRejections.admission.add(isDNS) }
 			data.Release()
 			return
 		}
@@ -131,6 +132,10 @@ replace_once("udp_fullcone.go", "if found {\n\t\tif !conn.queue.push(data)",
              "if found {\n\t\tif dst.Port == 53 || conn.dst.Port == 53 { conn.singleDNS.Store(0) }\n\t\tif !conn.queue.push(data)")
 replace_once("udp_fullcone.go", "// queue the packet for the reader",
              "conn.singleDNS.Store(0)\n\t// queue the packet for the reader")
+# First datagram, existing flow, or a concurrent creator that won the lock.
+replace_exact("proxy/tun/udp_fullcone.go", "if !conn.queue.push(data) {",
+              "if !conn.queue.push(data) {\n\t\t\tif p := u.mobilePort; p != nil { p.udpRejections.queue.add(dst.Port == 53) }",
+              expected=3)
 replace_once("udp_fullcone.go", "err := c.handler.writePacket(b.Bytes(), dst, c.src)",
              "err := c.handler.writePacket(b.Bytes(), dst, c.src)\n\t\tif err == nil && dst.Port == 53 { c.retireAnsweredDNS(b.Bytes()) }")
 replace_once("udp_fullcone.go", "\treturn len(p), nil", "\tc.retireAnsweredDNS(p)\n\treturn len(p), nil")
@@ -563,7 +568,7 @@ replace_exact("transport/internet/splithttp/dialer.go", """\t} else if httpVersi
 \t\t\t\tif err != nil {
 \t\t\t\t\treturn nil, err
 \t\t\t\t}
-\t\t\t\treturn mobileH2Conn{Conn: c}, nil
+\t\t\t\treturn client.mobileConn(c), nil
 \t\t\t},
 \t\t\tProtocols:           &h2Only,
 \t\t\tMaxIdleConns:        2,
@@ -683,6 +688,18 @@ replace_exact(split_runtime, """	for _, manager := range globalDialerMap {
 	}""")
 replace_exact(split_runtime, "\t// A new acquisition now uses a new manager. Existing leases can only",
               "\t// Detached clients cannot be acquired again. Existing leases can only")
+replace_exact(split_runtime, "func (c runtimeRequestContext) Done() <-chan struct{}",
+              """// WithoutCancel preserves the stream's trace and session. Fall back to
+// the owner for its cancellation chain so WithCancel can attach directly
+// without a separate propagation goroutine for every live HTTP stream.
+func (c runtimeRequestContext) Value(key any) any {
+	if v := c.Context.Value(key); v != nil {
+		return v
+	}
+	return c.lifetime.Value(key)
+}
+
+func (c runtimeRequestContext) Done() <-chan struct{}""")
 replace_exact(grpc_runtime, "func RetireRuntimeDialers() int {", """func RetireRuntimeDialers() int {
 	return retireRuntimeDialers(false)
 }
@@ -794,23 +811,6 @@ func (l *runtimeLifetime) Close() {
 	case <-timer.C:
 	}
 }""")
-Path("transport/internet/splithttp/mobile_h2.go").write_text("""package splithttp
-
-import (
-\tgotls "crypto/tls"
-\t"net"
-)
-
-// mobileH2Conn advertises ALPN h2 to Go 1.27 net/http.Transport so REALITY/uTLS
-// connections use HTTP2Config's tight mobile flow-control limits directly.
-type mobileH2Conn struct {
-\tnet.Conn
-}
-
-func (mobileH2Conn) ConnectionState() gotls.ConnectionState {
-\treturn gotls.ConnectionState{NegotiatedProtocol: "h2", HandshakeComplete: true}
-}
-""", encoding="utf-8")
 
 # Clamp XHTTP packet-up upload chunk size & buffered post queue for 50 MiB NE.
 replace_exact("transport/internet/splithttp/config.go", """func (c *Config) GetNormalizedScMaxEachPostBytes() *RangeConfig {
@@ -876,6 +876,9 @@ replace_exact(split_client, """\tgotConn := done.New()
 \t}) }
 \tctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 \t\tGotConn: func(info httptrace.GotConnInfo) {
+\t\t\tif upload, ok := body.(*mobileH2Reader); ok {
+\t\t\t\tupload.progress.attach(info.Conn)
+\t\t\t}
 \t\t\treport(result{remote: info.Conn.RemoteAddr(), local: info.Conn.LocalAddr()})
 \t\t},
 \t})""")
@@ -958,6 +961,20 @@ replace_exact("transport/internet/splithttp/client.go", """    w.mu.Lock()
 # closed. Keep WroteRequest pacing, detached callers, and per-client leases.
 shutil.copyfile(Path(__file__).with_name("mobile_http.go"), "transport/internet/splithttp/mobile_http.go")
 split_dialer = "transport/internet/splithttp/dialer.go"
+shutil.copyfile(Path(__file__).with_name("mobile_h2_progress.go"), "transport/internet/splithttp/mobile_h2_progress.go")
+shutil.copyfile(Path(__file__).with_name("mobile_h2_pipe.go"), "transport/internet/splithttp/mobile_h2_pipe.go")
+replace_exact(split_client, "type DefaultDialerClient struct {",
+              "type DefaultDialerClient struct {\n\tmobileSockets mobileH2Group")
+replace_exact(split_dialer, "var transport http.RoundTripper",
+              "var client *DefaultDialerClient\n\tvar transport http.RoundTripper")
+replace_exact(split_dialer, "client := &DefaultDialerClient{", "client = &DefaultDialerClient{")
+replace_exact(split_dialer, "reader, writer := io.Pipe()", """var reader io.ReadCloser
+	var writer io.WriteCloser
+	if _, native := httpClient.(*DefaultDialerClient); native && httpVersion == "2" && (mode == "stream-one" || mode == "stream-up") {
+		reader, writer = newMobileH2Pipe()
+	} else {
+		reader, writer = io.Pipe()
+	}""")
 # stream-up owns a second request in addition to the download. Retain its
 # cancel handle until the logical connection is fully closed.
 replace_exact("transport/internet/splithttp/connection.go", "type splitConn struct {",

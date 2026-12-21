@@ -23,6 +23,17 @@ var waiting [stages]atomic.Int64
 // Record is set once by the mobile bridge during process initialization.
 var Record func(Stage, int64, int)
 
+type H2Event uint8
+
+const (
+	Buffer H2Event = iota
+	Response
+	Rotate
+)
+
+// Socket numbers are process-local counters, unrelated to destinations.
+var H2 func(event H2Event, socket uint64, pending, unread, scratch int, elapsedMs int64)
+
 func (s Stage) Waiting() int64 { return waiting[s].Load() }
 
 func (s Stage) Start() time.Time {

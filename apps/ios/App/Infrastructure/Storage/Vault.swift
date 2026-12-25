@@ -1,3 +1,4 @@
+import Combine
 import CryptoKit
 import Foundation
 import Security
@@ -62,20 +63,58 @@ enum Vault {
         return jwt
     }
 
-    @MainActor static func identity() throws -> String {
-        if let data = read("installation"), let id = String(data: data, encoding: .utf8), !id.isEmpty {
-            return id
-        }
-        // Never rotate an existing HWID when the keychain is temporarily inaccessible.
-        let id = UUID().uuidString
-        var item = key("installation")
-        item[kSecValueData as String] = Data(id.utf8)
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else {
-            throw ApiError.networkError("Не удалось прочитать HWID. Разблокируйте iPhone и повторите попытку.")
-        }
-        return id
+    static var identityError: ApiError {
+        .networkError(String(localized: "Не удалось получить доступ к HWID. Разблокируйте iPhone и повторите попытку."))
     }
+
+    @MainActor static func identity() throws -> String {
+        do {
+            return try SubscriptionIdentity.installationID(read: { try readChecked("installation") }) { data in
+                var item = key("installation")
+                item[kSecValueData as String] = data
+                item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                let status = SecItemAdd(item as CFDictionary, nil)
+                if status == errSecDuplicateItem { return false }
+                guard status == errSecSuccess else { throw identityError }
+                return true
+            }
+        } catch { throw identityError }
+    }
+
+    // The importer, Settings and outgoing requests share one resolved choice.
+    // Consent for individual external providers remains in their own subscriptions.
+    @MainActor final class SubscriptionHWID: ObservableObject {
+        typealias Mode = SubscriptionIdentity.Mode
+        private let key = "subscription.hwid.mode"
+        @Published private(set) var mode: Mode?
+
+        init() { _ = try? current() }
+
+        func current() throws -> Mode {
+            if let mode { return mode }
+            do {
+                let defaults = UserDefaults.standard
+                let legacy = defaults.object(forKey: "hwid") as? Int
+                let saved = try Vault.readChecked(key)
+                let value = try Mode.restore(saved: saved, legacy: legacy) { data in
+                    try Vault.save(key, data)
+                }
+                if saved != nil && legacy != value.rawValue { defaults.set(value.rawValue, forKey: "hwid") }
+                mode = value
+                return value
+            } catch { throw Vault.identityError }
+        }
+
+        func set(_ value: Mode) throws {
+            guard try current() != value else { return }
+            do { try Vault.save(key, value.stored) }
+            catch { throw Vault.identityError }
+            UserDefaults.standard.set(value.rawValue, forKey: "hwid")
+            mode = value
+        }
+    }
+
+    @MainActor static let subscriptionHWID = SubscriptionHWID()
 
     // MARK: - Encrypted Document Storage (keeps large server libraries out of Keychain SQLite)
 

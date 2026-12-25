@@ -321,6 +321,74 @@ final class ContractsTests: XCTestCase {
         XCTAssertNil(flow.token(from:URL(string:"idrug://auth?jwt=mock")!))
     }
 
+    func testReinstallPreservesSubscriptionModeAndHeaderWithoutDefaults() throws {
+        typealias Mode = SubscriptionIdentity.Mode
+        let official = try XCTUnwrap(URL(string: "https://idrug.pw/api/v1/example"))
+        let external = try XCTUnwrap(URL(string: "https://example.org/feed"))
+        for mode in Mode.allCases {
+            var keychain: Data?
+            let before = try Mode.restore(saved: nil, legacy: mode.rawValue) { keychain = $0 }
+            let saved = try XCTUnwrap(keychain)
+            let after = try Mode.restore(saved: saved, legacy: nil) { _ in XCTFail("Unexpected overwrite") }
+            XCTAssertEqual(before, mode)
+            XCTAssertEqual(after, mode)
+            XCTAssertEqual(try Mode.restore(saved: saved, legacy: 1) { _ in XCTFail() }, mode)
+            func hwid(_ url: URL, _ value: Mode, consent: Bool = false) -> String? {
+                SubscriptionIdentity.headers(url: url, installation: "existing", os: "16",
+                                             partnerHWID: consent, mode: value)["X-Hwid"]
+            }
+            XCTAssertEqual(hwid(official, before), hwid(official, after))
+            XCTAssertNil(hwid(external, after))
+            switch mode {
+            case .disabled:
+                XCTAssertNil(hwid(official, after))
+                XCTAssertNil(hwid(external, after, consent: true))
+            case .installation:
+                XCTAssertEqual(hwid(official, after), "existing")
+            case .domain:
+                XCTAssertEqual(hwid(official, after), SubscriptionIdentity.scopedID(official, "existing"))
+                XCTAssertNotEqual(hwid(official, after), hwid(external, after, consent: true))
+            }
+        }
+    }
+
+    func testHWIDModeFailsClosedOnDamagedRecordOrMigrationFailure() throws {
+        typealias Mode = SubscriptionIdentity.Mode
+        XCTAssertEqual(try Mode.restore(saved: nil, legacy: nil) { _ in XCTFail() }, .installation)
+        for bytes in [Data(), Data([3]), Data([1, 0])] {
+            XCTAssertThrowsError(try Mode.restore(saved: bytes, legacy: 1) { _ in XCTFail() })
+        }
+        XCTAssertThrowsError(try Mode.restore(saved: nil, legacy: -1) { _ in XCTFail() })
+        XCTAssertThrowsError(try Mode.restore(saved: nil, legacy: 0) { _ in throw CocoaError(.fileWriteNoPermission) })
+    }
+
+    func testHWIDReusesStoredValueAndNeverCreatesOnReadError() throws {
+        var stored: Data?
+        let created = try SubscriptionIdentity.installationID(read: { stored }) { stored = $0; return true }
+        XCTAssertNotNil(UUID(uuidString: created))
+        func unexpectedAdd(_: Data) -> Bool { XCTFail("Must not create a replacement ID"); return false }
+        XCTAssertEqual(try SubscriptionIdentity.installationID(read: { stored }, add: unexpectedAdd), created)
+        for bytes in [Data(), Data([0xff])] {
+            XCTAssertThrowsError(try SubscriptionIdentity.installationID(read: { bytes }, add: unexpectedAdd))
+        }
+        XCTAssertThrowsError(try SubscriptionIdentity.installationID(read: {
+            throw CocoaError(.fileReadNoPermission)
+        }, add: unexpectedAdd))
+    }
+
+    func testHWIDCreationRaceUsesOnlyThePersistedWinner() throws {
+        var stored: Data?
+        let id = try SubscriptionIdentity.installationID(read: { stored }) { _ in
+            stored = Data("winner".utf8)
+            return false
+        }
+        XCTAssertEqual(id, "winner")
+        XCTAssertThrowsError(try SubscriptionIdentity.installationID(read: { nil }, add: { _ in false }))
+        XCTAssertThrowsError(try SubscriptionIdentity.installationID(read: { nil }, add: { _ in
+            throw CocoaError(.fileWriteNoPermission)
+        }))
+    }
+
     func testIdentity() {
         func headers(_ name: String,_ consent: Bool = false) -> [String:String] {
             SubscriptionIdentity.headers(url:URL(string:"https://"+name)!,installation:"stored",os:"26",partnerHWID:consent)

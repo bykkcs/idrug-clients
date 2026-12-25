@@ -43,7 +43,8 @@ enum SubscriptionImportSource: Equatable {
 struct SubscriptionImporter: ViewModifier {
     @ObservedObject var client: Client
     @Binding var source: SubscriptionImportSource?
-    @AppStorage("hwid") private var hwid = 1
+    @ObservedObject var preference = Vault.subscriptionHWID
+    private var hwid: Int { (preference.mode ?? .disabled).rawValue }
     @State private var scanned: String?
     @State private var review: SubscriptionInput?
 
@@ -93,6 +94,7 @@ struct SubscriptionImporter: ViewModifier {
                 }
             }
             .task(id: source) { [source] in
+                if source != nil && preference.mode == nil { _ = try? preference.current() }
                 switch source {
                 case .clipboard:
                     guard !Task.isCancelled, self.source == source, let value = paste() else { return }
@@ -181,7 +183,9 @@ struct SubscriptionImporter: ViewModifier {
         var lines: [String] = []
         if let origin = input.origin {
             lines.append(String(localized: "Сервер \(origin)"))
-            if input.external && hwid != 0 {
+            if preference.mode == nil {
+                lines.append(String(localized: "Не удалось получить доступ к HWID. Разблокируйте iPhone и повторите попытку."))
+            } else if input.external && hwid != 0 {
                 lines.append(String(localized: "Для этого сервера создаётся отдельный идентификатор. Токен аккаунта iDrug не передаётся."))
             } else if hwid == 0 {
                 lines.append(String(localized: "Передача HWID отключена в настройках"))

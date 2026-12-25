@@ -30,6 +30,7 @@ extension Client {
     }
 
     private static let localMessages: Set<String> = [
+        String(localized: "Не удалось получить доступ к HWID. Разблокируйте iPhone и повторите попытку."),
         String(localized: "Привязка Google не подтверждена. Проверьте профиль."),
         String(localized: "На iPhone осталась подписка предыдущего аккаунта. Выйдите из него в профиле и повторите вход."),
         String(localized: "Не удалось войти через Google. Проверьте подключение и повторите вход."),

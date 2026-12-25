@@ -68,17 +68,15 @@ public final class ApiClient {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let version = [os.majorVersion, os.minorVersion, os.patchVersion].map(String.init).joined(separator: ".")
-        let mode = UserDefaults.standard.object(forKey: "hwid") as? Int ?? 1
+        let permitted = partnerHWID || SubscriptionIdentity.trusted(url)
+        let mode = permitted ? try Vault.subscriptionHWID.current() : .disabled
         var fields: [String: String]
-        if mode == 0 || (!partnerHWID && !SubscriptionIdentity.trusted(url)) {
+        if mode == .disabled {
             fields = ["User-Agent": "iDrugConnections/\(appVersion) (iOS; private)"]
         } else {
             let identity = try Vault.identity()
-            fields = SubscriptionIdentity.headers(url: url, installation: identity, os: version, partnerHWID: partnerHWID)
-            if mode == 2 && fields["X-Hwid"] != nil {
-                fields["X-Hwid"] = SubscriptionIdentity.scopedID(url, identity)
-                fields["X-Device-Model"] = "iOS"
-            }
+            fields = SubscriptionIdentity.headers(url: url, installation: identity, os: version,
+                                                  partnerHWID: partnerHWID, mode: mode)
         }
         for (k, v) in fields { request.setValue(v, forHTTPHeaderField: k) }
         request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")

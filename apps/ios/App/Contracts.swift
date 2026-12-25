@@ -258,6 +258,43 @@ enum SubscriptionNotice {
 }
 
 enum SubscriptionIdentity {
+    enum Mode: Int, CaseIterable {
+        case disabled = 0, installation = 1, domain = 2
+
+        var stored: Data { Data([UInt8(rawValue)]) }
+
+        /// A reinstall loses UserDefaults. The Keychain copy wins even if a stale
+        /// defaults backup was restored. Only migrate an explicitly saved choice.
+        static func restore(saved: Data?, legacy: Int?, migrate: (Data) throws -> Void) throws -> Mode {
+            if let saved {
+                guard saved.count == 1, let byte = saved.first, let mode = Mode(rawValue: Int(byte)) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                return mode
+            }
+            guard let legacy else { return .installation }
+            guard let mode = Mode(rawValue: legacy) else { throw CocoaError(.fileReadCorruptFile) }
+            try migrate(mode.stored)
+            return mode
+        }
+    }
+
+    /// Only a confirmed missing item permits creation. An add losing a race
+    /// must return the winner's identifier, never the unused candidate.
+    static func installationID(read: () throws -> Data?, add: (Data) throws -> Bool) throws -> String {
+        func decode(_ data: Data) throws -> String {
+            guard let value = String(data: data, encoding: .utf8), !value.isEmpty else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return value
+        }
+        if let stored = try read() { return try decode(stored) }
+        let candidate = UUID().uuidString
+        if try add(Data(candidate.utf8)) { return candidate }
+        guard let stored = try read() else { throw CocoaError(.fileReadNoSuchFile) }
+        return try decode(stored)
+    }
+
     static func trusted(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
               (url.port ?? 443) == 443, let host = url.host?.lowercased() else { return false }
@@ -268,15 +305,15 @@ enum SubscriptionIdentity {
         let scope = "\(url.host?.lowercased() ?? ""):\(url.port ?? 443)"
         return SHA256.hash(data:Data((installation + "|" + scope).utf8)).prefix(16).map { String(format:"%02x",$0) }.joined()
     }
-    static func headers(url: URL, installation: String, os: String, partnerHWID: Bool) -> [String:String] {
+    static func headers(url: URL, installation: String, os: String, partnerHWID: Bool, mode: Mode = .installation) -> [String:String] {
         let trusted = trusted(url)
-        guard trusted || partnerHWID else { return ["User-Agent":"iDrugConnections/1.1.2 (iOS; private)"] }
-        let scoped = scopedID(url,installation)
+        guard mode != .disabled, trusted || partnerHWID else { return ["User-Agent":"iDrugConnections/1.1.2 (iOS; private)"] }
+        let id = trusted && mode == .installation ? installation : scopedID(url, installation)
         let incy = trusted && url.host?.lowercased() == "idrug.pw" && url.path.hasPrefix("/api/v1/")
         let ua = "iDrugConnections/1.1.2 (iOS \(os); Apple iPhone)"
         var fields = ["User-Agent":incy ? "Incy (compatible; \(ua))" : ua,
-                      "X-Hwid":trusted ? installation : scoped, "X-Device-OS":"iOS",
-                      "X-Ver-OS":os,"X-Device-Model":"Apple iPhone"]
+                      "X-Hwid":id, "X-Device-OS":"iOS",
+                      "X-Ver-OS":os,"X-Device-Model":mode == .domain ? "iOS" : "Apple iPhone"]
         if !incy { fields["X-iDrug-Capabilities"] = "full-profiles-v1" }
         return fields
     }

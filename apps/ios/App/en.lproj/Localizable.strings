@@ -330,7 +330,9 @@
 "Разработчик" = "Developer";
 "Разрешите доступ в настройках или выберите фото с QR-кодом." = "Allow camera access in Settings or choose a photo with a QR code.";
 "Режим" = "Mode";
-"Режим HWID" = "HWID mode";
+"HWID подписок" = "Subscription HWID";
+"Повторить чтение HWID" = "Retry reading HWID";
+"Не удалось получить доступ к HWID. Разблокируйте iPhone и повторите попытку." = "Couldn’t access the HWID. Unlock your iPhone and try again.";
 "Режим «Всё через VPN»" = "All traffic via VPN";
 "Режим сайтов" = "Website mode";
 "Реферальная программа" = "Referral program";

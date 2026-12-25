@@ -6,7 +6,7 @@ struct SettingsScreen: View {
     @AppStorage("appearance") private var appearance = 0
     @AppStorage("liveVPN") private var liveVPN = true
     @AppStorage("analytics") private var analytics = false
-    @AppStorage("hwid") private var hwid = 1
+    @ObservedObject var hwid = Vault.subscriptionHWID
     @AppStorage("autoUpdate") private var autoUpdate = true
     @AppStorage("deferLow") private var deferLow = true
     @AppStorage("hours") private var hours = 6
@@ -55,10 +55,24 @@ struct SettingsScreen: View {
                 .onChange(of: analytics) { enabled in
                     AppDelegate.changeAnalytics(enabled)
                 }
-                preferencePicker("Режим HWID", symbol: "iphone", selection: $hwid) {
-                    Text("Не отправлять").tag(0)
-                    Text("ID установки").tag(1)
-                    Text("Отдельный ID для домена").tag(2)
+                if let mode = hwid.mode {
+                    preferencePicker("HWID подписок", symbol: "iphone", selection: Binding(
+                        get: { hwid.mode?.rawValue ?? mode.rawValue },
+                        set: { raw in
+                            guard let value = SubscriptionIdentity.Mode(rawValue: raw) else { return }
+                            do { try hwid.set(value) }
+                            catch { client.warning = client.userMessage(error) }
+                        }
+                    )) {
+                        Text("Не отправлять").tag(0)
+                        Text("ID установки").tag(1)
+                        Text("Отдельный ID для домена").tag(2)
+                    }
+                } else {
+                    Button("Повторить чтение HWID") {
+                        do { _ = try hwid.current() }
+                        catch { client.warning = client.userMessage(error) }
+                    }
                 }
             } header: {
                 Text("Конфиденциальность")

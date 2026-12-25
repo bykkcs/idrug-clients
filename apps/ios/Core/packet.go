@@ -3,6 +3,7 @@ package tun
 import (
 	"io"
 	stdnet "net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -197,7 +198,20 @@ func (p *PacketPort) enqueue(mu *sync.Mutex, q chan []byte, h, b []byte) error {
 	// single FIFO so short packets cannot overtake older segments. Only
 	// downlink has extra slots, bounded to 8 * 256 bytes of packet data.
 	size := len(h) + len(b)
-	if depth := len(q); depth == cap(q) || (depth >= packetQueueDepth && size > shortCap) {
+	limit := cap(q)
+	if size > shortCap {
+		limit = min(limit, packetQueueDepth)
+	}
+	depth := len(q)
+	if depth >= limit && q == p.out {
+		// With GOMAXPROCS=1 a burst can fill the FIFO before a runnable
+		// bridge reader gets a turn. It drains without outMu, so retain
+		// writer order and yield once. TCP may hold its connection lock
+		// here, so never wait for the reader to make progress.
+		runtime.Gosched()
+		depth = len(q)
+	}
+	if depth >= limit {
 		if q == p.in {
 			p.inFull++
 			p.lastIn = time.Now().UnixMilli()

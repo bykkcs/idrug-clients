@@ -2,9 +2,11 @@ package splithttp
 
 import (
 	"context"
+	"errors"
 	"io"
 	stdnet "net"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -44,10 +46,10 @@ type mobileH2Scenario struct {
 	closed           [4]atomic.Bool
 	release          [4]chan struct{}
 	unblock          [4]func()
-	streams          [12]stdnet.Conn // marker is the first payload byte
-	arrived          [12]atomic.Int32
-	written          [12]atomic.Bool
-	hold             [12]bool
+	streams          [13]stdnet.Conn // marker is the first payload byte
+	arrived          [13]atomic.Int32
+	written          [13]atomic.Bool
+	hold             [13]bool
 }
 
 func runMobileH2Scenario(t *testing.T, hold []byte, run func(*mobileH2Scenario)) {
@@ -256,10 +258,22 @@ func (s *mobileH2Scenario) firstRotation(blockWrite bool) {
 	s.checkPool(2)
 }
 
+// A timed-out stream must fail only once, without resubmitting its body
+// or terminating the working streams on the same connection.
+func (s *mobileH2Scenario) expired(first, last byte) {
+	s.t.Helper()
+	for marker := first; marker <= last; marker++ {
+		if _, err := s.streams[marker].Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+			s.t.Fatalf("expected stream %d to expire, got %v", marker, err)
+		}
+		s.stop(marker)
+	}
+}
+
 func TestMobileH2RepeatedStall(t *testing.T) {
 	for _, old := range []string{"pending", "live", "peer_closed"} {
 		t.Run(old, func(t *testing.T) {
-			runMobileH2Scenario(t, []byte{1, 2, 3, 5, 6, 7}, func(s *mobileH2Scenario) {
+			runMobileH2Scenario(t, []byte{1, 2, 3, 5, 6, 7, 12}, func(s *mobileH2Scenario) {
 				s.open(0, 1)
 				s.echo(0, 0)
 				for i := byte(1); i <= 3; i++ {
@@ -289,21 +303,33 @@ func TestMobileH2RepeatedStall(t *testing.T) {
 				time.Sleep(4 * time.Second)
 				s.open(8, 2) // Still inside the rotation cooldown.
 				s.echo(8, 8)
-				time.Sleep(time.Minute)
+				// Check both a live neighbour and the cooldown after the old
+				// waits have expired and left the stream map.
+				time.Sleep(8 * time.Second)
+				synctest.Wait()
+				s.open(11, 2)
+				s.echo(11, 11)
+				s.stop(11)
 				s.echo(4, 105)
+				time.Sleep(time.Minute)
+				// A single new request on this recovered socket can stall again.
+				s.open(12, 2)
+				time.Sleep(6 * time.Second)
+				synctest.Wait()
 				s.checkPool(2)
 				s.open(9, 3)
 				s.echo(9, 9)
 				s.checkPool(3)
 
 				if old == "pending" {
-					s.drain(1, 1, 3)
+					s.expired(1, 3)
 				}
 				if old != "peer_closed" {
 					s.echo(0, 102)
 					s.stop(0)
 				}
-				s.drain(2, 5, 7)
+				s.expired(5, 7)
+				s.drain(2, 12, 12)
 				s.echo(4, 106)
 				s.stop(4)
 				s.stop(8)

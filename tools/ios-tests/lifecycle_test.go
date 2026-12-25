@@ -158,6 +158,46 @@ func (b *unavailableWireBind) Open(uint16) ([]conn.ReceiveFunc, uint16, error) {
 func (*unavailableWireBind) Close() error   { return nil }
 func (*unavailableWireBind) BatchSize() int { return 1 }
 
+func TestMobileTimedReadResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, w := io.Pipe()
+		defer r.Close()
+		defer w.Close()
+		reader := &buf.TimeoutWrapperReader{Reader: buf.NewReader(r)}
+		if data, err := reader.ReadMultiBufferTimeout(time.Second); data != nil || err != buf.ErrReadTimeout {
+			t.Fatalf("expected Xray read timeout, got %v", err)
+		}
+		go func() { _, _ = w.Write([]byte("next")) }()
+		data, err := reader.ReadMultiBufferTimeout(time.Second)
+		defer buf.ReleaseMulti(data)
+		if err != nil || data.String() != "next" {
+			t.Fatalf("read after timeout lost data: %v", err)
+		}
+	})
+}
+
+func TestMobileAWGJunkRange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		port, err := tun.NewTun(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := &applePort{PacketPort: port.(*tun.PacketPort), events: make(chan wg.Event), mtu: 1280}
+		bind := &unavailableWireBind{}
+		d := device.NewDevice(p, bind, device.NewLogger(device.LogLevelSilent, ""))
+		defer d.Close()
+		if err := d.IpcSet("jc=1\njmin=32\njmax=64\ns4=8\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.IpcSet("jc=1\njmin=64\njmax=32\n"); err == nil {
+			t.Fatal("accepted inverted junk range")
+		}
+		if bind.attempts != 0 {
+			t.Fatal("profile validation opened the network")
+		}
+	})
+}
+
 func TestMobileRebindAfterUpFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		port, err := tun.NewTun(nil)

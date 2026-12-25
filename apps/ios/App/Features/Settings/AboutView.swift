@@ -36,9 +36,9 @@ struct AboutView: View {
                 .accessibilityAddTraits(.isHeader)
                 .textSelection(.enabled)
 
-                LabeledContent("Xray-core", value: "26.10.21")
+                LabeledContent("Xray-core", value: "26.11.9")
                     .labeledContentStyle(AdaptiveValueStyle())
-                LabeledContent("AmneziaWG", value: "3.1.20260814")
+                LabeledContent("AmneziaWG", value: "3.1.20261221")
                     .labeledContentStyle(AdaptiveValueStyle())
                     .accessibilityIdentifier("about.amnezia")
                 Button {

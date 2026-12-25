@@ -27,14 +27,16 @@ func TestMobileH2Interop(t *testing.T) {
 	xerrors.LogInfo(t.Context(), "testing XHTTP interoperability over net.Pipe")
 	for _, mode := range []string{"stream-one", "stream-up"} {
 		for _, placement := range []string{PlacementPath, PlacementHeader} {
-			t.Run(mode+"/"+placement, func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) { testXrayH2Interop(t, mode, placement) })
-			})
+			for _, method := range []string{http.MethodPost, http.MethodOptions} {
+				t.Run(mode+"/"+placement+"/"+method, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) { testXrayH2Interop(t, mode, placement, method) })
+				})
+			}
 		}
 	}
 }
 
-func testXrayH2Interop(t *testing.T, mode, placement string) {
+func testXrayH2Interop(t *testing.T, mode, placement, method string) {
 	const padding = 128
 	cfg := &Config{
 		Mode: mode, Host: "edge.invalid", Path: "/mobile/client path?group=alpha%2Fbeta",
@@ -42,6 +44,11 @@ func testXrayH2Interop(t *testing.T, mode, placement string) {
 		XPaddingBytes:        &RangeConfig{From: padding, To: padding},
 		ScStreamUpServerSecs: &RangeConfig{From: 1, To: 1},
 		SessionIDPlacement:   placement,
+	}
+	// Keep the default POST path and check that OPTIONS reaches the Xray
+	// uplink handler instead of being consumed as a CORS preflight.
+	if method != http.MethodPost {
+		cfg.UplinkHTTPMethod = method
 	}
 	if placement == PlacementHeader {
 		cfg.XPaddingObfsMode = true
@@ -73,7 +80,7 @@ func testXrayH2Interop(t *testing.T, mode, placement string) {
 		if r.URL.Path != path || seq != "" || r.UserAgent() != "XHTTP test/1" || r.Header.Get("X-Profile") != "ios" {
 			t.Errorf("invalid XHTTP path or metadata for %s", r.Method)
 		}
-		if grpc := r.Header.Get("Content-Type") == "application/grpc"; grpc != (r.Method == http.MethodPost) {
+		if grpc := r.Header.Get("Content-Type") == "application/grpc"; grpc != (r.Method == method) {
 			t.Errorf("wrong content type for %s", r.Method)
 		}
 		pad, _ := cfg.ExtractXPaddingFromRequest(r, cfg.XPaddingObfsMode)
@@ -125,15 +132,15 @@ func testXrayH2Interop(t *testing.T, mode, placement string) {
 	defer peer.Close()
 	a := <-requests
 	if mode == "stream-one" {
-		if a.method != http.MethodPost || a.session != "" {
-			t.Fatal("stream-one must use a single sessionless POST")
+		if a.method != method || a.session != "" {
+			t.Fatal("stream-one must use a single sessionless uplink")
 		}
 	} else {
 		b := <-requests
-		if a.method == http.MethodPost {
+		if a.method == method {
 			a, b = b, a
 		}
-		if a.method != http.MethodGet || b.method != http.MethodPost || a.session == "" || a.session != b.session {
+		if a.method != http.MethodGet || b.method != method || a.session == "" || a.session != b.session {
 			t.Fatal("download and upload did not share the same session")
 		}
 		if _, ok := server.sessions.Load(a.session); !ok {

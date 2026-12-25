@@ -60,7 +60,7 @@ func (p *Pool) Open(ctx context.Context, req *http.Request, mode Mode, transport
 				code = -2
 			}
 		}
-		mobileevents.Connect.End(start, code)
+		mobileevents.Connect.EndContext(ctx, start, code)
 	}()
 	header, listBytes, err := encodeHeaders(req)
 	if err != nil {
@@ -111,6 +111,7 @@ func (p *Pool) Open(ctx context.Context, req *http.Request, mode Mode, transport
 				if len(p.sockets) < maxSockets && c.shouldDrain(p.lastRotation) {
 					p.lastRotation = time.Now()
 					c.draining = true
+					c.work.Signal()
 					c.mu.Unlock()
 					continue
 				}
@@ -240,7 +241,7 @@ func (p *Pool) Close() {
 // from a different socket cannot hide its stall. An upload-only POST may
 // legitimately receive no response until EOF.
 func (c *socket) shouldDrain(last time.Time) bool {
-	if len(c.streams) < 3 {
+	if len(c.streams) < 3 && c.watch.waiting == 0 && !c.watch.expired {
 		return false
 	}
 	now := time.Now()
@@ -248,14 +249,16 @@ func (c *socket) shouldDrain(last time.Time) bool {
 		return false
 	}
 	pending, unread, slow := 0, 0, 0
-	var age time.Duration
+	var age, stagedAge time.Duration
 	for _, s := range c.streams {
 		if s.mode != Duplex || s.responded || s.firstWrite.IsZero() {
 			continue
 		}
 		pending++
-		if !s.sentData {
+		if s.stagedAt.IsZero() {
 			unread++
+		} else {
+			stagedAge = max(stagedAge, now.Sub(s.stagedAt))
 		}
 		wait := now.Sub(s.firstWrite)
 		if wait >= headerDelay {
@@ -263,7 +266,14 @@ func (c *socket) shouldDrain(last time.Time) bool {
 		}
 		age = max(age, wait)
 	}
-	if slow < 3 {
+	// A single missing response matters too. An ACK buys a small grace
+	// period on a responsive connection. Retain the grouped-write check for
+	// a blocked writer that hasn't handed any DATA to the transport yet.
+	threshold := headerDelay
+	if c.watch.acked {
+		threshold = responsiveDelay
+	}
+	if slow < 3 && stagedAge < threshold && !c.watch.expired {
 		return false
 	}
 	if _, _, ok := idrugpath.Physical.Snapshot(); !ok {

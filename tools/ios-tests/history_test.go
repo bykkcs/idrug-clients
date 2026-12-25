@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -9,8 +11,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/observatory"
+	"github.com/xtls/xray-core/app/observatory/burst"
 	"github.com/xtls/xray-core/common/mobileevents"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/tun"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/splithttp"
+	"github.com/xtls/xray-core/transport/internet/splithttp/streamh2"
+	"github.com/xtls/xray-core/transport/internet/tagged"
 )
 
 func historyAppend(t *testing.T, s *eventFiles, at time.Time, text string) {
@@ -224,6 +236,74 @@ func TestMobileHistoryEventKind(t *testing.T) {
 			t.Errorf("unsafe or unexpected event kind %q, want %q", got, want)
 		}
 	}
+}
+
+type historyOutbounds struct{ outbound.Manager }
+
+func (historyOutbounds) Type() any                     { return outbound.ManagerType() }
+func (historyOutbounds) Select(tags []string) []string { return tags }
+
+type historyDialer struct{ routing.Dispatcher }
+
+func (historyDialer) Type() any { return routing.DispatcherType() }
+
+// Use the real tagged dialer, failing both XHTTP open paths before any network I/O.
+func (historyDialer) Dispatch(ctx context.Context, _ xnet.Destination) (*transport.Link, error) {
+	var pool streamh2.Pool
+	_, _ = pool.Open(ctx, nil, streamh2.Duplex, nil)
+	var client splithttp.DefaultDialerClient
+	_, _, _, _ = client.OpenStream(ctx, "http://private.invalid/%zz", "", nil, false)
+	return nil, net.ErrClosed
+}
+
+func TestMobileHistoryConnectSource(t *testing.T) {
+	const url = "https://private.invalid/probe?key=private"
+	tags := []string{"private-tag"}
+	a := &eventArchive{queue: make(chan archiveCommand, 8)}
+	previous := archive.Swap(a)
+	defer archive.Store(previous)
+	check := func(source string) {
+		t.Helper()
+		for range 2 {
+			select {
+			case item := <-a.queue:
+				if !strings.HasPrefix(item.text, "wait stage=xhttp.connect elapsedMs=") ||
+					!strings.HasSuffix(item.text, " code=-1 source="+source) || strings.Contains(item.text, "private") {
+					t.Fatalf("unexpected connect event %q, want %s", item.text, source)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("missing connect event", source)
+			}
+		}
+	}
+
+	instance := new(core.Instance)
+	dialer := historyDialer{}
+	if err := instance.AddFeature(historyOutbounds{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.AddFeature(dialer); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(t.Context(), core.XrayKey(1), instance)
+	observer, err := observatory.New(ctx, &observatory.Config{SubjectSelector: tags, ProbeUrl: url})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Close()
+	if err := observer.Start(); err != nil {
+		t.Fatal(err)
+	}
+	check("observatory")
+	// The same tag and destination alone must never qualify as a probe.
+	_, _ = tagged.Dialer(ctx, dialer, xnet.TCPDestination(xnet.DomainAddress("private.invalid"), 443), tags[0])
+	check("other")
+	ping := burst.NewHealthPing(ctx, dialer, &burst.HealthPingConfig{Destination: url})
+	defer ping.StopScheduler()
+	if err := ping.Check(tags); err != nil {
+		t.Fatal(err)
+	}
+	check("observatory")
 }
 
 func TestMobileHistoryQueue(t *testing.T) {

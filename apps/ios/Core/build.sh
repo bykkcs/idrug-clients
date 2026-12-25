@@ -1,6 +1,6 @@
 set -euo pipefail
 root=$PWD
-version=v1.260327.1-0.20261021115930-1b1647cd9ddf
+version=v1.260327.1-0.20261109052709-676eaf66f8f0
 mkdir -p build
 cd build
 go mod download -json github.com/xtls/xray-core@$version >module.json || { cat module.json; exit 1; }
@@ -97,7 +97,7 @@ cp "$root/Core/diag.go" mobile/diag.go
 cp "$root/Core/ipc.go" mobile/ipc.go
 cp "$root/Core/awg.go" mobile/awg.go
 cp "$root/Core/awg_ios.go" mobile/awg_ios.go
-go get github.com/amnezia-vpn/amneziawg-go/v3/device@v3.1.20260814
+go get github.com/amnezia-vpn/amneziawg-go/v3/device@v3.1.20261221
 export GOOS=ios GOARCH=arm64 CGO_ENABLED=1
 for sdk in iphoneos iphonesimulator; do
   if [[ ${IOS_SIMULATOR_ONLY:-0} == 1 && $sdk == iphoneos ]]; then continue; fi

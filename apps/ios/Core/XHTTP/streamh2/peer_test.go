@@ -94,6 +94,7 @@ type downloadPeer struct {
 	w              *http2.Framer
 	credit, resets map[uint32]int
 	requests       []uint32
+	probes         [][8]byte
 	resume         <-chan struct{}
 	closed         bool
 }
@@ -126,6 +127,9 @@ func (p *downloadPeer) serve(t *testing.T, conn net.Conn) {
 		case *http2.HeadersFrame:
 			p.requests = append(p.requests, f.StreamID)
 		case *http2.PingFrame:
+			if !f.IsAck() {
+				p.probes = append(p.probes, f.Data)
+			}
 			if p.resume != nil && f.IsAck() && f.Data[0] == 1 {
 				<-p.resume
 			}
@@ -144,13 +148,18 @@ type downloadFixture struct {
 
 func (d *downloadFixture) open(t *testing.T) *Stream {
 	t.Helper()
-	return openDownload(t, &d.pool, &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+	return openDownload(t, &d.pool, d.transport(t))
+}
+
+func (d *downloadFixture) transport(t *testing.T) *http.Transport {
+	t.Helper()
+	return &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
 		client, peer := net.Pipe()
 		p := &downloadPeer{w: http2.NewFramer(peer, nil), credit: map[uint32]int{}, resets: map[uint32]int{}}
 		d.peers = append(d.peers, p)
 		go p.serve(t, peer)
 		return client, nil
-	}})
+	}}
 }
 
 func (p *downloadPeer) headers(t *testing.T, s *Stream, status string) {

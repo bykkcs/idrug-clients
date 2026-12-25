@@ -54,20 +54,27 @@ func init() {
 		if a == nil {
 			return
 		}
-		names := [...]string{"open", "response", "rotate"}
+		names := [...]string{"open", "response", "rotate", "probe", "expire", "probeAck"}
 		if int(event) < len(names) {
 			a.add(fmt.Sprintf("h2 event=%s socket=%d pending=%d unread=%d frameBytes=%d elapsedMs=%d",
 				names[event], socket, pending, unread, scratch, elapsedMs))
 		}
 	}
-	mobileevents.Record = func(stage mobileevents.Stage, elapsed int64, code int) {
+	mobileevents.Record = func(stage mobileevents.Stage, elapsed int64, code int, observatory bool) {
 		a := archive.Load()
 		if a == nil {
 			return
 		}
 		names := [...]string{"dns", "xhttp.connect", "xhttp.headers", "xhttp.postHeaders", "xhttp.postBody"}
 		if int(stage) < len(names) {
-			a.add(fmt.Sprintf("wait stage=%s elapsedMs=%d code=%d", names[stage], elapsed, code))
+			var source string
+			if stage == mobileevents.Connect {
+				source = " source=other"
+				if observatory {
+					source = " source=observatory"
+				}
+			}
+			a.add(fmt.Sprintf("wait stage=%s elapsedMs=%d code=%d%s", names[stage], elapsed, code, source))
 		}
 	}
 }

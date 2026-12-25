@@ -161,7 +161,9 @@ func (c *socket) take(s *Stream, scratch *dataBuffer) (f outgoing, ok bool) {
 		f.kind = http2.FrameData
 		scratch.stage(s.id, s.out[:n])
 		f.payload = *scratch
-		s.sentData = true
+		if s.mode == Duplex && !s.responded && s.stagedAt.IsZero() {
+			c.watchHeaders(s)
+		}
 		s.out = s.out[n:]
 		s.sendWindow -= int64(n)
 		c.sendWindow -= int64(n)

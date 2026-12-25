@@ -20,6 +20,8 @@ func (c *socket) receive() {
 
 func (c *socket) readLoop() error {
 	r := http2.NewFramer(nil, bufio.NewReaderSize(c.wire, frameBytes))
+	// accept consumes the frame synchronously and copies DATA to owned pages.
+	r.SetReuseFrames()
 	r.SetMaxReadFrameSize(frameBytes)
 	r.MaxHeaderListSize = headerLimit
 	r.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
@@ -99,6 +101,8 @@ func (c *socket) accept(f http2.Frame) error {
 			c.control(control{kind: http2.FramePing, ping: x.Data, ack: true})
 		} else if x.Data == c.pingValue {
 			c.pingSent = false
+		} else {
+			c.probeAck(x.Data)
 		}
 	case *http2.GoAwayFrame:
 		c.draining = true
@@ -214,6 +218,7 @@ func (c *socket) response(s *Stream, f *http2.MetaHeadersFrame) {
 			now := time.Now()
 			first := c.lastHeader.IsZero()
 			c.lastHeader = now
+			c.watch.expired = false
 			var age time.Duration
 			if !s.firstWrite.IsZero() {
 				age = now.Sub(s.firstWrite)
@@ -225,7 +230,7 @@ func (c *socket) response(s *Stream, f *http2.MetaHeadersFrame) {
 						continue
 					}
 					pending++
-					if !other.sentData {
+					if other.stagedAt.IsZero() {
 						unread++
 					}
 				}

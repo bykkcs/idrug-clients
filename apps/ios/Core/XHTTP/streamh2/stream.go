@@ -47,6 +47,7 @@ type socket struct {
 	sendWindow, initialSend        int64
 	receiveWindow, credit          int
 	lastHeader                     time.Time
+	watch                          headerWatch
 	idle                           *time.Timer
 	pingInterval                   time.Duration
 	lastRead                       time.Time
@@ -68,7 +69,8 @@ type Stream struct {
 	headers                       []byte
 	listBytes                     uint32
 	waiting, firstWrite           time.Time
-	responded, sentData           bool
+	responded, probed             bool
+	stagedAt                      time.Time
 	responseLength                int64
 	out                           []byte
 	in                            pages
@@ -183,6 +185,10 @@ func (s *Stream) Write(src []byte) (int, error) {
 	s.out = nil
 	if n < len(src) {
 		if s.err == nil {
+			if s.stagedAt.IsZero() {
+				// No DATA reached the writer before this caller's deadline.
+				s.firstWrite = time.Time{}
+			}
 			return n, os.ErrDeadlineExceeded
 		}
 		return n, s.err
@@ -226,6 +232,9 @@ func (s *Stream) Close() error {
 
 func (s *Stream) endWait(code int) {
 	if !s.waiting.IsZero() {
+		if !s.stagedAt.IsZero() {
+			s.c.unwatchHeaders(s)
+		}
 		mobileevents.Headers.End(s.waiting, code)
 		s.waiting = time.Time{}
 	}
@@ -274,6 +283,11 @@ func (c *socket) end(s *Stream, err error, reset bool) {
 	delete(c.streams, s.id)
 	s.changed.Broadcast()
 	if len(c.streams) == 0 && c.err == nil {
+		// Retire an empty, unresponsive socket even if no further Open
+		// arrives. The writer flushes CANCEL before closing the wire.
+		if c.watch.expired {
+			c.draining = true
+		}
 		if !c.draining {
 			c.idle = time.AfterFunc(idleTimeout, func() {
 				c.mu.Lock()

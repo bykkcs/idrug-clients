@@ -103,7 +103,10 @@ func TestMobileH2OfflineAndJournal(t *testing.T) {
 	for i := range 3 {
 		s := c.openLocked([]byte{1}, 1, Duplex)
 		s.firstWrite = time.Now().Add(-4 * time.Second)
-		s.sentData = i != 0
+		if i != 0 {
+			c.watchHeaders(s)
+			s.stagedAt = s.firstWrite
+		}
 	}
 	c.openLocked([]byte{1}, 1, Upload).firstWrite = time.Now()
 	c.openLocked([]byte{1}, 1, Duplex) // no bytes to send

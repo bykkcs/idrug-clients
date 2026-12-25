@@ -261,6 +261,61 @@ func TestMobilePacketConcurrentReserve(t *testing.T) {
 	}
 }
 
+// Match the extension's single Go processor and 32-packet bridge reads.
+// The reader becomes runnable before the second burst. Scheduling order
+// can vary, so check progress over the whole burst.
+func TestMobilePacketBurstDrain(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	for _, tc := range []struct{ size, limit int }{{1400, 64}, {96, 72}} {
+		t.Run(fmt.Sprint(tc.size), func(t *testing.T) {
+			p := mobilePacketPort(t)
+			frame := make([]byte, tc.size)
+			const batch = 32
+			dst := make([]byte, batch*tc.size)
+			var sizes [batch]uint16
+			var accepted []byte
+			for i := range tc.limit {
+				frame[0] = byte(i)
+				if err := p.WritePacket(frame[:40], frame[40:]); err != nil {
+					t.Fatal(err)
+				}
+				accepted = append(accepted, frame[0])
+			}
+			done := make(chan int, 1)
+			go func() { done <- p.ReadBatch(dst, sizes[:]) }()
+			for i := range batch {
+				frame[0] = byte(tc.limit + i)
+				if err := p.WritePacket(frame[:40], frame[40:]); err == nil {
+					accepted = append(accepted, frame[0])
+				} else if err != io.ErrShortWrite {
+					t.Fatal(err)
+				}
+			}
+			if n := <-done; n != batch || len(accepted) == tc.limit {
+				t.Fatalf("read %d packets, admitted %d from second burst", n, len(accepted)-tc.limit)
+			}
+			for i, n := range sizes {
+				if int(n) != tc.size || dst[i*tc.size] != accepted[i] {
+					t.Fatalf("batch order at %d", i)
+				}
+			}
+			for _, want := range accepted[batch:] {
+				if v, err := p.ReadOutput(dst); err != nil || len(v) != tc.size || v[0] != want {
+					t.Fatalf("output %d: size %d, err %v", want, len(v), err)
+				}
+			}
+			drops := uint64(tc.limit + batch - len(accepted))
+			var shorts uint64
+			if tc.size <= 256 {
+				shorts = drops
+			}
+			if in, out, short := p.QueueDrops(); in != 0 || out != drops || short != shorts {
+				t.Fatalf("unexpected drops: %d / %d / %d", in, out, short)
+			}
+		})
+	}
+}
+
 func TestMobilePacketUplinkDrops(t *testing.T) {
 	p := mobilePacketPort(t)
 	for range 63 {
@@ -290,6 +345,13 @@ func TestMobilePacketClose(t *testing.T) {
 			}
 			if p.ReadBatch(make([]byte, 1), make([]uint16, 1)) != 0 {
 				t.Fatal("expected a pending packet")
+			}
+		} else if attempt%4 == 3 {
+			// Also race Close against a writer at the short-packet limit.
+			for range 72 {
+				if err := p.WritePacket(nil, src); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 

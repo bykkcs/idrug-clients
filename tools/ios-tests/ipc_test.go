@@ -155,13 +155,18 @@ func TestMobileDiagnostics(t *testing.T) {
 	mobileevents.DNS.End(mobileevents.DNS.Start(), 2)
 	mobileevents.Headers.End(mobileevents.Headers.Start().Add(-time.Second), 200)
 	mobileevents.H2(mobileevents.Rotate, 7, 3, 1, 16384, 3700)
+	mobileevents.H2(mobileevents.Probe, 8, 1, 0, 16384, 2000)
+	mobileevents.H2(mobileevents.ProbeACK, 8, 1, 0, 16384, 120)
+	mobileevents.H2(mobileevents.Expire, 8, 1, 0, 16384, 10000)
 	if !strings.Contains(request("/history?before=0", "wrong", 0), "403") {
 		t.Fatal("history did not require a valid session")
 	}
 	history := request("/history?before=0", token, 0)
 	if strings.Contains(history, "private.example.invalid") || !strings.Contains(history, "core failed to query") ||
 		!strings.Contains(history, "stage=dns elapsedMs=") || !strings.Contains(history, "stage=xhttp.headers elapsedMs=") ||
-		!strings.Contains(history, "h2 event=rotate socket=7 pending=3 unread=1 frameBytes=16384 elapsedMs=3700") {
+		!strings.Contains(history, "h2 event=rotate socket=7 pending=3 unread=1 frameBytes=16384 elapsedMs=3700") ||
+		!strings.Contains(history, "h2 event=probe socket=8 ") || !strings.Contains(history, "h2 event=probeAck socket=8 ") ||
+		!strings.Contains(history, "h2 event=expire socket=8 ") {
 		t.Fatal("missing or unsafe history events")
 	}
 	clearTo := fmt.Sprintf("/history?clearTo=%d", time.Now().UnixMilli())

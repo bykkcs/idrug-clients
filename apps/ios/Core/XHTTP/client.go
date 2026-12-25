@@ -70,10 +70,10 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 				code = -1
 			}
 			ready <- r
-			mobileevents.Connect.End(connecting, code)
+			mobileevents.Connect.EndContext(ctx, connecting, code)
 		})
 	}
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
 			report(result{remote: info.Conn.RemoteAddr(), local: info.Conn.LocalAddr()})
 		},
@@ -83,7 +83,7 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 	if body != nil {
 		method = c.transportConfig.GetNormalizedUplinkHTTPMethod() // stream-up/one
 	}
-	streamCtx, streamCancel := context.WithCancel(c.requestContext(ctx))
+	streamCtx, streamCancel := context.WithCancel(c.requestContext(traceCtx))
 	req, err := http.NewRequestWithContext(streamCtx, method, url, body)
 	if err != nil {
 		report(result{err: err})

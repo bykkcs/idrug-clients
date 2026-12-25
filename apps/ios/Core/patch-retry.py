@@ -530,7 +530,7 @@ replace_exact("common/buf/io.go", """\ttimeout := make(chan struct{})
 \t\t}
 \t\treturn r.mb, r.err
 \tcase <-timeout:
-\t\treturn nil, nil
+\t\treturn nil, ErrReadTimeout
 \t}""", """\ttimer := time.NewTimer(duration)
 \tdefer timer.Stop()
 \tselect {
@@ -541,7 +541,7 @@ replace_exact("common/buf/io.go", """\ttimeout := make(chan struct{})
 \t\t}
 \t\treturn r.mb, r.err
 \tcase <-timer.C:
-\t\treturn nil, nil
+\t\treturn nil, ErrReadTimeout
 \t}""")
 
 # 9. Install the iOS XHTTP client as source files, including its independent
@@ -1080,7 +1080,7 @@ replace_exact("app/dns/cache_controller.go", """func (c *CacheController) CacheC
 \texpiredKeys, err := c.collectExpiredKeys()""")
 
 # 12. Bound proxy/dns idle timeout (10s), cap concurrent hijacked IP lookups (24),
-# skip spawning response goroutine unless upstream conn is actually used, and fix error return.
+# skip spawning response goroutine unless upstream conn is actually used.
 shutil.copyfile(Path(__file__).with_name("mobile_dns_test.go"), "proxy/dns/mobile_dns_test.go")
 replace_exact("proxy/dns/dns.go", """func (c *outboundConn) Close() error {
 \tc.access.Lock()
@@ -1349,16 +1349,6 @@ replace_exact("proxy/dns/dns.go", """\t\tAuthoritative:      true,
 \tbuilder.EnableCompression()
 \tcommon.Must(builder.StartQuestions())
 \tcommon.Must(builder.Question(""")
-replace_exact("proxy/dns/dns.go", """\tif err != nil {
-\t\terrors.LogInfoInner(context.Background(), err, "pack message")
-\t\tb.Release()
-\t\ttimer.SetTimeout(0)
-\t}""", """\tif err != nil {
-\t\terrors.LogInfoInner(context.Background(), err, "pack message")
-\t\tb.Release()
-\t\ttimer.SetTimeout(0)
-\t\treturn
-\t}""")
 
 # 13. Validate QUIC long-header + version BEFORE allocating 32 KiB + 8 KiB buffers on every UDP/DNS packet.
 replace_exact("common/protocol/quic/sniff.go", """func SniffQUIC(b []byte) (*SniffHeader, error) {
@@ -1515,6 +1505,12 @@ replace_exact("app/observatory/observer.go", """\thttpTransport := http.Transpor
 \t\t\treturn nil, nil
 \t\t},""")
 
+# Tag only the probe's routed dial, after burst restores the request owner.
+for path, owner in (("app/observatory/observer.go", "tracked"),
+                    ("app/observatory/burst/ping.go", "pingDialContext(ctx)")):
+    replace_exact(path, 'import (\n', 'import (\n\t"github.com/xtls/xray-core/common/mobileevents"\n')
+    replace_exact(path, f"tagged.Dialer({owner},", f"tagged.Dialer(mobileevents.WithObservatory({owner}),")
+
 # 18. Route access/DNS through the mobile handler only during opt-in diagnostics.
 replace_exact("app/log/log.go", "switch msg := msg.(type) {", """switch msg.(type) {
     case *log.AccessMessage, *log.DNSLog:
@@ -1554,7 +1550,6 @@ func (g *Instance) severityLocked() log.Severity {
 print("patch-retry.py: applying mobile radio/policy/timer hardening (patches 19-20)...")
 
 # 19. Disable Chrome's hardcoded 45s OS SO_KEEPALIVE on outbound TCP sockets (major standby radio wakelock)
-# and fix upstream Xray's swapped TCP_KEEPALIVE / sysTCP_KEEPINTVL bug on Darwin.
 replace_exact("transport/internet/system_dialer.go", """\t// Chrome defaults
 \tkeepAliveConfig := net.KeepAliveConfig{
 \t\tEnable:   true,
@@ -1577,26 +1572,6 @@ replace_exact("transport/internet/system_dialer.go", """\t\tif sockopt.TcpKeepAl
 \t\t\tkeepAliveConfig.Enable = true
 \t\t\tkeepAliveConfig.Idle = time.Duration(sockopt.TcpKeepAliveIdle) * time.Second
 \t\t}""")
-replace_exact("transport/internet/sockopt_darwin.go", """\t\t\tif config.TcpKeepAliveIdle > 0 {
-\t\t\t\tif err := unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_KEEPALIVE, int(config.TcpKeepAliveInterval)); err != nil {
-\t\t\t\t\treturn errors.New("failed to set TCP_KEEPINTVL", err)
-\t\t\t\t}
-\t\t\t}
-\t\t\tif config.TcpKeepAliveInterval > 0 {
-\t\t\t\tif err := unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, sysTCP_KEEPINTVL, int(config.TcpKeepAliveIdle)); err != nil {
-\t\t\t\t\treturn errors.New("failed to set TCP_KEEPIDLE", err)
-\t\t\t\t}
-\t\t\t}""", """\t\t\tif config.TcpKeepAliveIdle > 0 {
-\t\t\t\tif err := unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_KEEPALIVE, int(config.TcpKeepAliveIdle)); err != nil {
-\t\t\t\t\treturn errors.New("failed to set TCP_KEEPALIVE", err)
-\t\t\t\t}
-\t\t\t}
-\t\t\tif config.TcpKeepAliveInterval > 0 {
-\t\t\t\tif err := unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, sysTCP_KEEPINTVL, int(config.TcpKeepAliveInterval)); err != nil {
-\t\t\t\t\treturn errors.New("failed to set TCP_KEEPINTVL", err)
-\t\t\t\t}
-\t\t\t}""", expected=2)
-
 # 20. Apply mobile SessionDefault policy (so level!=0 profiles cannot escape 45s idle / 4s handshake),
 # stop UDP blackhole from hoarding QUIC goroutines & UDP slots for 30-90s, and always stop ActivityTimer on exit.
 replace_exact("features/policy/policy.go", """\t\t\tHandshake:      time.Second * 60,

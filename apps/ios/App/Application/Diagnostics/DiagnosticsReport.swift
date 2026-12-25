@@ -7,7 +7,7 @@ extension Client {
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         let killSwitch = UserDefaults.standard.bool(forKey: "killSwitch")
         var lines = [
-            "iDrug Connections iOS \(version) (\(build)) · Xray 26.10.21 · AmneziaWG 3.1.20260814",
+            "iDrug Connections iOS \(version) (\(build)) · Xray 26.11.9 · AmneziaWG 3.1.20261221",
             "\(label) · \(ProcessInfo.processInfo.operatingSystemVersionString)",
             "KillSwitch=\(killSwitch) · verbose=\(log.coreLogVerbose)",
             "SmartGeo=\(geoSummary)"

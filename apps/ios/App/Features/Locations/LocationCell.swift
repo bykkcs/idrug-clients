@@ -8,10 +8,9 @@ struct LocationRows: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
     let client: Client
     let servers: [LocationRow]
-    let useGrid: Bool
+    let gridColumns: Int
     let selectedID: String
     let activeID: String?
     let generation: UUID?
@@ -29,18 +28,16 @@ struct LocationRows: View {
     private var latency: [String: Int] { readings.values }
 
     var body: some View {
-        if useGrid {
+        if gridColumns > 1 {
             // Give List a separate, reusable row per group of tiles. The last row
             // keeps empty columns so a lone entry has the same width as the rest.
-            let columns = verticalSizeClass == .compact ? 3 : 2
-            ForEach(LocationGridRows(servers, columns: columns)) { row in
-                HStack(spacing: 10) {
-                    ForEach(0..<columns, id: \.self) { column in
+            ForEach(LocationGridRows(servers, columns: gridColumns)) { row in
+                HStack(spacing: LocationGridRows.spacing) {
+                    ForEach(0..<gridColumns, id: \.self) { column in
                         let index = row.index + column
                         if index < servers.count {
                             let item = servers[index]
-                            let display = item.displayName
-                            serverGridCard(item, display: display)
+                            serverGridCard(item)
                                 .modifier(removal(for: item))
                                 .id(item.id)
                                 .frame(minWidth: 0, maxWidth: .infinity)
@@ -59,8 +56,7 @@ struct LocationRows: View {
             }
         } else {
             ForEach(servers) { item in
-                let display = item.displayName
-                serverRow(item, display: display).modifier(removal(for: item))
+                serverRow(item).modifier(removal(for: item))
             }
         }
     }
@@ -115,37 +111,70 @@ struct LocationRows: View {
         .foregroundStyle(.secondary)
     }
 
-    private func serverGridCard(_ item: LocationRow, display: ServerDisplayName) -> some View {
+    @ViewBuilder private func markers(_ item: LocationRow, selected: Bool) -> some View {
+        if item.favorite {
+            Image(systemName: "star.fill")
+                .font(.caption)
+                .foregroundStyle(Color.drugLeaf)
+                .fixedSize()
+                .accessibilityLabel("Избранное")
+        }
+        if selected && markSelection {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize()
+                .accessibilityHidden(true) // The button already has the selected trait.
+        }
+    }
+
+    private func serverGridCard(_ item: LocationRow) -> some View {
+        let display = item.displayName
         let selected = item.id == selectedID
         let connectedHere = activeID == item.id
-        let accent = connectedHere ? Color.drugLime : Color.drugLeaf
+        let title = display.title
 
-        return ZStack(alignment: .topTrailing) {
+        // Keep the entire header and the entire body independently actionable.
+        // A trailing menu column would leave a dead strip beside the title.
+        return VStack(spacing: 0) {
+            Menu {
+                Section {
+                    serverMenuButtons(item)
+                } header: {
+                    Text(verbatim: title)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(verbatim: display.icon).font(.title2).fixedSize()
+                    markers(item, selected: selected)
+                    Spacer(minLength: 0)
+                    Image(systemName: "ellipsis")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(Color.secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .padding(.leading, 12)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .menuOrder(.fixed)
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Действия для \(title)")
+            .accessibilityValue(item.favorite ? Text("Избранное") : Text(""))
+            .accessibilityIdentifier("locations.tile.menu")
+
             Button {
                 guard client.library.generation == generation else { return }
                 select(item.id)
             } label: {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 4) {
-                        Text(verbatim: display.icon).font(.title2).fixedSize()
-                        if item.favorite {
-                            Image(systemName: "star.fill")
-                                .font(.caption)
-                                .foregroundStyle(Color.drugLeaf)
-                                .fixedSize()
-                                .accessibilityLabel("Избранное")
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .frame(minHeight: 30)
-                    // The title area already has 12 pt of trailing padding.
-                    .padding(.trailing, 32)
-
                     Text(verbatim: display.body.isEmpty ? item.family : display.body)
                         .font(.subheadline.weight(selected ? .bold : .medium))
                         .multilineTextAlignment(.leading)
                         .lineLimit(2, reservesSpace: true)
+                        .truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel(Text(verbatim: title))
                     VStack(alignment: .leading, spacing: 3) {
                         protocolLabel(item, active: connectedHere, compact: true)
                         // Reserve the same row for every tile once the user measures latency.
@@ -160,47 +189,32 @@ struct LocationRows: View {
                     .font(.caption)
                     .lineLimit(1)
                 }
-                .padding(12)
-                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .padding([.horizontal, .bottom], 12)
+                .padding(.top, 4)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44, maxHeight: .infinity, alignment: .topLeading)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!canSelect)
-            .background {
-                locationBackground(selected: selected, active: connectedHere)
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            }
-            .overlay {
-                if selected && markSelection {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(accent, lineWidth: 2)
-                        .allowsHitTesting(false)
-                }
-            }
             .accessibilityIdentifier("locations.tile")
             .accessibilityAddTraits(selected ? .isSelected : [])
             .accessibilityValue(connectedHere ? Text("Подключено") : Text(""))
-
-            Menu {
-                Section {
-                    serverMenuButtons(item)
-                } header: {
-                    Text(verbatim: display.title)
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(Color.secondary)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .accessibilityLabel("Действия для \(display.title)")
+            .accessibilitySortPriority(1)
+        }
+        .accessibilityElement(children: .contain)
+        .background {
+            locationBackground(selected: selected, active: connectedHere)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
     }
 
-    private func serverRow(_ item: LocationRow, display: ServerDisplayName) -> some View {
+    private func serverRow(_ item: LocationRow) -> some View {
+        let display = item.displayName
         let selected = item.id == selectedID
         let connectedHere = activeID == item.id
+        let ms = latency[item.id]
+        let stackDetails = dynamicTypeSize >= .xxLarge
+        let title = dynamicTypeSize.isAccessibilitySize ? display.title : (display.body.isEmpty ? item.family : display.body)
 
         return Button {
             guard client.library.generation == generation else { return }
@@ -211,25 +225,22 @@ struct LocationRows: View {
                     Text(verbatim: display.icon).font(.title3).fixedSize()
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(dynamicTypeSize.isAccessibilitySize ? display.title : display.body.isEmpty ? item.family : display.body)
+                    Text(verbatim: title)
                         .font(.body.weight(selected ? .semibold : .regular))
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                     protocolLabel(item, active: connectedHere, compact: false)
-                    if dynamicTypeSize >= .xxLarge, let ms = latency[item.id] {
-                        latencyBadge(ms)
+                    if stackDetails {
+                        if item.favorite || (selected && markSelection) {
+                            HStack(spacing: 6) { markers(item, selected: selected) }
+                        }
+                        if let ms { latencyBadge(ms) }
                     }
                 }
                 Spacer(minLength: 0)
-                if item.favorite {
-                    Image(systemName: "star.fill")
-                        .foregroundStyle(Color.drugLeaf)
-                        .font(.caption)
-                        .fixedSize()
-                        .accessibilityLabel("Избранное")
-                }
-                if dynamicTypeSize < .xxLarge, let ms = latency[item.id] {
-                    latencyBadge(ms).fixedSize()
+                if !stackDetails {
+                    markers(item, selected: selected)
+                    if let ms { latencyBadge(ms).fixedSize() }
                 }
             }
             .padding(.vertical, 3)
@@ -237,18 +248,7 @@ struct LocationRows: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowBackground(
-            locationBackground(selected: selected, active: connectedHere)
-                .overlay(alignment: .leading) {
-                    if selected && markSelection {
-                        Capsule().fill(Color.drugLeaf)
-                            .frame(width: 4)
-                            .padding(.vertical, 10)
-                            .padding(.leading, 6)
-                            .accessibilityHidden(true)
-                    }
-                }
-        )
+        .listRowBackground(locationBackground(selected: selected, active: connectedHere))
         .accessibilityIdentifier("locations.row")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityValue(connectedHere ? Text("Подключено") : Text(""))
@@ -321,10 +321,11 @@ struct LocationRows: View {
 
     @ViewBuilder private func latencyBadge(_ ms: Int) -> some View {
         let color: Color = ms < 0 ? .secondary : ms < 120 ? .drugMint : .primary
-        Text(ms < 0 ? "—" : String(localized: "\(ms.formatted()) мс"))
+        let value = ms < 0 ? "" : ms.formatted()
+        Text(ms < 0 ? "—" : String(localized: "\(value) мс"))
             .font(.caption.monospacedDigit().weight(.semibold))
             .foregroundStyle(color)
-            .lineLimit(1)
-            .accessibilityLabel(ms < 0 ? Text("Нет ответа TCP") : Text("Задержка \(ms.formatted()) мс"))
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+            .accessibilityLabel(ms < 0 ? Text("Нет ответа TCP") : Text("Задержка \(value) мс"))
     }
 }

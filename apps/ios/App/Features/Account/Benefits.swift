@@ -47,9 +47,14 @@ struct ReferralProgram: View {
             let rawFriends = (referrals["referrals"] as? [[String: Any]])
                 ?? (referrals["friends"] as? [[String: Any]])
                 ?? []
+            // A missing ID must not collide with a real numeric ID in the same list.
+            var occurrences: [String: Int] = [:]
             friends = rawFriends.enumerated().map { idx, row in
-                InvitedFriend(
-                    id: row["id"].map { String(describing: $0) } ?? "\(idx)",
+                let key = (row["id"] as? String) ?? (row["id"] as? NSNumber)?.stringValue ?? ""
+                let occurrence = occurrences[key, default: 0]
+                occurrences[key] = occurrence + 1
+                return InvitedFriend(
+                    id: "\(occurrence):\(key)",
                     name: (row["name"] as? String) ?? (row["username"] as? String) ?? String(localized: "Друг #\((idx + 1).formatted())"),
                     status: (row["status"] as? String) ?? "",
                     earned: (row["earned_rub"] as? NSNumber)?.intValue
@@ -77,7 +82,12 @@ struct ReferralProgram: View {
                     VStack(alignment: .leading, spacing: 8) {
                         if let tierName, !tierName.isEmpty {
                             LabeledContent {
-                                ContentBadgePill(tierName, symbol: "star.fill", tone: .accent)
+                                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                    Image(systemName: "star.fill").accessibilityHidden(true)
+                                    Text(verbatim: tierName)
+                                }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.drugMint)
                             } label: {
                                 balanceTitle
                             }
@@ -127,7 +137,9 @@ struct ReferralProgram: View {
                     ForEach(friends) { friend in
                         LabeledContent {
                             if let earned = friend.earned, earned > 0 {
-                                ContentBadgePill("+\(earned.formatted()) ₽", tone: .success)
+                                Text(verbatim: "+\(earned.formatted()) ₽")
+                                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(Color.drugLeaf)
                             }
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
@@ -182,5 +194,6 @@ private struct CopyLinkButton: View {
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
             copied = false
         }
+        .onChange(of: url) { _ in copied = false }
     }
 }

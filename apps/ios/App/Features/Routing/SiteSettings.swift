@@ -7,6 +7,7 @@ struct SiteSettings: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("globalSites") private var globalSites = false
     @State private var eligibleLegacyID: String?
+    @State private var rejectedRules: DomainRulesView.RulesText?
 
     private var legacyCandidate: Server? {
         guard !client.library.usesIDrugRules, let server = client.current,
@@ -30,9 +31,8 @@ struct SiteSettings: View {
             } else {
                 modePicker
                     .accessibilityIdentifier("website.mode")
-                    .adaptiveSelectionHaptic(trigger: globalSites)
                 if currentMode == .smart {
-                    NavigationLink("Правила доменов") { DomainRulesView() }
+                    NavigationLink("Правила доменов") { DomainRulesView(rejected: $rejectedRules) }
                 }
             }
         } footer: {
@@ -41,6 +41,11 @@ struct SiteSettings: View {
                 managedExplanation
                     .accessibilityIdentifier("website.managed.explanation")
             case .smart:
+                if rejectedRules != nil {
+                    Label("Черновик не применён. Откройте «Правила доменов», чтобы исправить ошибку или отменить изменения.", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.primary)
+                        .accessibilityIdentifier("routes.domains.rejected")
+                }
                 Text("Smart iDrug выбирает маршрут по домену и IP. Часть сайтов открывается напрямую. Незнакомые адреса идут через VPN.")
             case .direct:
                 Text("Весь трафик идёт через выбранный VPN без разделения по сайтам.")
@@ -74,7 +79,7 @@ struct SiteSettings: View {
             Text("Smart iDrug").tag(false)
             Text("Direct").tag(true)
         }
-        if typeSize.isAccessibilitySize {
+        if typeSize >= .xxLarge {
             Text("Режим сайтов").accessibilityAddTraits(.isHeader)
             picker.labelsHidden().pickerStyle(.inline)
         } else {

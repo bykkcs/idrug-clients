@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 #if canImport(CryptoKit)
 import CryptoKit
 #else
@@ -416,12 +421,26 @@ extension Server {
         return true
     }
 
-    static func clampMobileObservatory(_ doc: inout ObjectMap) {
+    // A trace endpoint doubles as a connection check in the shared template.
+    // On iOS use the system connectivity page for this role. Keep custom checks.
+    private static func configureTraceProbe(_ settings: inout ObjectMap, key: String) {
+        guard let value = settings[key] as? String, let url = URL(string: value),
+              url.scheme == "https", url.path == "/cdn-cgi/trace", url.host != nil,
+              (url.port ?? 443) == 443, url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil else { return }
+        settings[key] = "https://captive.apple.com/hotspot-detect.html"
+    }
+
+    static func clampMobileObservatory(_ doc: inout ObjectMap, managed: Bool = false) {
         // Apply on launch too, including profiles saved before 1.1.
         if doc["observatory"] != nil || doc["burstObservatory"] != nil {
             if doc["stats"] == nil { doc["stats"] = ObjectMap() }
         }
         if var obs = doc["observatory"] as? ObjectMap {
+            if managed {
+                configureTraceProbe(&obs, key: "probeURL")
+                configureTraceProbe(&obs, key: "probeUrl")
+            }
             obs["enableConcurrency"] = false
             obs["probeInterval"] = clampedInterval(obs["probeInterval"] as? String, minimumSeconds: 300)
             doc["observatory"] = obs
@@ -429,12 +448,15 @@ extension Server {
         if var burst = doc["burstObservatory"] as? ObjectMap {
             var ping = burst["pingConfig"] as? ObjectMap ?? [:]
             ping["interval"] = clampedInterval(ping["interval"] as? String, minimumSeconds: 300)
-            if let sampling = ping["sampling"] as? Int, sampling > 2 {
-                ping["sampling"] = 2
-            } else if let legacy = ping["samplingCount"] as? Int {
-                ping.removeValue(forKey: "samplingCount")
-                ping["sampling"] = min(legacy, 2)
+            if managed {
+                configureTraceProbe(&ping, key: "destination")
+                configureTraceProbe(&ping, key: "connectivity")
             }
+            // Xray defaults to ten probes for an absent or non-positive count.
+            // Keep a deliberate single sample and enforce the mobile cap otherwise.
+            let legacy = ping.removeValue(forKey: "samplingCount") as? Int
+            let count = (ping["sampling"] as? Int) ?? legacy
+            ping["sampling"] = count == 1 ? 1 : 2
             burst["pingConfig"] = ping
             doc["burstObservatory"] = burst
         }
@@ -605,7 +627,7 @@ extension Server {
               var inputs = doc["inbounds"] as? [ObjectMap], !inputs.isEmpty
         else { throw SubscriptionError.invalid }
 
-        Self.clampMobileObservatory(&doc)
+        Self.clampMobileObservatory(&doc, managed: policy.managed)
         Self.clampMobilePolicy(&doc)
         // Capture Xray warnings/errors (and info when verbose mode is toggled on) without access-log spam.
         doc["log"] = ["loglevel": "warning", "access": "none"] as ObjectMap
@@ -699,25 +721,18 @@ extension Server {
                 rules.insert(hijack, at: 0)
             }
 
-            // Guarantee an unscoped encrypted fallback DNS server and align DNS with SitePolicy (no RU DNS leaks in Global/Proxy mode).
+            // A plain link does not have this block. Only full Xray profiles
+            // need to reconcile the embedded resolver with the app setting.
             if dnsObj["servers"] == nil || dnsObj["servers"] is [Any] {
-                let dohMap = [
-                    "1.1.1.1": "https://1.1.1.1/dns-query",
-                    "1.0.0.1": "https://1.0.0.1/dns-query",
-                    "8.8.8.8": "https://8.8.8.8/dns-query",
-                    "8.8.4.4": "https://8.8.4.4/dns-query",
-                    "9.9.9.9": "https://dns.quad9.net/dns-query",
-                    "94.140.14.14": "https://dns.adguard-dns.com/dns-query",
-                    "94.140.15.15": "https://dns.adguard-dns.com/dns-query"
-                ]
-                let trimmedDns = dns.trimmingCharacters(in: .whitespacesAndNewlines)
-                let preferredServer = dohMap[trimmedDns] ?? (trimmedDns.isEmpty ? "https://1.1.1.1/dns-query" : trimmedDns)
+                let preferredServer = DNSPolicy.resolver(for: dns)
                 var servers = dnsObj["servers"] as? [Any] ?? []
 
                 if policy.global {
-                    // Strip scoped Russian direct resolvers so "Всё через VPN" never leaks DNS to 77.88.8.8.
                     servers = [preferredServer]
                 } else {
+                    if policy.managed {
+                        DNSPolicy.applyManaged(&servers, rules: &rules, outbounds: outs, preferred: preferredServer)
+                    }
                     if let forcedDomains = try? SitePolicy.domains(policy.proxy), !forcedDomains.isEmpty {
                         servers.insert([
                             "address": preferredServer,
@@ -733,13 +748,6 @@ extension Server {
                     }
                     if !hasUnscoped {
                         servers.append(preferredServer)
-                    } else if trimmedDns != "1.1.1.1" {
-                        // Respect explicit user DNS choice when replacing the default unscoped resolver.
-                        for idx in servers.indices {
-                            if let s = servers[idx] as? String, s == "https://1.1.1.1/dns-query" || s == "1.1.1.1" {
-                                servers[idx] = preferredServer
-                            }
-                        }
                     }
                 }
                 dnsObj["servers"] = servers
@@ -789,6 +797,100 @@ extension Server {
     }
 }
 
+/// NetworkExtension uses a numeric address. Managed Xray profiles also
+/// need an encrypted resolver and a matching route for its HTTPS requests.
+enum DNSPolicy {
+    static let adGuard = "94.140.14.14"
+    static let yandex = "77.88.8.8"
+    static let defaultAddress = adGuard
+    private static let adGuardDoH = "https://dns.adguard-dns.com/dns-query"
+    private static let yandexDoH = "https://common.dot.dns.yandex.net/dns-query"
+
+    static func resolver(for address: String) -> String {
+        let ip = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch ip {
+        case "", adGuard, "94.140.15.15": return adGuardDoH
+        case yandex, "77.88.8.1": return yandexDoH
+        case "9.9.9.9": return "https://dns.quad9.net/dns-query"
+        default: return ip
+        }
+    }
+
+    private static func isIPv4(_ host: String) -> Bool {
+        var value = in_addr()
+        return !host.utf8.contains(0) && inet_pton(AF_INET, host, &value) == 1
+    }
+
+    /// The iDrug template has a public resolver and direct DNS entries for
+    /// specific domain groups. Keep the latter, including their original port.
+    static func applyManaged(_ servers: inout [Any], rules: inout [ObjectMap],
+                             outbounds: [ObjectMap], preferred: String) {
+        let encrypted = preferred.hasPrefix("https://") ? preferred : adGuardDoH
+        var sources = Set<String>()
+        var seen = Set<String>()
+        servers = servers.compactMap { item -> Any? in
+            let entry = item as? ObjectMap
+            guard let address = (entry?["address"] as? String) ?? (item as? String) else { return item }
+            let source: String
+            let destination: String
+            let standardPort: Int
+            if let url = URL(string: address), url.scheme == "https", let host = url.host,
+               url.path == "/dns-query", (url.port ?? 443) == 443,
+               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+               isIPv4(host) || address == adGuardDoH || address == yandexDoH {
+                // A custom numeric system resolver cannot replace an encrypted endpoint.
+                source = host
+                destination = encrypted
+                standardPort = 443
+            } else {
+                guard (entry?["domains"] as? [String] ?? []).isEmpty,
+                      entry?["skipFallback"] as? Bool != true,
+                      isIPv4(address) else { return item }
+                source = address
+                destination = preferred
+                standardPort = 53
+            }
+            if let port = entry?["port"] {
+                guard port as? Int == standardPort || port as? String == String(standardPort) else { return item }
+            }
+            if destination == encrypted { sources.insert(source) }
+            guard var object = entry else {
+                return seen.insert(destination).inserted ? destination : nil
+            }
+            object["address"] = destination
+            if destination == encrypted { object.removeValue(forKey: "port") }
+            return object
+        }
+        guard !sources.isEmpty, let host = URL(string: encrypted)?.host else { return }
+        let proxyTags = Set(outbounds.compactMap { outbound -> String? in
+            guard let kind = outbound["protocol"] as? String,
+                  !["freedom", "blackhole", "dns", "loopback"].contains(kind) else { return nil }
+            return outbound["tag"] as? String
+        })
+        let allowedKeys: Set<String> = ["type", "port", "ip", "domain", "outboundTag", "balancerTag", "ruleTag", "network"]
+        for i in rules.indices {
+            let rule = rules[i]
+            guard rule["port"] as? String == "443" || rule["port"] as? Int == 443,
+                  rule.keys.allSatisfy(allowedKeys.contains),
+                  rule["balancerTag"] is String || (rule["outboundTag"] as? String).map(proxyTags.contains) == true,
+                  rule["ip"] == nil || rule["domain"] == nil else { continue }
+            if let ips = rule["ip"] as? [String], ips.count == 1 {
+                guard sources.contains(ips[0]) || (ips[0].hasSuffix("/32") && sources.contains(String(ips[0].dropLast(3)))) else { continue }
+            } else if let domains = rule["domain"] as? [String], domains.count == 1 {
+                guard domains[0].hasPrefix("full:"), sources.contains(String(domains[0].dropFirst(5))) else { continue }
+            } else { continue }
+            if let network = rule["network"] {
+                let names = (network as? [String]) ?? (network as? String)?.components(separatedBy: ",") ?? []
+                guard names.contains(where: { $0.trimmingCharacters(in: .whitespaces) == "tcp" }) else { continue }
+            }
+            // Route by the exact DoH hostname before resolving it. An IP and
+            // a domain on the same Xray rule would require both to match.
+            rules[i].removeValue(forKey: "ip")
+            rules[i]["domain"] = ["full:\(host)"]
+        }
+    }
+}
+
 struct SitePolicy: Sendable {
     // The shared importer already has a two-mode WebsiteMode in Models.swift.
     enum WebsiteMode: String, CaseIterable, Sendable {
@@ -804,6 +906,7 @@ struct SitePolicy: Sendable {
     var direct = ""
     var proxy = ""
     var smart = false
+    var managed = false
 
     static var preferences: Self {
         let d = UserDefaults.standard
@@ -817,26 +920,45 @@ struct SitePolicy: Sendable {
     // custom link must never replace routing from iDrug or a full profile.
     func resolved(for server: Server, managed: Bool) -> Self {
         switch WebsiteMode.resolve(managed: managed, eligible: !managed && server.canUseLocalSmart(), global: global) {
-        case .profile: return Self()
+        case .profile: return Self(managed: managed)
         case .direct: return Self(global: true)
         case .smart: return Self(direct: direct, proxy: proxy, smart: true)
         }
     }
 
-    static func domains(_ text: String) throws -> [String] {
-        guard text.utf8.count <= 32768 else { throw SubscriptionError.tooLarge }
-        let names = Set(text.lowercased().split { $0.isWhitespace || $0 == "," }.map(String.init))
-        guard names.count <= 512 else { throw SubscriptionError.tooLarge }
-        for name in names {
+    static let domainInputByteLimit = 32 * 1024
+
+    // The editor only needs validation. Build sorted Xray strings at compile
+    // time and stop scanning once the unique-name limit has been exceeded.
+    private static func domainNames(_ text: String) throws -> Set<Substring> {
+        guard text.utf8.count <= domainInputByteLimit else { throw SubscriptionError.tooLarge }
+        var names = Set<Substring>()
+        var remaining = text.lowercased()[...]
+        while !remaining.isEmpty {
+            let end = remaining.firstIndex { $0.isWhitespace || $0 == "," } ?? remaining.endIndex
+            let name = remaining[..<end]
+            remaining = end == remaining.endIndex ? remaining[end...] : remaining[remaining.index(after: end)...]
+            guard !name.isEmpty else { continue }
+            guard name.utf8.count <= 253 else { throw SubscriptionError.invalid }
+            guard names.insert(name).inserted else { continue }
+            guard names.count <= 512 else { throw SubscriptionError.tooLarge }
             let parts = name.split(separator: ".", omittingEmptySubsequences: false)
-            guard name.utf8.count <= 253, parts.count > 1,
+            guard parts.count > 1,
                   parts.last?.contains(where: { $0.isLetter }) == true,
                   parts.allSatisfy({ part in
                       (1...63).contains(part.count) && part.first != "-" && part.last != "-" &&
                       part.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
                   }) else { throw SubscriptionError.invalid }
         }
-        return names.sorted().map { "domain:" + $0 }
+        return names
+    }
+
+    static func validateDomains(_ text: String) throws {
+        _ = try domainNames(text)
+    }
+
+    static func domains(_ text: String) throws -> [String] {
+        try domainNames(text).sorted().map { "domain:" + $0 }
     }
 
     func apply(to rules: inout [ObjectMap], outbounds: inout [ObjectMap], localSmart: Bool = false) throws {

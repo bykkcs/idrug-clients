@@ -169,7 +169,6 @@ extension Root {
                             .font(.headline)
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
-                            .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
                     }
                     .contentPrimaryButton()

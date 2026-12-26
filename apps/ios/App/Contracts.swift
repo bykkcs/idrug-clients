@@ -382,19 +382,54 @@ enum SessionExchange {
 }
 
 enum SupportPayload {
+    private static func number(_ value: Any?) -> UInt64? {
+        guard let value else { return nil }
+        // JSONSerialization bridges true to an NSNumber that prints as "1".
+        if let n = value as? NSNumber, String(cString: n.objCType) == "c" { return nil }
+        guard let id = UInt64(String(describing: value)), id > 0 else { return nil }
+        return id
+    }
+
+    private static func root(_ obj: ObjectMap) -> ObjectMap? {
+        if let conversation = obj["conversation"] { return conversation as? ObjectMap }
+        if let ticket = obj["ticket"] { return ticket as? ObjectMap }
+        return obj
+    }
+
+    // Only the explicit empty conversation or a valid list with no open
+    // ticket can confirm an empty history after an uncertain send.
+    static func history(_ obj: ObjectMap, expectedID: UInt64? = nil) throws -> SupportTicket? {
+        if expectedID == nil, obj["conversation"] is NSNull { return nil }
+        guard let result = ticket(obj), expectedID == nil || result.id == expectedID else {
+            throw CocoaError(.coderReadCorrupt)
+        }
+        return result
+    }
+
+    static func openTicketID(_ obj: ObjectMap) throws -> UInt64? {
+        guard let rows = obj["tickets"] as? [ObjectMap] else { throw CocoaError(.coderReadCorrupt) }
+        for row in rows {
+            guard let summary = root(row), let id = number(summary["id"]),
+                  let status = summary["status"] as? String, !status.isEmpty else {
+                throw CocoaError(.coderReadCorrupt)
+            }
+            if status == "open" { return id }
+        }
+        return nil
+    }
+
     static func ticket(_ obj: ObjectMap) -> SupportTicket? {
-        func number(_ value: Any?) -> UInt64? {
-            guard let value, let id = UInt64(String(describing:value)), id > 0 else { return nil }
-            return id
+        guard let root = root(obj), let id = number(root["id"]),
+              let rows = (root["messages"] ?? obj["messages"]) as? [ObjectMap] else { return nil }
+        var unique = [UInt64: ChatMessage]()
+        for row in rows {
+            guard let mid = number(row["id"]), let body = row["body"] as? String else { return nil }
+            unique[mid] = ChatMessage(id: mid, sender: row["sender"] as? String ?? "", body: body,
+                                      createdAt: row["created_at"] as? String ?? "")
         }
-        let root = (obj["conversation"] as? ObjectMap) ?? (obj["ticket"] as? ObjectMap) ?? obj
-        guard let id = number(root["id"]) else { return nil }
-        var unique = [UInt64:ChatMessage]()
-        for row in root["messages"] as? [ObjectMap] ?? [] {
-            guard let mid = number(row["id"]), let body = row["body"] as? String else { continue }
-            unique[mid] = ChatMessage(id:mid,sender:row["sender"] as? String ?? "",body:body,createdAt:row["created_at"] as? String ?? "")
-        }
-        return SupportTicket(id:id,status:root["status"] as? String ?? "",category:root["category"] as? String ?? "",messages:unique.values.sorted { $0.id < $1.id })
+        return SupportTicket(id: id, status: root["status"] as? String ?? "",
+                             category: root["category"] as? String ?? "",
+                             messages: unique.values.sorted { $0.id < $1.id })
     }
 }
 

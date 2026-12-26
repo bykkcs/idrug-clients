@@ -62,7 +62,6 @@ struct PlanScreen: View {
                     .pickerStyle(.inline)
                     .labelsHidden()
                     .disabled(blocked)
-                    .adaptiveSelectionHaptic(trigger: selectedDuration)
                 }
                 Section {
                     TextField("Промокод", text: $promoCode)
@@ -150,7 +149,6 @@ struct PlanScreen: View {
                 Label(ctaTitle, systemImage: "creditcard.fill")
                     .labelStyle(.titleAndIcon)
                     .symbolRenderingMode(.monochrome)
-                    .foregroundStyle(.white)
                     .font(.headline)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)

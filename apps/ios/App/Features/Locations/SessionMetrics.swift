@@ -28,7 +28,7 @@ import SwiftUI
 }
 
 struct SessionMetrics: View {
-    let start: Date
+    let start: Date?
     @ObservedObject var traffic: SessionTraffic
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -41,10 +41,11 @@ struct SessionMetrics: View {
         let layout = stacked
             ? AnyLayout(VStackLayout(spacing: 8))
             : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
+        let elapsed = start.map { Text($0, style: .timer) } ?? Text(verbatim: "—")
         layout {
-            metric("clock", Text(start, style: .timer))
+            metric("clock", elapsed)
                 .accessibilityLabel("Время подключения")
-                .accessibilityValue(Text(start, style: .timer))
+                .accessibilityValue(elapsed)
                 .accessibilityIdentifier("vpn.elapsed")
             if let labels = traffic.labels {
                 metric("arrow.up", Text(verbatim: labels.sent))

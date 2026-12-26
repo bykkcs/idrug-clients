@@ -6,6 +6,41 @@ final class LocationCatalogTests: XCTestCase {
         Server(id: id, name: "🇩🇪 \(id)", kind: kind, config: Data(id.utf8), favorite: favorite)
     }
 
+    func testManualSelectionKeepsOriginalOrderAndExcludesSubscriptions() throws {
+        var state = LibraryState()
+        let link = try XCTUnwrap(URL(string: "https://example.org/a"))
+        let custom = StoredSubscription(id: UUID(), official: false, source: link)
+        XCTAssertFalse(LibrarySummary(state).hasRefreshSource)
+        try state.install([node("fromProvider")], archive: nil, subscription: custom)
+        XCTAssertTrue(LibrarySummary(state).hasRefreshSource)
+        let manual = [node("last", kind: "WireGuard"), node("first", favorite: true)]
+        state.servers.insert(manual[0], at: 0)
+        state.servers.append(manual[1])
+        let snapshot = ManualLocationList(state, catalogue: LocationCatalogue(state.servers, favoritesOnly: false))
+        XCTAssertEqual(snapshot.rows.map(\.id), manual.map(\.id))
+        XCTAssertEqual(snapshot.rows.map(\.title), manual.map(\.title))
+        XCTAssertEqual(snapshot.rows.map(\.protocolSummary), manual.map(\.protocolSummary))
+        let filtered = ManualLocationList(state, catalogue: LocationCatalogue(state.servers, favoritesOnly: true))
+        XCTAssertEqual(filtered.rows.map(\.id), manual.map(\.id))
+        state.generation = UUID()
+        XCTAssertNotEqual(snapshot.revision, state.revision)
+    }
+
+    func testManualSelectionKeepsExpiryNoticeButNeverIncludesProviderRows() throws {
+        var state = LibraryState()
+        let provider = StoredSubscription(id: UUID(), official: true, source: URL(string: "https://example.org/a"))
+        try state.install([node("managed")], archive: nil, subscription: provider)
+        func manualList() -> ManualLocationList {
+            ManualLocationList(state, catalogue: LocationCatalogue(state.servers, favoritesOnly: false))
+        }
+        XCTAssertTrue(manualList().rows.isEmpty)
+        let names = ["Подписка закончилась · idrug.pw", "Продлите подписку", "Обновите подписку"]
+        state.servers.append(contentsOf: names.map { node($0) })
+        XCTAssertEqual(manualList().rows.map(\.id), names)
+        state.servers.removeLast()
+        XCTAssertEqual(manualList().rows.map(\.id), Array(names.prefix(2)))
+    }
+
     func testStarUpdatesDoNotChangeEarlierSnapshotsOrTheOtherSubscription() throws {
         let own = StoredSubscription(id: UUID(), official: true, source: URL(string: "https://example.org/a"))
         let other = StoredSubscription(id: UUID(), official: false, source: URL(string: "https://example.org/b"))
@@ -74,6 +109,12 @@ final class LocationCatalogTests: XCTestCase {
         XCTAssertFalse(filtered.canMeasure)
         XCTAssertTrue(filtered.probeTargets(nodes, only: nil).isEmpty)
         XCTAssertFalse(LocationCatalogue([], favoritesOnly: false).allExpired)
+    }
+
+    func testGridAdaptsToUsableWidthInBothDirections() {
+        let widths: [CGFloat] = [0, 320, 329, 330, 375, 430, 479, 480, 640, 1024, 390, 280]
+        XCTAssertEqual(widths.map { LocationGridRows.columnCount(for: $0) },
+                       [1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 2, 1])
     }
 
     func testGridKeepsIncompleteRowsAndStableIdentities() throws {

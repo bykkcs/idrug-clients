@@ -787,6 +787,28 @@ final class ExtendedTests: XCTestCase {
 }
 
 final class AndroidFixtures: XCTestCase {
+    private func checkManagedDNS(_ doc: ObjectMap, host: String = "dns.adguard-dns.com") throws {
+        if let probe = doc["observatory"] as? ObjectMap {
+            XCTAssertEqual(probe["probeURL"] as? String, "https://captive.apple.com/hotspot-detect.html")
+            XCTAssertEqual(probe["probeInterval"] as? String, "300s")
+            XCTAssertEqual(probe["enableConcurrency"] as? Bool, false)
+        }
+        let dns = try XCTUnwrap(doc["dns"] as? ObjectMap)
+        let servers = try XCTUnwrap(dns["servers"] as? [Any])
+        let resolver = "https://\(host)/dns-query"
+        XCTAssertEqual(servers.compactMap { $0 as? String }, [resolver])
+        let scoped = servers.compactMap { $0 as? ObjectMap }
+        guard !scoped.isEmpty else { return }
+        XCTAssertEqual(scoped.compactMap { $0["address"] as? String }, ["77.88.8.8", resolver, "77.88.8.8"])
+        XCTAssertTrue(scoped.allSatisfy { !($0["domains"] as? [String] ?? []).isEmpty })
+        XCTAssertEqual(scoped.filter { $0["skipFallback"] as? Bool == true }.count, 2)
+        let rules = try XCTUnwrap((doc["routing"] as? ObjectMap)?["rules"] as? [ObjectMap])
+        XCTAssertTrue(rules.contains { $0["ip"] as? [String] == ["77.88.8.8/32"] && $0["port"] as? String == "53" })
+        XCTAssertTrue(rules.contains { $0["domain"] as? [String] == ["full:" + host]
+            && $0["port"] as? String == "443" && $0["ip"] == nil
+            && ($0["outboundTag"] != nil || $0["balancerTag"] != nil) })
+    }
+
     func testDeviceSmartPipeline() throws {
         let env = ProcessInfo.processInfo.environment
         guard let directory = env["IOS_SMART_OUTPUT"], let geo = env["IOS_SMART_GEO"],
@@ -805,15 +827,22 @@ final class AndroidFixtures: XCTestCase {
         let smart = parsed.servers.filter { $0.name.contains("🧠") }
         XCTAssertEqual(smart.count, 6)
         for (index, item) in smart.enumerated() {
-            let data = try item.preparedConfig(dns: "1.1.1.1", resources: parsed.resources)
+            let policy = SitePolicy().resolved(for: item, managed: true)
+            let data = try item.preparedConfig(dns: DNSPolicy.defaultAddress, resources: parsed.resources, policy: policy)
             let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? ObjectMap)
+            try checkManagedDNS(doc)
             if doc["observatory"] != nil || doc["burstObservatory"] != nil {
                 XCTAssertNotNil(doc["stats"])
             }
             try data.write(to: URL(fileURLWithPath: directory).appendingPathComponent("smart-\(index).json"))
-            let compact = try item.preparedCompactPackage(dns: "1.1.1.1", resources: parsed.resources)
+            let compact = try item.preparedCompactPackage(dns: DNSPolicy.defaultAddress, resources: parsed.resources, policy: policy)
+            try checkManagedDNS(XCTUnwrap(JSONSerialization.jsonObject(with: compact.config) as? ObjectMap))
             XCTAssertLessThan(compact.config.count, 32 * 1024)
             try compact.config.write(to: URL(fileURLWithPath: directory).appendingPathComponent("compact-\(index).json"))
+            let yandex = try item.compactConfig(dns: DNSPolicy.yandex, policy: policy)
+            try checkManagedDNS(XCTUnwrap(JSONSerialization.jsonObject(with: yandex) as? ObjectMap),
+                                host: "common.dot.dns.yandex.net")
+            try yandex.write(to: URL(fileURLWithPath: directory).appendingPathComponent("yandex-\(index).json"))
             if index == 0 {
                 try compact.resources.write(to: URL(fileURLWithPath: directory).appendingPathComponent("compact-resources.json"))
             }
@@ -888,6 +917,220 @@ final class SecurityValidationTests: XCTestCase {
 }
 
 final class MobilePolicyTests: XCTestCase {
+    func testManagedTraceProbePreservesSubscriptionAndExistingIntervals() throws {
+        let legacy = "https://1.1.1.1/cdn-cgi/trace"
+        let replacement = "https://captive.apple.com/hotspot-detect.html"
+        let custom = "https://example.org/health"
+        let original: ObjectMap = [
+            "inbounds": [["tag": "packet", "protocol": "tun"]],
+            "outbounds": [["tag": "vpn", "protocol": "vless"]],
+            "observatory": ["probeURL": legacy, "probeInterval": "600s", "subjectSelector": ["vpn"]] as ObjectMap
+        ]
+        let raw = try JSONSerialization.data(withJSONObject: original)
+        let server = Server(id: "test", name: "test", kind: "VLESS", config: raw)
+        for managed in [true, false, true] {
+            let policy = SitePolicy().resolved(for: server, managed: managed)
+            let data = try server.compactConfig(dns: DNSPolicy.defaultAddress, policy: policy)
+            let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? ObjectMap)
+            let probe = try XCTUnwrap(doc["observatory"] as? ObjectMap)
+            XCTAssertEqual(probe["probeURL"] as? String, managed ? replacement : legacy)
+            XCTAssertEqual(probe["probeInterval"] as? String, "600s")
+            XCTAssertEqual(probe["subjectSelector"] as? [String], ["vpn"])
+            XCTAssertEqual(probe["enableConcurrency"] as? Bool, false)
+            XCTAssertNil(doc["burstObservatory"])
+        }
+        XCTAssertEqual(try server.config, raw)
+        var doc: ObjectMap = [
+            "observatory": ["probeUrl": custom],
+            "burstObservatory": ["pingConfig": ["destination": legacy, "connectivity": custom]]
+        ]
+        Server.clampMobileObservatory(&doc, managed: true)
+        let ping = try XCTUnwrap((doc["burstObservatory"] as? ObjectMap)?["pingConfig"] as? ObjectMap)
+        XCTAssertEqual((doc["observatory"] as? ObjectMap)?["probeUrl"] as? String, custom)
+        XCTAssertEqual(ping["destination"] as? String, replacement)
+        XCTAssertEqual(ping["connectivity"] as? String, custom)
+    }
+
+    func testBurstSamplingCannotRevertToTenProbes() throws {
+        let cases: [(ObjectMap, Int)] = [
+            ([:], 2), (["sampling": 0], 2), (["sampling": -1], 2),
+            (["sampling": 1], 1), (["sampling": 2], 2), (["sampling": 10], 2),
+            (["samplingCount": 1], 1), (["samplingCount": -2], 2),
+            (["sampling": 1, "samplingCount": 20], 1)
+        ]
+        for (settings, expected) in cases {
+            var doc: ObjectMap = ["burstObservatory": ["pingConfig": settings]]
+            for _ in 0..<2 {
+                Server.clampMobileObservatory(&doc, managed: true)
+                let ping = try XCTUnwrap((doc["burstObservatory"] as? ObjectMap)?["pingConfig"] as? ObjectMap)
+                XCTAssertEqual(ping["sampling"] as? Int, expected)
+                XCTAssertEqual(ping["interval"] as? String, "300s")
+                XCTAssertNil(ping["samplingCount"])
+                XCTAssertNil(ping["connectivity"])
+                XCTAssertNil(doc["observatory"])
+            }
+        }
+    }
+
+    func testDoHRouteWithLabelOrTCPKeepsTheOriginalTargetAndOrder() throws {
+        let adGuard = "https://dns.adguard-dns.com/dns-query"
+        let yandex = "https://common.dot.dns.yandex.net/dns-query"
+        let variants: [ObjectMap] = [
+            ["ruleTag": "resolver"], ["network": "tcp"],
+            ["ruleTag": "resolver", "network": "tcp,udp"], ["network": ["tcp"]]
+        ]
+        for variant in variants {
+            for selected in [DNSPolicy.adGuard, DNSPolicy.yandex] {
+                let endpoint = selected == DNSPolicy.adGuard ? adGuard : yandex
+                let host = try XCTUnwrap(URL(string: endpoint)?.host)
+                var legacy: ObjectMap = ["type": "field", "port": "443", "ip": ["1.1.1.1/32"], "outboundTag": "vpn"]
+                legacy.merge(variant) { _, value in value }
+                let direct: ObjectMap = ["type": "field", "port": "53", "ip": ["77.88.8.8/32"], "outboundTag": "local"]
+                let config: ObjectMap = [
+                    "inbounds": [["tag": "packet", "protocol": "tun"]],
+                    "outbounds": [["tag": "vpn", "protocol": "vless"], ["tag": "local", "protocol": "freedom"]],
+                    "routing": ["rules": [direct, legacy]],
+                    "dns": ["servers": ["https://1.1.1.1/dns-query"]]
+                ]
+                let server = Server(id: "test", name: "test", kind: "VLESS", config: try JSONSerialization.data(withJSONObject: config))
+                let policy = SitePolicy().resolved(for: server, managed: true)
+                let bytes = try server.compactConfig(dns: selected, policy: policy)
+                let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? ObjectMap)
+                let dns = try XCTUnwrap(doc["dns"] as? ObjectMap)
+                XCTAssertEqual(dns["servers"] as? [String], [endpoint])
+                let rules = try XCTUnwrap((doc["routing"] as? ObjectMap)?["rules"] as? [ObjectMap])
+                let target = try XCTUnwrap(rules.last)
+                XCTAssertEqual(rules.dropLast().last?["ip"] as? [String], ["77.88.8.8/32"])
+                XCTAssertEqual(target["domain"] as? [String], ["full:" + host])
+                XCTAssertNil(target["ip"])
+                XCTAssertEqual(target["outboundTag"] as? String, "vpn")
+                XCTAssertEqual(target["ruleTag"] as? String, variant["ruleTag"] as? String)
+                XCTAssertEqual(target["network"] as? String, variant["network"] as? String)
+                XCTAssertEqual(target["network"] as? [String], variant["network"] as? [String])
+            }
+        }
+    }
+
+    func testDNSPresetDefaultsAndManualAddresses() {
+        XCTAssertEqual(DNSPolicy.defaultAddress, "94.140.14.14")
+        XCTAssertEqual(DNSPolicy.yandex, "77.88.8.8")
+        for custom in ["192.0.2.3", "2001:db8::1"] {
+            XCTAssertEqual(DNSPolicy.resolver(for: custom), custom)
+        }
+    }
+
+    func testManagedDNSMatchesOnlyResolverRoutes() throws {
+        let adGuard = "https://dns.adguard-dns.com/dns-query"
+        let yandex = "https://common.dot.dns.yandex.net/dns-query"
+        XCTAssertEqual(DNSPolicy.resolver(for: ""), adGuard)
+        XCTAssertEqual(DNSPolicy.resolver(for: " 94.140.14.14 "), adGuard)
+        XCTAssertEqual(DNSPolicy.resolver(for: "77.88.8.8"), yandex)
+        XCTAssertEqual(DNSPolicy.resolver(for: "2001:db8::1"), "2001:db8::1")
+        let outs: [ObjectMap] = [["protocol": "vless", "tag": "proxy"], ["protocol": "blackhole", "tag": "reject"]]
+        for old in ["1.1.1.1", "8.8.8.8"] {
+            let legacy = "https://\(old)/dns-query"
+            var servers: [Any] = [["address": legacy, "domains": ["domain:example.org"],
+                                   "skipFallback": true] as ObjectMap, old]
+            var rules: [ObjectMap] = [
+                ["ip": [old + "/32"], "port": "443", "balancerTag": "auto"],
+                ["ip": [old, "192.0.2.1"], "port": "443", "outboundTag": "other"],
+                ["ip": [old], "port": "853", "outboundTag": "other"],
+                ["ip": [old], "port": 443, "outboundTag": "reject"],
+                ["ip": [old], "port": "443", "network": "udp", "outboundTag": "proxy"]
+            ]
+            DNSPolicy.applyManaged(&servers, rules: &rules, outbounds: outs, preferred: yandex)
+            let scoped = try XCTUnwrap(servers.first as? ObjectMap)
+            XCTAssertEqual(scoped["address"] as? String, yandex)
+            XCTAssertEqual(scoped["domains"] as? [String], ["domain:example.org"])
+            XCTAssertEqual(scoped["skipFallback"] as? Bool, true)
+            XCTAssertEqual(servers.last as? String, yandex)
+            XCTAssertEqual(rules[0]["domain"] as? [String], ["full:common.dot.dns.yandex.net"])
+            XCTAssertNil(rules[0]["ip"])
+            XCTAssertEqual(rules[0]["balancerTag"] as? String, "auto")
+            XCTAssertEqual(rules[1]["ip"] as? [String], [old, "192.0.2.1"])
+            XCTAssertEqual(rules[2]["ip"] as? [String], [old])
+            XCTAssertEqual(rules[3]["ip"] as? [String], [old])
+            XCTAssertEqual(rules[4]["ip"] as? [String], [old])
+        }
+    }
+
+    func testManagedResolverChangeFollowsTheNamedRoute() throws {
+        let adGuard = DNSPolicy.resolver(for: DNSPolicy.adGuard)
+        let yandex = DNSPolicy.resolver(for: DNSPolicy.yandex)
+        var servers: [Any] = [adGuard]
+        var rules: [ObjectMap] = [
+            ["domain": ["full:dns.adguard-dns.com"], "port": 443, "outboundTag": "proxy"],
+            ["domain": ["domain:dns.adguard-dns.com"], "port": 443, "outboundTag": "proxy"],
+            ["domain": ["full:example.org"], "port": 443, "outboundTag": "proxy"]
+        ]
+        for (endpoint, host) in [(yandex, "common.dot.dns.yandex.net"), (adGuard, "dns.adguard-dns.com")] {
+            DNSPolicy.applyManaged(&servers, rules: &rules, outbounds: [["protocol": "vless", "tag": "proxy"]],
+                                   preferred: endpoint)
+            XCTAssertEqual(servers as? [String], [endpoint])
+            XCTAssertEqual(rules[0]["domain"] as? [String], ["full:" + host])
+            XCTAssertEqual(rules[1]["domain"] as? [String], ["domain:dns.adguard-dns.com"])
+            XCTAssertEqual(rules[2]["domain"] as? [String], ["full:example.org"])
+        }
+    }
+
+    func testManagedDNSCombinesCommonResolversAndAcceptsStandardPort() throws {
+        let endpoint = DNSPolicy.resolver(for: DNSPolicy.adGuard)
+        let custom = "https://8.8.8.8:8443/dns-query"
+        let scope: ObjectMap = ["address": "https://8.8.8.8:443/dns-query", "domains": ["domain:example.org"]]
+        var servers: [Any] = ["https://1.1.1.1:443/dns-query", custom, scope, "8.8.8.8", endpoint, "1.1.1.1", custom]
+        var rules: [ObjectMap] = [
+            ["ip": ["1.1.1.1"], "port": "443", "balancerTag": "auto"],
+            ["ip": ["8.8.8.8/32"], "port": "443", "ruleTag": "backup", "outboundTag": "vpn"]
+        ]
+        for _ in 0..<2 {
+            DNSPolicy.applyManaged(&servers, rules: &rules, outbounds: [["tag": "vpn", "protocol": "vless"]],
+                                          preferred: endpoint)
+            XCTAssertEqual(servers.count, 4)
+            XCTAssertEqual(servers.compactMap { $0 as? String }, [endpoint, custom, custom])
+            let scoped = try XCTUnwrap(servers[2] as? ObjectMap)
+            XCTAssertEqual(scoped["address"] as? String, endpoint)
+            XCTAssertEqual(scoped["domains"] as? [String], ["domain:example.org"])
+            XCTAssertEqual(rules.compactMap { $0["domain"] as? [String] },
+                           [["full:dns.adguard-dns.com"], ["full:dns.adguard-dns.com"]])
+            XCTAssertEqual(rules[1]["ruleTag"] as? String, "backup")
+        }
+    }
+
+    func testEmbeddedDNSPreservesExternalProfilesAndExistingProviderRules() throws {
+        let adGuard = "https://dns.adguard-dns.com/dns-query"
+        let legacy = "https://8.8.8.8/dns-query"
+        func resolvers(_ servers: [Any], managed: Bool, selected: String) throws -> [Any] {
+            let config: ObjectMap = [
+                "inbounds": [["tag": "packet", "protocol": "tun"]],
+                "outbounds": [["tag": "vpn", "protocol": "vless"]],
+                "dns": ["servers": servers]
+            ]
+            let server = Server(id: "test", name: "test", kind: "VLESS", config: try JSONSerialization.data(withJSONObject: config))
+            let policy = SitePolicy().resolved(for: server, managed: managed)
+            let bytes = try server.compactConfig(dns: selected, policy: policy)
+            let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? ObjectMap)
+            return try XCTUnwrap((doc["dns"] as? ObjectMap)?["servers"] as? [Any])
+        }
+        let external = try resolvers([legacy, "192.0.2.3"], managed: false, selected: DNSPolicy.adGuard)
+        XCTAssertEqual(external as? [String], [legacy, "192.0.2.3"])
+        let current = try resolvers([adGuard], managed: true, selected: DNSPolicy.adGuard)
+        XCTAssertEqual(current as? [String], [adGuard])
+        let dedicated = "https://resolver.example.org/dns-query"
+        let unchanged = try resolvers([dedicated], managed: true, selected: DNSPolicy.adGuard)
+        XCTAssertEqual(unchanged as? [String], [dedicated])
+        let protected = try resolvers([legacy, ["address": "8.8.8.8", "port": 5300] as ObjectMap],
+                                      managed: true, selected: "192.0.2.3")
+        XCTAssertEqual(protected.first as? String, adGuard)
+        XCTAssertEqual((protected.last as? ObjectMap)?["port"] as? Int, 5300)
+        let empty = try resolvers([], managed: true, selected: DNSPolicy.yandex)
+        XCTAssertEqual(empty as? [String], ["https://common.dot.dns.yandex.net/dns-query"])
+        let scoped: ObjectMap = ["address": "77.88.8.8", "port": 53, "domains": ["domain:example.org"], "skipFallback": true]
+        let upgraded = try resolvers([scoped, legacy], managed: true, selected: DNSPolicy.adGuard)
+        XCTAssertEqual(upgraded.count, 2)
+        XCTAssertEqual((upgraded.first as? ObjectMap)?["port"] as? Int, 53)
+        XCTAssertEqual(upgraded.last as? String, adGuard)
+    }
+
     func testAllowedNetworks() {
         XCTAssertEqual(AllowedNetwork("0.0.0.0/0")?.mask, "0.0.0.0")
         XCTAssertEqual(AllowedNetwork("192.168.11.44/23")?.address, "192.168.10.0")
@@ -897,6 +1140,21 @@ final class MobilePolicyTests: XCTestCase {
         XCTAssertEqual(AllowedNetwork("::/0")?.prefix, 0)
         for invalid in ["::/129", "10.0.0.1/33", "foo/24", "10.0.0.1/-1", "10.0.0.1"] {
             XCTAssertNil(AllowedNetwork(invalid))
+        }
+    }
+
+    func testDomainEditorAndCompilerEnforceTheSameLimits() throws {
+        let many = (1...512).map { "site\($0).example" }.joined(separator: ", ")
+        let repeated = many + "\nSITE1.EXAMPLE"
+        let full = repeated + String(repeating: " ", count: 32768 - repeated.utf8.count)
+        XCTAssertEqual(full.utf8.count, 32768)
+        XCTAssertNoThrow(try SitePolicy.validateDomains(full))
+        XCTAssertEqual(try SitePolicy.domains(full).count, 512)
+        XCTAssertEqual(try SitePolicy.domains(" ,,,b.Example\n A.EXAMPLE,\tB.example,, "),
+                       ["domain:a.example", "domain:b.example"])
+        for invalid in [full + " ", many + ",new.example", "bad..example", String(repeating: ".", count: 32768)] {
+            XCTAssertThrowsError(try SitePolicy.validateDomains(invalid))
+            XCTAssertThrowsError(try SitePolicy.domains(invalid))
         }
     }
 

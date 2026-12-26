@@ -37,6 +37,8 @@ struct LoginBrowser: UIViewControllerRepresentable {
             #if DEBUG && targetEnvironment(simulator)
             if ProcessInfo.processInfo.environment["IOS_ROW_LAYOUT_FIXTURE"] == "1" {
                 RowLayoutFixture()
+            } else if ProcessInfo.processInfo.environment["IOS_GRID_LAYOUT_FIXTURE"] == "1" {
+                GridLayoutFixture()
             } else {
                 application
             }
@@ -61,50 +63,6 @@ enum SectionTab: Hashable {
     case connection, routing, account
 }
 
-// UIKit derives the next screen's Back button from the source navigation item.
-// Leave SwiftUI in charge of the button, its frame, the history menu and the pop gesture.
-private struct BackButtonSource: UIViewControllerRepresentable {
-    final class Controller: UIViewController {
-        override func didMove(toParent parent: UIViewController?) {
-            super.didMove(toParent: parent)
-            if parent != nil { configureSource() }
-        }
-
-        override func viewDidAppear(_ animated: Bool) {
-            super.viewDidAppear(animated)
-            configureSource()
-        }
-
-        private func configureSource() {
-            guard let navigationController, let top = navigationController.topViewController else { return }
-            var ancestor = parent
-            while let owner = ancestor, owner !== navigationController {
-                if owner === top {
-                    let item = owner.navigationItem
-                    guard item.backBarButtonItem == nil, item.backButtonDisplayMode != .minimal else { return }
-                    item.backButtonDisplayMode = .minimal
-                    return
-                }
-                ancestor = owner.parent
-            }
-        }
-    }
-
-    func makeUIViewController(context: Context) -> Controller { Controller() }
-    func updateUIViewController(_ controller: Controller, context: Context) {}
-}
-
-extension View {
-    func minimalSystemBackTitle() -> some View {
-        background {
-            BackButtonSource()
-                .frame(width: 0, height: 0)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        }
-    }
-}
-
 struct Root: View {
     @ObservedObject var client: Client
     @Environment(\.scenePhase) var phase
@@ -121,13 +79,13 @@ struct Root: View {
     @State private var metricsVisible = false
 
     private var pollMode: TrafficSampling.Mode {
-        guard phase == .active, client.status == .connected else { return .stopped }
+        guard phase == .active, client.status == .connected, client.vpnIssue == nil else { return .stopped }
         return tab == .connection && metricsVisible && !showSupport && !showDevices && !importing && client.safariURL == nil ? .visible : .diagnostics
     }
 
     private var subscriptionInterval: Int? {
         guard phase == .active, autoUpdate, !importing, client.vpnLoaded, client.inactive,
-              client.library.subscriptions.contains(where: { $0.source != nil }) else { return nil }
+              client.librarySummary.hasRefreshSource else { return nil }
         return refreshHours
     }
 
@@ -139,24 +97,24 @@ struct Root: View {
         if #available(iOS 18, *) {
             TabView(selection: $tab) {
                 Tab("VPN", systemImage: "shield.lefthalf.filled", value: SectionTab.connection) {
-                    NavigationStack { home.minimalSystemBackTitle() }
+                    NavigationStack { home }
                 }
                 Tab("Маршруты", systemImage: "arrow.trianglehead.swap", value: SectionTab.routing) {
-                    NavigationStack { RoutingView(client: client).minimalSystemBackTitle() }
+                    NavigationStack { RoutingView(client: client) }
                 }
                 Tab("Профиль", systemImage: "person.crop.circle", value: SectionTab.account) {
-                    NavigationStack { account.minimalSystemBackTitle() }
+                    NavigationStack { account }
                 }
             }
         } else {
             TabView(selection: $tab) {
-                NavigationStack { home.minimalSystemBackTitle() }
+                NavigationStack { home }
                     .tabItem { Label("VPN", systemImage: "shield.lefthalf.filled") }
                     .tag(SectionTab.connection)
-                NavigationStack { RoutingView(client: client).minimalSystemBackTitle() }
+                NavigationStack { RoutingView(client: client) }
                     .tabItem { Label("Маршруты", systemImage: "arrow.triangle.swap") }
                     .tag(SectionTab.routing)
-                NavigationStack { account.minimalSystemBackTitle() }
+                NavigationStack { account }
                     .tabItem { Label("Профиль", systemImage: "person.crop.circle") }
                     .tag(SectionTab.account)
             }
@@ -167,7 +125,6 @@ struct Root: View {
         systemTabs
         .fixedTabBar()
         .tint(Color.drugLeaf)
-        .adaptiveSelectionHaptic(trigger: tab)
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             client.releasePresentationCache()
             Server.releaseBundledGeo()

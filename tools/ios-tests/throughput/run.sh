@@ -32,6 +32,14 @@ export root
 bash -eu -o pipefail "$tmp/prepare.sh" > "$tmp/patch.log" || { tail -20 "$tmp/patch.log"; exit 1; }
 # Same Linux adaptation as ios-portable.yml. No physical TUN is created.
 sed -i 's/^func NewTun(/func newLinuxTun(/' proxy/tun/tun_linux.go
+if [[ ${SMART_OFFLINE:-0} == 1 ]]; then
+    export IOS_SMART_OUTPUT="$root/build/PortableTests/smart"
+    test -f "$IOS_SMART_OUTPUT/yandex-5.json" || { echo "Run apps/ios/Scripts/test-portable.sh first" >&2; exit 1; }
+    mkdir -p mobilejson
+    cp "$root/Core/"{mobilejson,mobilejson_compile,geotables}.go "$suite/smart/"*_test.go mobilejson/
+    go test -timeout 90s -count=1 -v -run '^TestIOSSmartDNSRoutes$' ./mobilejson
+    exit 0
+fi
 cp "$suite/tun/"*_test.go proxy/tun/
 cp "$suite/splithttp/"*_test.go transport/internet/splithttp/
 go test -timeout 90s -count=1 ./transport/internet/splithttp/streamh2

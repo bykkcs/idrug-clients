@@ -89,7 +89,7 @@ struct SubscriptionMenu: View {
             }
             Button("Отмена", role: .cancel) {}
         } message: {
-            Text("С этого iPhone будут удалены только эта подписка и её локации. Остальные списки сохранятся.")
+            Text("С iPhone будут удалены эта подписка и её локации. Если профиль VPN связан с подпиской, он тоже будет удалён. Другие подписки сохранятся.")
         }
         .onChange(of: subscription.generation) { _ in cancelDialogs() }
         .onChange(of: subscription.id) { _ in cancelDialogs() }

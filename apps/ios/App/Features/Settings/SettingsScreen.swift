@@ -1,7 +1,8 @@
 import SwiftUI
 
 struct SettingsScreen: View {
-    @ObservedObject var client: Client
+    // Actions and destinations need the client, the form only observes its own preferences.
+    let client: Client
     @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("appearance") private var appearance = 0
     @AppStorage("liveVPN") private var liveVPN = true
@@ -97,7 +98,6 @@ struct SettingsScreen: View {
         }
         .navigationTitle("Настройки")
         .navigationBarTitleDisplayMode(.inline)
-        .minimalSystemBackTitle()
     }
 
     @ViewBuilder private func preferencePicker<Options: View>(

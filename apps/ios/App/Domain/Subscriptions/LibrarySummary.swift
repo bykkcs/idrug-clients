@@ -7,11 +7,15 @@ struct LibrarySummary: Equatable, Sendable {
     private(set) var archiveBytes = 0
     private(set) var retainedArchiveBytes = 0
     private(set) var hasSmart = false
+    private(set) var hasRefreshSource = false
 
     init(_ library: LibraryState = LibraryState()) {
         archiveBytes = library.archiveBytes
         retainedArchiveBytes = library.manualArchives.values.reduce(0) { $0 + $1.retainedSize }
-        retainedArchiveBytes += library.subscriptions.reduce(0) { $0 + ($1.resourceArchive?.retainedSize ?? 0) }
+        for item in library.subscriptions {
+            retainedArchiveBytes += item.resourceArchive?.retainedSize ?? 0
+            hasRefreshSource = hasRefreshSource || item.source != nil
+        }
         for row in library.servers {
             configBytes += row.configSize
             storedBytes += row.storedConfigSize

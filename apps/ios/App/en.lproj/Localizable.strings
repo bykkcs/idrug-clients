@@ -13,6 +13,8 @@
 "AI-сервисы → Всегда через VPN" = "AI services → Always use VPN";
 "API (%@ правил)" = "API (%@ rules)";
 "DNS-сервер" = "DNS server";
+"Яндекс DNS" = "Yandex DNS";
+"Подключитесь из приложения, чтобы применить новый DNS. При запуске через iOS используется последний сохранённый профиль. DNS-серверы и правила профиля могут иметь приоритет." = "Connect from the app to apply your new DNS selection. Connecting through iOS uses the last saved profile. The profile’s DNS servers and rules may take precedence.";
 "Firebase не настроен в сборке. Проверьте GoogleService-Info.plist." = "Firebase is not configured in this build. Check GoogleService-Info.plist.";
 "ID установки" = "Installation ID";
 "Live Activity и Dynamic Island" = "Live Activity and Dynamic Island";
@@ -38,7 +40,7 @@
 "Блокировка QUIC (UDP 443)" = "Block QUIC (UDP 443)";
 "Бонусные дни" = "Bonus days";
 "Будут удалены все добавленные вручную домены. Правила профиля сохранятся." = "All manually added domains will be deleted. Your profile rules will be kept.";
-"Будут удалены только выбранные локации. Остальные останутся на устройстве." = "Only selected locations will be deleted. Other locations will stay on this device.";
+"Выбранные локации будут удалены. Если профиль VPN использует одну из них, он тоже будет удалён. Остальные локации сохранятся." = "Selected locations will be removed. If the VPN profile uses one of them, it will also be removed. Other locations will be kept.";
 "Буфер обмена пуст. Скопируйте ссылку подписки или конфиг." = "Your clipboard is empty. Copy a subscription link or configuration.";
 "В аккаунте нет доступной ссылки подписки." = "No subscription link is available for this account.";
 "Ваша комиссия — %@ от платежей приглашённых друзей." = "You earn %@ of payments from friends you invite.";
@@ -122,7 +124,8 @@
 "Идентификация устройства" = "Device identification";
 "Избранное" = "Favorite";
 "Избранные" = "Favorites";
-"Изменения маршрутизации и DNS вступят в силу при следующем подключении." = "Routing and DNS changes take effect the next time you connect.";
+"DNS, маршрутизация и системные правила обновятся при следующем подключении из приложения. При запуске через iOS используется последний сохранённый профиль." = "DNS, routing and system rules take effect the next time you connect from the app. Connecting through iOS uses the last saved profile.";
+"Черновик не применён. Откройте «Правила доменов», чтобы исправить ошибку или отменить изменения." = "Draft not applied. Open “Domain rules” to fix the error or discard your changes.";
 "Измерить задержку" = "Check latency";
 "Измерить память" = "Measure memory usage";
 "Изображение больше 25 МБ." = "The image exceeds 25 MB.";
@@ -437,7 +440,7 @@
 "Сетка" = "Grid";
 "Нажмите «+», чтобы добавить ссылку, файл или QR-код." = "Tap + to add a link, file, or QR code.";
 "Редактировать" = "Edit";
-"Для профилей Smart автоматическая проверка доступна раз в сутки при отключённом VPN. Изменения вступят в силу при следующем подключении." = "For Smart profiles, automatic checks run at most once a day while the VPN is off. Changes take effect on the next connection.";
+"Для профилей Smart автоматическая проверка доступна раз в сутки при отключённом VPN." = "For Smart profiles, automatic checks run at most once a day while the VPN is off.";
 "Максимум замеров за сеанс ≈ %@" = "Session sample maximum ≈ %@";
 "Только избранные" = "Favorites Only";
 "Раздел" = "Section";
@@ -479,9 +482,9 @@
 "Для изменения подписки отключите VPN." = "Disconnect the VPN to change the subscription.";
 "Лимит %@" = "Limit %@";
 "До %@" = "Expires %@";
-"Это последняя локация. Профиль VPN также будет удалён с iPhone." = "This is the last location. The VPN profile will also be removed from this iPhone.";
-"Локация будет удалена с iPhone." = "The location will be removed from this iPhone.";
-"Все импортированные локации будут удалены с этого iPhone. Аккаунт сохранится." = "All imported locations will be removed from this iPhone. Your account will be kept.";
+"Это последняя локация. Если установлен профиль VPN, он тоже будет удалён с iPhone." = "This is the last location. If a VPN profile is installed, it will also be removed from your iPhone.";
+"Локация будет удалена с iPhone. Если профиль VPN использует эту локацию, он тоже будет удалён." = "This location will be removed from your iPhone. If the VPN profile uses this location, it will also be removed.";
+"Все локации, добавленные вручную, будут удалены. Если профиль VPN использует одну из них, он тоже будет удалён. Аккаунт сохранится." = "All manually added locations will be removed. If the VPN profile uses one of them, it will also be removed. Your account will be kept.";
 "Переименовать" = "Rename";
 "Изменить URL" = "Change URL";
 "Удалить подписку" = "Delete Subscription";
@@ -494,7 +497,7 @@
 "Проверьте название или ссылку подписки." = "Check the subscription name or URL.";
 "Другие подписки" = "Other subscriptions";
 "Локации аккаунта будут удалены. Ваши подписки и импортированные локации останутся на этом iPhone." = "Account locations will be removed. Your custom subscriptions and imported locations will stay on this iPhone.";
-"С этого iPhone будут удалены только эта подписка и её локации. Остальные списки сохранятся." = "Only this subscription and its locations will be removed from this iPhone. Other lists will be kept.";
+"С iPhone будут удалены эта подписка и её локации. Если профиль VPN связан с подпиской, он тоже будет удалён. Другие подписки сохранятся." = "This subscription and its locations will be removed from your iPhone. A VPN profile linked to this subscription will also be removed. Other subscriptions will be kept.";
 "Изменения не сохранены. Проверьте формат доменов и лимиты списка (512 доменов, 32 КиБ)." = "Changes weren’t saved. Check the domain format and list limits (512 domains, 32 KiB).";
 "iOS не подтвердила автоподключение. Проверьте «Подключение по требованию» в настройках VPN." = "iOS didn’t confirm automatic reconnection. Check Connect On Demand in VPN settings.";
 "Проверить привязку Telegram" = "Check Telegram link";

@@ -31,19 +31,25 @@ for name, source in sources.items():
         errors.append(f"{name}: review Liquid Glass functional surfaces in Glass.swift")
 
 for name, patterns in {
-    "Glass.swift": [".tint(Color.gray)", ".tint(Color.drugForest)", ".buttonStyle(.glass)", ".buttonStyle(.glassProminent)", ".buttonBorderShape(.circle)", ".tabBarMinimizeBehavior(.never)"],
+    "Glass.swift": ["buttonStyle(.glass)", ".glassEffect(.regular", ".buttonBorderShape(.circle)",
+                    ".tabBarMinimizeBehavior(.never)", "safeAreaBar(edge: .bottom", "safeAreaInset(edge: .bottom"],
     "iDrugApp.swift": ["TabView(selection: $tab)", "NavigationStack", "arrow.trianglehead.swap", "arrow.triangle.swap"],
     "Account.swift": ['"tab.support"', '"profile.settings"', "SettingsScreen(client: client)", "LinkedAccounts(client: client)"],
     "TunnelLogView.swift": [".task(id: refreshKey)", '"memory.app"', '"memory.app.timestamp"', '"memory.tunnel"'],
     "LinkedAccounts.swift": ["Привязать Telegram", "Привязать Google"],
-    "SubscriptionCard.swift": ["DisclosureGroup(isExpanded:", '"subscription.refresh"', '"subscription.notice"', "if subscription.isCustom", "SubscriptionMenu(client:"],
+    "SubscriptionCard.swift": ["DisclosureGroup {", '"subscription.refresh"', '"subscription.notice"', "if subscription.isCustom", "SubscriptionMenu(client:"],
+    "Support.swift": [".bottomControlBar", ".chatComposerSurface()", '"support.message"', '"support.send"', "SupportChatSession()"],
+    "ConnectionControl.swift": ['Button(action: performAction)', '"power.circle.fill"', '"stop.circle.fill"',
+                               '"vpn.power"', '"vpn.servers"', 'Color.drugMint : Color.secondary', '.buttonStyle(.plain)',
+                               'SessionMetrics(start: started,'],
+    "RoutingView.swift": ['"routes.domains.cancel"', '"routes.dns.application"', '"routes.dns.explanation"'],
     "SubscriptionMenu.swift": ['"subscription.rename"', '"subscription.changeURL"', '"subscription.remove"', '.confirmationDialog('],
     "Benefits.swift": ["getReferrals(", "Реферальная программа"],
     "ImportedLocations.swift": ["List(selection: $selected)", ".confirmationDialog("],
     "SiteSettings.swift": ['"website.managed"', '"website.mode"', 'Text("Smart iDrug")', 'Text("Direct")'],
     "SubscriptionImporter.swift": ["LiveQRScannerSheet", ".fileImporter(", "UIPasteboard.general", "client.install(input,"],
     "Locations.swift": ['"import.clipboard"', '"import.qr"', '"import.file"', "ConnectionControl(", "client.locationCatalogue(", "Другие подписки", 'section.accessibilityID',
-                        "connectionButtonStyle(connected: connected)", 'if client.canStopSession { return "stop.fill" }', "dynamicTypeSize.isAccessibilitySize", '"import.add"', '"locations.menu"', "SubscriptionCard(client: client,", "SubscriptionRefreshButton(client: client,", "ToolbarItem(placement: .topBarTrailing)", ".lineLimit(2, reservesSpace: true)",
+                        "LocationGridRows.columnCount(", ".onGeometryChange(for: Int.self)", '"locations.tile.menu"', "dynamicTypeSize.isAccessibilitySize", '"import.add"', '"locations.menu"', "SubscriptionCard(client: client,", "SubscriptionRefreshButton(client: client,", "ToolbarItem(placement: .topBarTrailing)", ".lineLimit(2, reservesSpace: true)",
                         '"locations.tile"', '"locations.row"', ".accessibilityDifferentiateWithoutColor", ".isSelected", "activeID == item.id"],
 }.items():
     for pattern in patterns:
@@ -51,7 +57,9 @@ for name, patterns in {
             errors.append(f"{name}: missing expected native pattern: {pattern}")
 
 for name, patterns in {
-    "iDrugApp.swift": ["SectionTab.settings", "withSupport(", "GlobalSupportButton"],
+    "iDrugApp.swift": ["SectionTab.settings", "withSupport(", "GlobalSupportButton", "BackButtonSource", "backButtonDisplayMode"],
+    "ConnectionControl.swift": ["performAction()", ".glassEffect(", ".buttonStyle(.glass", "if connected, let start = started"],
+    "Support.swift": [".onTapGesture"],
     "SubscriptionImporter.swift": ["ProfileTextInput", "import.submit", "replacesList("],
     "Locations.swift": ["SubscriptionDetails(", "LocationFilter", ".searchable(", "vpn.search.stop", 'Picker("Фильтр"', 'Text("Все")', 'Text("Smart")',
                         ".safeAreaInset(edge: .bottom", ".refreshable", "import.manual", 'Text("Выбрано ·', 'Label(connectedHere ?'],
@@ -63,7 +71,7 @@ for name, patterns in {
         if pattern in feature(name):
             errors.append(f"{name}: duplicate or obsolete control: {pattern}")
 
-for marker in ('"tab.support"', '"profile.settings"', '"import.add"', '"locations.menu"',
+for marker in ('"tab.support"', '"profile.settings"', '"import.add"', '"locations.menu"', '"vpn.power"', 'Button(action: performAction)',
                '"import.clipboard"', '"import.qr"', '"import.file"', '"subscription.refresh"', 'client.reload(id:', '@AppStorage("locationsGrid")'):
     if sum(source.count(marker) for source in sources.values()) != 1:
         errors.append(f"Expected a single owner of {marker}")

@@ -44,7 +44,9 @@ struct DevicesSheetView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if client.busy {
-                        ProgressView().accessibilityLabel("Получаем устройства…")
+                        if !client.inventory.devices.isEmpty {
+                            ProgressView().accessibilityLabel("Получаем устройства…")
+                        }
                     } else if !client.profile.name.isEmpty {
                         Button("Обновить", systemImage: "arrow.clockwise") {
                             client.run {
@@ -91,7 +93,7 @@ struct DevicesSheetView: View {
         @State private var confirming = false
 
         var body: some View {
-            let stacked = typeSize.isAccessibilitySize
+            let stacked = typeSize >= .xxLarge
             let layout = stacked
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
                 : AnyLayout(HStackLayout(spacing: 12))
@@ -148,8 +150,8 @@ struct DevicesSheetView: View {
 
         private var deviceSymbol: String {
             let os = device.osName.lowercased()
-            if os.contains("ios") || os.contains("iphone") { return "iphone" }
             if os.contains("ipad") { return "ipad" }
+            if os.contains("ios") || os.contains("iphone") { return "iphone" }
             if os.contains("mac") { return "laptopcomputer" }
             if os.contains("win") || os.contains("linux") { return "desktopcomputer" }
             if os.contains("android") { return "rectangle.portrait" }

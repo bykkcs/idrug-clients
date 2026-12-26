@@ -30,7 +30,11 @@ extension Client {
     var canSelectServer: Bool { policy(for: status).canSelect }
     var canImportProfiles: Bool { libraryPhase == .ready && policy(for: status).canImport }
 
-    var locationChangesBlocked: Bool { !canToggleVPN || !canImportProfiles }
+    func locationChangesBlocked(for policy: ConnectionPolicy) -> Bool {
+        !policy.canToggle || libraryPhase != .ready || !policy.canImport
+    }
+
+    var locationChangesBlocked: Bool { locationChangesBlocked(for: policy(for: status)) }
     // When the system API is unavailable and no VPN profile has ever been
     // configured here, local imports can still be managed entirely offline.
     var canRemoveStoredProfiles: Bool {
@@ -46,8 +50,8 @@ extension Client {
         policy(for: status).action(hasSelection: current != nil)
     }
 
-    var vpnActionTitle: String {
-        switch primaryAction {
+    func vpnActionTitle(for action: ConnectionPolicy.Action) -> String {
+        switch action {
         case .loading: String(localized: "Проверка VPN…")
         case .check: String(localized: "Проверить VPN")
         case .add: String(localized: "Добавить профиль")

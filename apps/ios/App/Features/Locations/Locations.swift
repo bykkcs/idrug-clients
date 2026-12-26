@@ -15,6 +15,7 @@ private struct ConnectionDisplay: Equatable, Sendable {
     let refreshing: UUID?
     let signedIn: Bool
     let expiry: String
+    let changesBlocked: Bool
     let removalBlocked: Bool
     let canMeasureIdle: Bool
 
@@ -29,7 +30,8 @@ private struct ConnectionDisplay: Equatable, Sendable {
         refreshing = client.refreshingID
         signedIn = client.signedIn
         expiry = client.profile.expiry
-        removalBlocked = client.locationRemovalBlocked
+        changesBlocked = client.locationChangesBlocked(for: policy)
+        removalBlocked = changesBlocked || !client.canRemoveStoredProfiles
         canMeasureIdle = client.warning == nil && client.canMeasureIdle
     }
 }
@@ -66,10 +68,11 @@ private struct ConnectionContent: View, Equatable {
     @Binding var importSource: SubscriptionImportSource?
     @Binding var metricsVisible: Bool
     @AppStorage("locationsGrid") private var locationsGrid = true
-    @AppStorage("dns") private var dns = "1.1.1.1"
+    @AppStorage("dns") private var dns = DNSPolicy.defaultAddress
     @AppStorage("killSwitch") private var killSwitch = false
     @State private var inspectingServer: LocationRow?
     @State private var favoritesOnly = false
+    @State private var gridColumns = 2
     @State private var managingLocations = false
     @State private var pendingRemoval: ManualRemoval?
     @StateObject private var latency = LocationLatency()
@@ -86,8 +89,8 @@ private struct ConnectionContent: View, Equatable {
 
     private var testing: Bool { latency.running }
     private var connected: Bool { client.status == .connected && client.vpnIssue == nil }
-    private var cannotEditLocations: Bool { client.locationChangesBlocked }
-    private var useGrid: Bool { locationsGrid && dynamicTypeSize < .xxLarge }
+    private var cannotEditLocations: Bool { display?.changesBlocked ?? client.locationChangesBlocked }
+    private var gridAvailable: Bool { gridColumns > 1 && dynamicTypeSize < .xxLarge }
     private var visibleError: String? {
         if let message = client.vpnError { return message }
         if client.vpnIssue != nil && client.inactive {
@@ -148,7 +151,7 @@ private struct ConnectionContent: View, Equatable {
                 inspectingServer = nil
             }
         }
-        .onChange(of: client.locationRemovalBlocked) { if $0 { pendingRemoval = nil } }
+        .onChange(of: display?.removalBlocked) { if $0 != false { pendingRemoval = nil } }
         .onChange(of: favoritesOnly && !index.hasFavorites) { empty in
             if empty { setFavoritesOnly(false) }
         }
@@ -165,7 +168,8 @@ private struct ConnectionContent: View, Equatable {
         List {
             if !client.inactive || !client.vpnLoaded || (!index.allExpired && !client.library.servers.isEmpty) {
                 Section {
-                    ConnectionControl(client: client, index: index, metricsVisible: $metricsVisible,
+                    ConnectionControl(client: client, policy: display?.policy ?? client.policy(for: client.status),
+                                      index: index, metricsVisible: $metricsVisible,
                                       toggle: toggle, showServers: { showServers(reader) })
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
@@ -195,12 +199,18 @@ private struct ConnectionContent: View, Equatable {
         }
         .listStyle(.insetGrouped)
         .catalogueSpacing()
+        .locationGridCapacity($gridColumns)
     }
 
     @ViewBuilder private func catalogue(_ index: LocationCatalogue) -> some View {
-        let account = client.library.accountSubscription.map { SubscriptionDisplay($0, client: client) }
+        let changesBlocked = cannotEditLocations
+        let removalBlocked = display?.removalBlocked ?? client.locationRemovalBlocked
+        let account = client.library.accountSubscription.map {
+            SubscriptionDisplay($0, client: client, changesBlocked: changesBlocked, removalBlocked: removalBlocked)
+        }
         let custom = client.library.subscriptions.compactMap { item in
-            item.isCustom ? SubscriptionDisplay(item, client: client) : nil
+            item.isCustom ? SubscriptionDisplay(item, client: client, changesBlocked: changesBlocked,
+                                                 removalBlocked: removalBlocked) : nil
         }
         // Filtering can leave a manual group with no visible locations.
         let manual = index.groups[nil].flatMap { $0.sections.isEmpty && !$0.expired ? nil : $0 }
@@ -279,7 +289,8 @@ private struct ConnectionContent: View, Equatable {
             ForEach(group?.sections ?? []) { section in
                 Section {
                     LocationRows(
-                        client: client, servers: section.servers, useGrid: useGrid,
+                        client: client, servers: section.servers,
+                        gridColumns: locationsGrid && gridAvailable ? gridColumns : 1,
                         selectedID: client.library.selected, activeID: connected ? client.activeServerID : nil,
                         generation: client.library.generation, canSelect: display?.policy.canSelect ?? client.canSelectServer,
                         removalBlocked: display?.removalBlocked ?? client.locationRemovalBlocked, testing: testing,
@@ -349,7 +360,7 @@ private struct ConnectionContent: View, Equatable {
 
     private func locationsMenu(index: LocationCatalogue) -> some View {
         Menu {
-            if dynamicTypeSize < .xxLarge {
+            if gridAvailable {
                 Picker("Вид", selection: $locationsGrid) {
                     Label("Список", systemImage: "list.bullet").tag(false)
                     Label("Сетка", systemImage: "square.grid.2x2").tag(true)
@@ -389,7 +400,6 @@ private struct ConnectionContent: View, Equatable {
         .buttonStyle(.borderless)
         .accessibilityLabel("Управление локациями")
         .accessibilityIdentifier("locations.menu")
-        .adaptiveSelectionHaptic(trigger: useGrid)
     }
 
     // MARK: - Empty State
@@ -417,8 +427,18 @@ private struct ConnectionContent: View, Equatable {
     }
 }
 
-private extension View {
-    @ViewBuilder func catalogueSpacing() -> some View {
+extension View {
+    // Publish only a change in capacity, never the continuous window width.
+    func locationGridCapacity(_ columns: Binding<Int>) -> some View {
+        self.onGeometryChange(for: Int.self) { proxy in
+            let sides = proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing
+            return LocationGridRows.columnCount(for: proxy.size.width - sides)
+        } action: { count in
+            if columns.wrappedValue != count { columns.wrappedValue = count }
+        }
+    }
+
+    @ViewBuilder fileprivate func catalogueSpacing() -> some View {
         if #available(iOS 17, *) {
             listSectionSpacing(.compact)
         } else {

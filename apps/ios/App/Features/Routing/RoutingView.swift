@@ -3,7 +3,7 @@ import SwiftUI
 
 struct RoutingView: View {
     @ObservedObject var client: Client
-    @AppStorage("dns") private var dns = "1.1.1.1"
+    @AppStorage("dns") private var dns = DNSPolicy.defaultAddress
     @AppStorage("killSwitch") private var killSwitch = false
     @AppStorage("ruleSniffer") private var ruleSniffer = true
     @AppStorage("ruleDnsHijack") private var ruleDnsHijack = true
@@ -24,9 +24,8 @@ struct RoutingView: View {
                 }
                 .accessibilityIdentifier("routes.dns")
             } footer: {
-                if client.vpnLoaded && !client.inactive {
-                    Label("Изменения маршрутизации и DNS вступят в силу при следующем подключении.", systemImage: "info.circle.fill")
-                }
+                Text("DNS, маршрутизация и системные правила обновятся при следующем подключении из приложения. При запуске через iOS используется последний сохранённый профиль.")
+                    .accessibilityIdentifier("routes.dns.application")
             }
             systemRulesSection
             smartGeoSection
@@ -85,7 +84,7 @@ struct RoutingView: View {
             #if targetEnvironment(simulator)
             Text("В симуляторе базы Smart обновляются вручную.")
             #else
-            Text("Для профилей Smart автоматическая проверка доступна раз в сутки при отключённом VPN. Изменения вступят в силу при следующем подключении.")
+            Text("Для профилей Smart автоматическая проверка доступна раз в сутки при отключённом VPN.")
             #endif
         }
     }
@@ -102,10 +101,8 @@ private struct DNSSelection: View {
     }
 
     private static let presets = [
-        Preset(name: "Cloudflare", id: "1.1.1.1"),
-        Preset(name: "Google", id: "8.8.8.8"),
-        Preset(name: "Quad9", id: "9.9.9.9"),
-        Preset(name: "AdGuard DNS", id: "94.140.14.14")
+        Preset(name: "AdGuard DNS", id: DNSPolicy.adGuard),
+        Preset(name: String(localized: "Яндекс DNS"), id: DNSPolicy.yandex)
     ]
 
     static func providerName(for dns: String) -> String? {
@@ -119,7 +116,7 @@ private struct DNSSelection: View {
     }
 
     private func commitAddress() {
-        // A prefix like 1.1.1.19 is a valid IP while the user is still typing.
+        // A prefix can be a valid IP while the user is still typing.
         // Never install it if the final value is invalid.
         guard customDnsDraft != nil, let validAddress else { return }
         if dns != validAddress { dns = validAddress }
@@ -155,9 +152,12 @@ private struct DNSSelection: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.inline)
+            } footer: {
+                Text("Подключитесь из приложения, чтобы применить новый DNS. При запуске через iOS используется последний сохранённый профиль. DNS-серверы и правила профиля могут иметь приоритет.")
+                    .accessibilityIdentifier("routes.dns.explanation")
             }
             Section {
-                TextField("1.1.1.1", text: Binding(
+                TextField("IPv4 / IPv6", text: Binding(
                     get: { customDnsDraft ?? dns },
                     set: { customDnsDraft = $0 }
                 ))
@@ -204,6 +204,7 @@ private enum RulesEditorMode: Int, CaseIterable, Identifiable {
 }
 
 struct DomainRulesView: View {
+    @Binding var rejected: RulesText?
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .callout) private var editorHeight: CGFloat = 110
     @AppStorage("directSites") private var directSites = ""
@@ -212,14 +213,12 @@ struct DomainRulesView: View {
     @State private var proxyDraft: String?
     @State private var editorMode = RulesEditorMode.list
     @State private var addingTarget: RuleTarget?
-    @State private var newDomain = ""
-    @State private var domainError: LocalizedStringKey?
-    private enum Field: Hashable { case direct, proxy }
+    enum Field: Hashable, Sendable { case direct, proxy }
     @FocusState private var field: Field?
-    @FocusState private var addingDomain: Bool
+    @State private var invalid: Field?
     @State private var clearingRules = false
     @State private var showRulesError = false
-    private let rulesError: LocalizedStringKey = "Изменения не сохранены. Проверьте формат доменов и лимиты списка (512 доменов, 32 КиБ)."
+    static let rulesError: LocalizedStringKey = "Изменения не сохранены. Проверьте формат доменов и лимиты списка (512 доменов, 32 КиБ)."
 
     enum RuleTarget: String, Identifiable {
         case direct, proxy
@@ -235,17 +234,48 @@ struct DomainRulesView: View {
         parseDomainTokens(proxySites)
     }
 
-    private var invalidField: Field? {
-        if (try? SitePolicy.domains(directDraft ?? directSites)) == nil { return .direct }
-        if (try? SitePolicy.domains(proxyDraft ?? proxySites)) == nil { return .proxy }
-        return nil
+    struct RulesText: Equatable, Sendable {
+        let direct: String
+        let proxy: String
+
+        var invalidField: Field? {
+            if (try? SitePolicy.validateDomains(direct)) == nil { return .direct }
+            if (try? SitePolicy.validateDomains(proxy)) == nil { return .proxy }
+            return nil
+        }
+
+        @concurrent func validateAfterTyping() async throws -> Field? {
+            try await Task.sleep(for: .milliseconds(200))
+            try Task.checkCancellation()
+            return invalidField
+        }
+    }
+
+    private var rulesText: RulesText {
+        RulesText(direct: directDraft ?? directSites, proxy: proxyDraft ?? proxySites)
+    }
+
+    private func edit(_ text: String, in target: Field) {
+        // A pasted file must not survive as a multi-megabyte rejected draft.
+        // Reject the whole edit, leaving the previous text intact.
+        guard text.utf8.count <= SitePolicy.domainInputByteLimit else {
+            showRulesError = true
+            return
+        }
+        switch target {
+        case .direct: directDraft = text
+        case .proxy: proxyDraft = text
+        }
     }
 
     // Both rulesets must be usable by SitePolicy before either reaches the
     // next VPN connection. A half-typed domain must never break a working list.
     @discardableResult private func commitRules() -> Bool {
         guard directDraft != nil || proxyDraft != nil else { return true }
-        guard invalidField == nil else { return false }
+        if let failure = rulesText.invalidField {
+            invalid = failure
+            return false
+        }
         if let directDraft, directDraft != directSites { directSites = directDraft }
         if let proxyDraft, proxyDraft != proxySites { proxySites = proxyDraft }
         discardDraft()
@@ -253,11 +283,14 @@ struct DomainRulesView: View {
     }
 
     private func discardDraft() {
+        rejected = nil
+        invalid = nil
         directDraft = nil
         proxyDraft = nil
     }
 
     var body: some View {
+        let preview = editorMode == .text ? rulesText : nil
         Form {
             Section {
                 Picker("Формат редактора", selection: Binding(
@@ -290,11 +323,10 @@ struct DomainRulesView: View {
                     target: .proxy
                 )
             } else {
-                let invalid = invalidField
                 Section("Напрямую (по одному в строке)") {
                     TextEditor(text: Binding(
                         get: { directDraft ?? directSites },
-                        set: { directDraft = $0 }
+                        set: { edit($0, in: .direct) }
                     ))
                         .focused($field, equals: .direct)
                         .accessibilityLabel("Домены без VPN")
@@ -310,7 +342,7 @@ struct DomainRulesView: View {
                 Section("Всегда через VPN (по одному в строке)") {
                     TextEditor(text: Binding(
                         get: { proxyDraft ?? proxySites },
-                        set: { proxyDraft = $0 }
+                        set: { edit($0, in: .proxy) }
                     ))
                         .focused($field, equals: .proxy)
                         .accessibilityLabel("Домены через VPN")
@@ -327,7 +359,27 @@ struct DomainRulesView: View {
         }
         .navigationTitle("Правила доменов")
         .navigationBarTitleDisplayMode(.inline)
-        .onDisappear { commitRules() }
+        // Avoid parsing and sorting both lists during each body evaluation.
+        // This feedback is advisory. Commit always validates the latest input synchronously.
+        .task(id: preview) {
+            guard let preview else { return }
+            do {
+                let result = try await preview.validateAfterTyping()
+                guard !Task.isCancelled, preview == rulesText, invalid != result else { return }
+                invalid = result
+            } catch { return } // A new edit or leaving this screen cancelled the preview.
+        }
+        .onAppear {
+            guard let rejected, directDraft == nil, proxyDraft == nil else { return }
+            directDraft = rejected.direct
+            proxyDraft = rejected.proxy
+            editorMode = .text
+        }
+        .onDisappear {
+            // Back and the interactive pop gesture follow the same path.
+            // Keep both fields in the parent only if validation failed.
+            if !commitRules() { rejected = rulesText }
+        }
         .scrollDismissesKeyboard(.interactively)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -344,18 +396,20 @@ struct DomainRulesView: View {
             }
         }
         .sheet(item: $addingTarget) { target in
-            addDomainSheet(for: target)
+            AddDomainSheet(target: target) { draft in
+                addDomain(draft, to: target)
+            }
         }
         .alert("Правила доменов", isPresented: $showRulesError) {
             Button("ОК", role: .cancel) {}
         } message: {
-            Text(rulesError)
+            Text(Self.rulesError)
         }
     }
 
     @ViewBuilder private var validationMessage: some View {
         Label {
-            Text(rulesError)
+            Text(Self.rulesError)
         } icon: {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)
@@ -368,6 +422,7 @@ struct DomainRulesView: View {
                 field = nil
                 discardDraft()
             }
+            .accessibilityIdentifier("routes.domains.cancel")
         }
     }
 
@@ -380,8 +435,6 @@ struct DomainRulesView: View {
             }
             // A list may contain 512 entries. Keep Add next to its section heading.
             Button {
-                newDomain = ""
-                domainError = nil
                 addingTarget = target
             } label: {
                 Label("Добавить домен", systemImage: "plus.circle.fill")
@@ -454,75 +507,80 @@ struct DomainRulesView: View {
         }
     }
 
-    private func addDomainSheet(for target: RuleTarget) -> some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("example.com", text: $newDomain)
-                        .keyboardType(.asciiCapable)
-                        .submitLabel(.done)
-                        .focused($addingDomain)
-                        .accessibilityLabel("Домен")
-                        .privacySensitive()
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .onChange(of: newDomain) { _ in domainError = nil }
-                        .onSubmit { addDomain(to: target) }
-                } header: {
-                    Text(target.title)
-                } footer: {
-                    if let domainError {
-                        Label {
-                            Text(domainError).foregroundStyle(.primary)
-                        } icon: {
-                            Image(systemName: "exclamationmark.triangle")
-                                .foregroundStyle(.red)
-                                .accessibilityHidden(true)
+    // Keep keystrokes local to the sheet. The parent sorts up to 512 domains per list.
+    private struct AddDomainSheet: View {
+        let target: RuleTarget
+        let submit: (String) -> LocalizedStringKey?
+        @Environment(\.dismiss) private var dismiss
+        @Environment(\.dynamicTypeSize) private var typeSize
+        @FocusState private var addingDomain: Bool
+        @State private var newDomain = ""
+        @State private var domainError: LocalizedStringKey?
+
+        var body: some View {
+            NavigationStack {
+                Form {
+                    Section {
+                        TextField("example.com", text: $newDomain)
+                            .keyboardType(.asciiCapable)
+                            .submitLabel(.done)
+                            .focused($addingDomain)
+                            .accessibilityLabel("Домен")
+                            .privacySensitive()
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .onChange(of: newDomain) { _ in
+                                if domainError != nil { domainError = nil }
+                            }
+                            .onSubmit { domainError = submit(newDomain) }
+                    } header: {
+                        Text(target.title)
+                    } footer: {
+                        if let domainError {
+                            Label {
+                                Text(domainError).foregroundStyle(.primary)
+                            } icon: {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .foregroundStyle(.red)
+                                    .accessibilityHidden(true)
+                            }
+                        } else {
+                            Text("Введите домен без https:// (можно несколько через пробел или запятую). Правило действует и на поддомены.")
                         }
-                    } else {
-                        Text("Введите домен без https:// (можно несколько через пробел или запятую). Правило действует и на поддомены.")
+                    }
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .onAppear { addingDomain = true }
+                .onDisappear { addingDomain = false }
+                .navigationTitle("Новый домен")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Отмена") { dismiss() }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Добавить") { domainError = submit(newDomain) }
+                            .disabled(newDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
             }
-            .scrollDismissesKeyboard(.interactively)
-            .onAppear { addingDomain = true }
-            .onDisappear { addingDomain = false }
-            .navigationTitle("Новый домен")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Отмена") { addingTarget = nil }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Добавить") { addDomain(to: target) }
-                        .disabled(newDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
+            .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.medium, .large])
+            .presentationDragIndicator(.visible)
         }
-        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.medium, .large])
-        .presentationDragIndicator(.visible)
     }
 
-    private func addDomain(to target: RuleTarget) {
-        guard addingTarget == target else { return }
-        guard newDomain.utf8.count <= 32 * 1024 else {
-            domainError = rulesError
-            return
-        }
+    private func addDomain(_ newDomain: String, to target: RuleTarget) -> LocalizedStringKey? {
+        guard addingTarget == target else { return nil }
+        guard newDomain.utf8.count <= SitePolicy.domainInputByteLimit else { return Self.rulesError }
         let cleaned = normalizeDomainInput(newDomain)
         do {
             let parsed = try SitePolicy.domains(cleaned).map { String($0.dropFirst("domain:".count)) }
-            guard !parsed.isEmpty else {
-                domainError = "Введите хотя бы один домен."
-                return
-            }
-            guard mergePreset(parsed, into: target) else {
-                domainError = rulesError
-                return
-            }
+            guard !parsed.isEmpty else { return "Введите хотя бы один домен." }
+            guard mergePreset(parsed, into: target) else { return Self.rulesError }
             addingTarget = nil
+            return nil
         } catch {
-            domainError = "Некорректный домен. Используйте формат example.com без схемы и пути."
+            return "Некорректный домен. Используйте формат example.com без схемы и пути."
         }
     }
 
@@ -556,7 +614,7 @@ struct DomainRulesView: View {
         var current = Set(target == .direct ? directList : proxyList)
         for item in additions { current.insert(item.lowercased()) }
         let joined = current.sorted().joined(separator: "\n")
-        guard (try? SitePolicy.domains(joined)) != nil else {
+        guard (try? SitePolicy.validateDomains(joined)) != nil else {
             if addingTarget == nil { showRulesError = true }
             return false
         }

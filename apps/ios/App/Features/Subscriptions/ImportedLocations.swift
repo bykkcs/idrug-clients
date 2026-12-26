@@ -1,5 +1,11 @@
 import SwiftUI
 
+/// Mixed-protocol groups need reordering. Keep this work off the UI actor.
+@concurrent
+private func manualLocationList(_ library: LibraryState, catalogue: LocationCatalogue) async -> ManualLocationList {
+    ManualLocationList(library, catalogue: catalogue)
+}
+
 /// Keep the action bound to the list the user actually saw. A refresh may
 /// reuse server IDs between opening the dialog and tapping Delete.
 struct ManualRemoval {
@@ -15,15 +21,20 @@ struct ManualRemoval {
 /// Only independently imported locations expose inspection and batch removal.
 struct ImportedLocations: View {
     @ObservedObject var client: Client
+    @State private var snapshot: ManualLocationList?
     @State private var selected = Set<String>()
     @State private var removal: ManualRemoval?
 
     private var blocked: Bool { client.locationRemovalBlocked }
 
     var body: some View {
-        let manual = client.library.manualServers
+        let revision = client.library.revision
+        let current = snapshot?.revision == revision
+        let manual = current ? snapshot?.rows ?? [] : []
         Group {
-            if manual.isEmpty {
+            if !current {
+                ProgressView()
+            } else if manual.isEmpty {
                 ScrollView {
                     EmptyStateView(String(localized: "Нет импортированных локаций"), systemImage: "globe")
                 }
@@ -52,12 +63,12 @@ struct ImportedLocations: View {
                     }
                 }
                 .environment(\.editMode, .constant(.active))
-                .safeAreaInset(edge: .bottom, spacing: 0) {
+                .bottomControlBar {
                     if !selected.isEmpty {
                         deleteButton(total: manual.count)
                             .padding(.horizontal)
                             .padding(.vertical, 8)
-                            .background(.bar)
+                            .floatingActionStyle()
                     }
                 }
             }
@@ -72,15 +83,20 @@ struct ImportedLocations: View {
             }
         }
         .onChange(of: blocked) { if $0 { removal = nil } }
-        .onChange(of: client.library.revision) { _ in
+        .task(id: revision) {
+            guard !Task.isCancelled, revision == client.library.revision,
+                  snapshot?.revision != revision else { return }
             selected.removeAll()
             removal = nil
+            let list = await manualLocationList(client.library, catalogue: client.locationCatalogue(favoritesOnly: false))
+            guard !Task.isCancelled, list.revision == client.library.revision else { return }
+            snapshot = list
         }
     }
 
     private func deleteButton(total: Int) -> some View {
         Button(role: .destructive) {
-            guard !blocked, !selected.isEmpty else { return }
+            guard !blocked, !selected.isEmpty, snapshot?.revision == client.library.revision else { return }
             removal = ManualRemoval(ids: selected, generation: client.library.generation)
         } label: {
             Label("Удалить выбранные (\(selected.count.formatted()))", systemImage: "trash")
@@ -98,9 +114,9 @@ struct ImportedLocations: View {
             Button("Отмена", role: .cancel) {}
         } message: { request in
             if request.ids.count == total {
-                Text("Все импортированные локации будут удалены с этого iPhone. Аккаунт сохранится.")
+                Text("Все локации, добавленные вручную, будут удалены. Если профиль VPN использует одну из них, он тоже будет удалён. Аккаунт сохранится.")
             } else {
-                Text("Будут удалены только выбранные локации. Остальные останутся на устройстве.")
+                Text("Выбранные локации будут удалены. Если профиль VPN использует одну из них, он тоже будет удалён. Остальные локации сохранятся.")
             }
         }
     }
@@ -134,9 +150,9 @@ struct ServerRemoval: ViewModifier {
             Button("Отмена", role: .cancel) {}
         } message: { _ in
             if client.library.servers.count == 1 {
-                Text("Это последняя локация. Профиль VPN также будет удалён с iPhone.")
+                Text("Это последняя локация. Если установлен профиль VPN, он тоже будет удалён с iPhone.")
             } else {
-                Text("Локация будет удалена с iPhone.")
+                Text("Локация будет удалена с iPhone. Если профиль VPN использует эту локацию, он тоже будет удалён.")
             }
         }
     }

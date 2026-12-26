@@ -25,7 +25,7 @@ struct SubscriptionDisplay: Identifiable {
     let blocked: Bool
     let removalBlocked: Bool
 
-    @MainActor init(_ item: StoredSubscription, client: Client) {
+    @MainActor init(_ item: StoredSubscription, client: Client, changesBlocked: Bool, removalBlocked: Bool) {
         id = item.id
         generation = client.library.generation
         cardTitle = item.cardTitle
@@ -34,8 +34,8 @@ struct SubscriptionDisplay: Identifiable {
         subscriptionNotice = item.subscriptionNotice
         accountExpiry = item.official && !client.profile.expiry.isEmpty ? client.profile.expiry : nil
         refreshing = client.refreshingID == item.id
-        blocked = client.locationChangesBlocked || (item.official ? !client.signedIn : item.source == nil)
-        removalBlocked = client.locationRemovalBlocked
+        blocked = changesBlocked || (item.official ? !client.signedIn : item.source == nil)
+        self.removalBlocked = removalBlocked
     }
 
     func identifier(_ action: String) -> String { "\(action).\(id.uuidString)" }
@@ -48,7 +48,6 @@ struct SubscriptionCard: View {
     let subscription: SubscriptionDisplay
     @Binding var importSource: SubscriptionImportSource?
     @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var subscriptionExpanded = false
 
     private func usageText(_ used: Int64, total: Int64?) -> String {
         let transferred = Usage.displayBytes(used)
@@ -70,7 +69,7 @@ struct SubscriptionCard: View {
         Section {
             if subscription.isCustom { customHeader }
             if let notice = subscription.subscriptionNotice, !notice.isEmpty {
-                DisclosureGroup(isExpanded: $subscriptionExpanded) {
+                DisclosureGroup {
                     Text(verbatim: notice)
                         .font(.callout)
                         .lineLimit(nil)
@@ -81,6 +80,7 @@ struct SubscriptionCard: View {
                 } label: {
                     subscriptionSummary
                 }
+                .id(subscription.id)
                 .accessibilityIdentifier(subscription.identifier("subscription.details"))
             } else if !subscription.isCustom || hasMetrics {
                 subscriptionSummary
@@ -88,7 +88,6 @@ struct SubscriptionCard: View {
                     .accessibilityIdentifier(subscription.identifier("subscription.details"))
             }
         }
-        .onChange(of: subscription.id) { _ in subscriptionExpanded = false }
     }
 
     private var hasMetrics: Bool {
@@ -114,30 +113,27 @@ struct SubscriptionCard: View {
             .fixedSize()
             .disabled(importSource != nil)
         }
-        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 8))
     }
 
     private var subscriptionSummary: some View {
         let usage = subscription.usage
-        let expires = expirationText
         return VStack(alignment: .leading, spacing: 6) {
             if !subscription.isCustom {
                 Text(verbatim: subscription.cardTitle)
                     .font(.body.weight(.medium))
             }
             if hasMetrics {
+                // Both proposals share the same localized byte counts and date.
+                let metrics = subscriptionMetrics(usage: usage, expires: expirationText)
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) {
-                        subscriptionMetrics(usage: usage, expires: expires)
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    VStack(alignment: .leading, spacing: 4) {
-                        subscriptionMetrics(usage: usage, expires: expires)
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 12) { metrics }
+                        .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 4) { metrics }
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .font(.subheadline.monospacedDigit())
                 .foregroundStyle(.secondary)
+                .privacySensitive()
             } else if subscription.isCustom {
                 Text("Сообщение провайдера")
                     .font(.subheadline)
@@ -148,7 +144,6 @@ struct SubscriptionCard: View {
                     .accessibilityHidden(true)
             }
         }
-        .padding(.vertical, 4)
     }
 
     @ViewBuilder private func subscriptionMetrics(usage: Usage?, expires: String?) -> some View {
@@ -170,8 +165,11 @@ struct SubscriptionRefreshButton: View {
     var body: some View {
         let refreshing = subscription.refreshing
         Button {
-            guard !client.locationChangesBlocked else { return }
-            client.run { try await client.reload(id: subscription.id) }
+            guard !client.locationChangesBlocked, !subscription.blocked, !refreshing else { return }
+            client.run { [client, id = subscription.id, generation = subscription.generation] in
+                guard client.library.generation == generation else { return }
+                try await client.reload(id: id)
+            }
         } label: {
             Group {
                 if refreshing {

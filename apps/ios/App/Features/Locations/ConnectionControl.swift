@@ -22,28 +22,28 @@ struct ConnectionControl: View {
     let performAction: () -> Void
     let showServers: () -> Void
 
-    init(client: Client, index: LocationCatalogue, metricsVisible: Binding<Bool>,
+    init(client: Client, policy: ConnectionPolicy, index: LocationCatalogue, metricsVisible: Binding<Bool>,
          toggle: @escaping () -> Void, showServers: @escaping () -> Void) {
         _metricsVisible = metricsVisible
         let current = client.current
         let expired = current.map { index.groups[$0.subscriptionID]?.expired == true } ?? false
         let missing = (current == nil || expired) && !index.allExpired &&
-            !client.library.servers.isEmpty && !client.locationChangesBlocked
-        let checking = client.primaryAction == .check
-        let choose = missing && !checking && !client.canStopSession
-        let connected = client.status == .connected && client.vpnIssue == nil
+            !client.library.servers.isEmpty && !client.locationChangesBlocked(for: policy)
+        let action = policy.action(hasSelection: current != nil)
+        let choose = missing && action != .check && !policy.phase.canStop
+        let connected = policy.phase == .connected && policy.preferencesAvailable
         self.connected = connected
-        let waiting = !client.vpnLoaded || client.vpnBusy
+        let waiting = !policy.loaded || policy.commandInFlight
         self.waiting = waiting
-        enabled = client.canToggleVPN
+        enabled = policy.canToggle
         state = client.label
-        powerSymbol = Self.symbol(client: client, checking: checking, missing: missing)
-        if waiting && client.vpnLoaded {
+        powerSymbol = Self.symbol(action: action, choosing: choose)
+        if waiting && policy.loaded {
             actionTitle = String(localized: "Подождите…")
         } else if choose {
             actionTitle = String(localized: "Выбрать сервер")
         } else {
-            actionTitle = client.vpnActionTitle
+            actionTitle = client.vpnActionTitle(for: action)
         }
         selectedTitle = expired ? nil : current?.title
         selectedIsActive = connected && current != nil && client.activeServerID == current?.id
@@ -58,10 +58,13 @@ struct ConnectionControl: View {
         self.showServers = showServers
     }
 
-    private static func symbol(client: Client, checking: Bool, missing: Bool) -> String {
-        if client.canStopSession { return "stop.fill" }
-        if checking { return "arrow.clockwise" }
-        return missing ? "list.bullet" : "power"
+    private static func symbol(action: ConnectionPolicy.Action, choosing: Bool) -> String {
+        if choosing { return "list.bullet.circle.fill" }
+        switch action {
+        case .cancel, .stop: return "stop.circle.fill"
+        case .check, .repair: return "arrow.clockwise.circle.fill"
+        case .loading, .add, .connect: return "power.circle.fill"
+        }
     }
 
     var body: some View {
@@ -75,20 +78,30 @@ struct ConnectionControl: View {
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("vpn.state")
 
-            Button { performAction() } label: {
-                ZStack {
-                    if waiting {
-                        ProgressView().controlSize(.large)
-                    } else {
-                        Image(systemName: powerSymbol)
-                            .font(.largeTitle.weight(.semibold))
-                            .imageScale(.large)
+            // A single native action owns both the SF Symbol and the caption.
+            // Keep the server picker outside its touch region and disabled state.
+            Button(action: performAction) {
+                VStack(spacing: compact ? 8 : 12) {
+                    Group {
+                        if waiting {
+                            ProgressView().controlSize(.large)
+                        } else {
+                            Image(systemName: powerSymbol)
+                                .resizable()
+                                .scaledToFit()
+                                .symbolRenderingMode(.monochrome)
+                                .foregroundStyle(connected ? Color.drugMint : Color.secondary)
+                        }
                     }
+                    .frame(width: diameter, height: diameter)
+                    Text(actionTitle)
+                        .font(.title3.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(minHeight: 44)
                 }
-                .frame(minWidth: diameter, minHeight: diameter)
-                .contentShape(Circle())
+                .contentShape(Rectangle())
             }
-            .connectionButtonStyle(connected: connected)
+            .buttonStyle(.plain)
             .disabled(!enabled)
             .adaptiveImpactHaptic(trigger: connected)
             .accessibilityLabel(actionTitle)
@@ -96,17 +109,6 @@ struct ConnectionControl: View {
             .accessibilityIdentifier("vpn.power")
 
             VStack(spacing: 0) {
-                // Keep the caption tappable and expose a single VoiceOver action on the circle.
-                Button { performAction() } label: {
-                    Text(actionTitle)
-                        .font(.title3.weight(.semibold))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!enabled)
-                .accessibilityHidden(true)
                 if let activeTitle {
                     Text("Подключено через \(activeTitle)")
                         .font(.subheadline)
@@ -138,8 +140,10 @@ struct ConnectionControl: View {
                 }
             }
 
-            if connected, let start = started {
-                SessionMetrics(start: start, traffic: traffic)
+            // NetworkExtension may confirm the connection before publishing a
+            // connectedDate. Traffic sampling follows visibility, not that date.
+            if connected {
+                SessionMetrics(start: started, traffic: traffic)
                     .onAppear { metricsVisible = true }
                     .onDisappear { metricsVisible = false }
             }

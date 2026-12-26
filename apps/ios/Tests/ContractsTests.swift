@@ -441,11 +441,43 @@ final class SupportResponseTests: XCTestCase {
     func testReplyShapes() throws {
         let reply: ObjectMap = ["id":4,"messages":[["id":"3","body":"Ответ"],["id":"2","body":"Тест"],["id":"2","body":"Тест"]]]
         for obj: ObjectMap in [reply,["conversation":reply],["ticket":reply]] {
-            let ticket = try XCTUnwrap(SupportPayload.ticket(obj))
+            let ticket = try XCTUnwrap(SupportPayload.history(obj))
             XCTAssertEqual(ticket.id,4)
             XCTAssertEqual(ticket.messages.map(\.id),[2,3])
         }
-        XCTAssertNil(SupportPayload.ticket(["conversation":NSNull()]))
+        XCTAssertNil(try SupportPayload.history(["conversation": NSNull()]))
+        XCTAssertNil(SupportPayload.ticket([:]), "An empty POST response requires a history read.")
+    }
+
+    func testInvalidHistoryDoesNotConfirmAnUncertainSend() throws {
+        let invalid: [ObjectMap] = [
+            [:], ["conversation": "bad"], ["ticket": [:]],
+            ["id": 0, "messages": []], ["id": NSNumber(value: true), "messages": []],
+            ["id": 4], ["id": 4, "messages": NSNull()],
+            ["id": 4, "messages": [["id": 1, "body": "first"], ["id": 2]]]
+        ]
+        for bad in invalid {
+            XCTAssertThrowsError(try SupportPayload.history(bad))
+        }
+        let empty = try XCTUnwrap(SupportPayload.history(["id": "4", "status": "open", "messages": []]))
+        XCTAssertTrue(empty.messages.isEmpty)
+    }
+
+    func testLegacySupportIndexAndDetailMustMatch() throws {
+        let closed: ObjectMap = ["id": 3, "status": "closed"]
+        let open: ObjectMap = ["id": "4", "status": "open"]
+        XCTAssertNil(try SupportPayload.openTicketID(["tickets": []]))
+        XCTAssertNil(try SupportPayload.openTicketID(["tickets": [closed]]))
+        for bad: ObjectMap in [[:], ["tickets": NSNull()], ["tickets": [["id": 4]]], ["tickets": [["status": "open"]]]] {
+            XCTAssertThrowsError(try SupportPayload.openTicketID(bad))
+        }
+        let id = try XCTUnwrap(SupportPayload.openTicketID(["tickets": [closed, open]]))
+        XCTAssertEqual(id, 4)
+        let full: ObjectMap = ["ticket": open, "messages": [["id": 1, "body": "first"]]]
+        XCTAssertEqual(try SupportPayload.history(full, expectedID: id)?.messages.first?.body, "first")
+        XCTAssertThrowsError(try SupportPayload.history(full, expectedID: 3))
+        XCTAssertThrowsError(try SupportPayload.history(["conversation": NSNull()], expectedID: id))
+        XCTAssertThrowsError(try SupportPayload.history(open, expectedID: id))
     }
 }
 

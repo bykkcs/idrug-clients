@@ -2,6 +2,84 @@ import Foundation
 import XCTest
 
 final class ApplicationPolicyTests: XCTestCase {
+    func testSupportLockedKeychainDoesNotCreateAGuestOrForgetOwner() {
+        var chat = SupportChatSession()
+        XCTAssertFalse(chat.verifyOwner { throw CocoaError(.fileReadNoPermission) })
+        XCTAssertFalse(chat.resolved)
+        XCTAssertTrue(chat.unavailable)
+        XCTAssertFalse(chat.canSend)
+        XCTAssertFalse(chat.invalid)
+        XCTAssertTrue(chat.verifyOwner { "first" })
+        chat.historyReceived(manual: true)
+        XCTAssertTrue(chat.canSend)
+
+        XCTAssertFalse(chat.verifyOwner { throw CocoaError(.fileReadNoPermission) })
+        XCTAssertEqual(chat.owner, "first")
+        XCTAssertFalse(chat.invalid)
+        XCTAssertFalse(chat.canSend)
+        chat.historyReceived(manual: true)
+        XCTAssertEqual(chat.issue, .history)
+        XCTAssertTrue(chat.verifyOwner { "first" })
+        chat.historyReceived(manual: false)
+        XCTAssertNil(chat.issue)
+        XCTAssertTrue(chat.canSend)
+    }
+
+    func testSupportConfirmedAccountSwitchCannotAdoptAnotherHistory() {
+        let changes: [(String?, String?)] = [("first", "second"), ("first", nil), (nil, "second")]
+        for (original, replacement) in changes {
+            var chat = SupportChatSession()
+            XCTAssertTrue(chat.verifyOwner { original })
+            XCTAssertFalse(chat.verifyOwner { throw CocoaError(.fileReadNoPermission) })
+            XCTAssertFalse(chat.verifyOwner { replacement })
+            XCTAssertTrue(chat.invalid)
+            XCTAssertEqual(chat.issue, .changedAccount)
+            XCTAssertFalse(chat.verifyOwner { original })
+            chat.historyReceived(manual: true)
+            XCTAssertFalse(chat.canSend)
+            XCTAssertTrue(chat.invalid)
+        }
+    }
+
+    func testSupportPollClearsOnlyReadFailureAndNeverUnlocksUnconfirmedSend() {
+        var chat = SupportChatSession()
+        XCTAssertTrue(chat.verifyOwner { "first" })
+        chat.historyFailed()
+        XCTAssertEqual(chat.issue, .history)
+        chat.historyReceived(manual: false)
+        XCTAssertNil(chat.issue)
+
+        chat.sendFailed()
+        XCTAssertFalse(chat.verifyOwner { throw CocoaError(.fileReadNoPermission) })
+        XCTAssertTrue(chat.verifyOwner { "first" })
+        chat.historyFailed()
+        chat.historyReceived(manual: false)
+        XCTAssertEqual(chat.issue, .unconfirmedSend)
+        XCTAssertTrue(chat.needsSendCheck)
+        XCTAssertFalse(chat.canSend)
+        chat.historyReceived(manual: true)
+        XCTAssertTrue(chat.canSend)
+        XCTAssertNil(chat.issue)
+    }
+
+    func testSupportExpiryRequiresGuestRefreshOrAccountSignIn() {
+        var guest = SupportChatSession()
+        XCTAssertTrue(guest.verifyOwner { nil })
+        guest.expire()
+        guest.historyReceived(manual: false)
+        XCTAssertEqual(guest.issue, .expiredGuest)
+        XCTAssertFalse(guest.canSend)
+        guest.historyReceived(manual: true)
+        XCTAssertTrue(guest.canSend)
+
+        var account = SupportChatSession()
+        XCTAssertTrue(account.verifyOwner { "first" })
+        account.expire()
+        account.historyReceived(manual: true)
+        XCTAssertEqual(account.issue, .expiredAccount)
+        XCTAssertFalse(account.canSend)
+    }
+
     private func policy(_ phase: ConnectionPolicy.Phase, loaded: Bool = true, restoring: Bool = false,
                         command: Bool = false, busy: Bool = false, available: Bool = true,
                         manager: Bool = true, idle: Bool = true) -> ConnectionPolicy {
@@ -267,7 +345,6 @@ final class DiagnosticExportTests: XCTestCase {
         XCTAssertEqual(DiagnosticExport.event("future event " + secret), "unclassified")
     }
 
-    @MainActor
     func testExportStreamsUTF8AndClearCannotResumeWriting() async throws {
         let writer = try DiagnosticExport()
         try await writer.write("VPN\n")
@@ -295,7 +372,6 @@ final class DiagnosticExportTests: XCTestCase {
         } catch { }
     }
 
-    @MainActor
     func testOnlyOldPrivateExportsArePruned() async throws {
         let fm = FileManager.default
         let first = try DiagnosticExport()

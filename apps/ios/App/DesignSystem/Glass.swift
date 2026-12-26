@@ -24,20 +24,6 @@ extension Color {
     static let drugForest = leaf(dark: 0x1E6B42, light: 0x175E38, darkHC: 0x155935, lightHC: 0x0D4527)
 }
 
-enum StatusTone {
-    case neutral, accent, success, warning, error
-
-    var color: Color {
-        switch self {
-        case .neutral: .secondary
-        case .accent: .drugMint
-        case .success: .drugLime
-        case .warning: .orange
-        case .error: .red
-        }
-    }
-}
-
 // MARK: - System-provided chrome and controls
 
 /// For text-only rows. A List's icon column needs a finite width proposal;
@@ -65,6 +51,25 @@ struct AdaptiveValueStyle: LabeledContentStyle {
 }
 
 extension View {
+    /// One system scroll edge on iOS 26. The older inset still reserves space
+    /// for the whole bar, including when the keyboard changes the safe area.
+    @ViewBuilder func bottomControlBar<Bar: View>(@ViewBuilder content: () -> Bar) -> some View {
+        let bar = content()
+        if #available(iOS 26, *) {
+            safeAreaBar(edge: .bottom, spacing: 0) { bar }
+        } else {
+            safeAreaInset(edge: .bottom, spacing: 0) { bar }
+        }
+    }
+
+    @ViewBuilder func floatingActionStyle() -> some View {
+        if #available(iOS 26, *) {
+            buttonStyle(.glass)
+        } else {
+            buttonStyle(.bordered).background(.bar)
+        }
+    }
+
     @ViewBuilder func adaptivePickerStyle(compact: Bool) -> some View {
         if compact {
             self.pickerStyle(.segmented)
@@ -79,34 +84,6 @@ extension View {
             self.buttonBorderShape(.circle)
         } else {
             self.buttonBorderShape(.capsule)
-        }
-    }
-
-    /// A native circular button for the main connection action. The system owns
-    /// the material, optical effects, press animation and accessibility variants.
-    @ViewBuilder func connectionButtonStyle(connected: Bool) -> some View {
-        if #available(iOS 26, *) {
-            if connected {
-                self.foregroundStyle(.white)
-                    .buttonStyle(.glassProminent)
-                    .tint(Color.drugForest)
-                    .buttonBorderShape(.circle)
-            } else {
-                self.foregroundStyle(.primary)
-                    .buttonStyle(.glass)
-                    .tint(Color.gray)
-                    .buttonBorderShape(.circle)
-            }
-        } else if connected {
-            self.foregroundStyle(.white)
-                .buttonStyle(.borderedProminent)
-                .tint(Color.drugForest)
-                .circularBorderShape()
-        } else {
-            self.foregroundStyle(.primary)
-                .buttonStyle(.bordered)
-                .tint(Color.gray)
-                .circularBorderShape()
         }
     }
 
@@ -135,14 +112,6 @@ extension View {
     @ViewBuilder func fixedTabBar() -> some View {
         if #available(iOS 26, *) {
             self.tabBarMinimizeBehavior(.never)
-        } else {
-            self
-        }
-    }
-
-    @ViewBuilder func adaptiveSelectionHaptic<T: Equatable>(trigger: T) -> some View {
-        if #available(iOS 17, *) {
-            self.sensoryFeedback(.selection, trigger: trigger)
         } else {
             self
         }
@@ -285,35 +254,6 @@ struct IconValueRow: View {
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
-    }
-}
-
-struct ContentBadgePill: View {
-    let title: String
-    let symbol: String?
-    let tone: StatusTone
-
-    init(_ title: String, symbol: String? = nil, tone: StatusTone = .accent) {
-        self.title = title
-        self.symbol = symbol
-        self.tone = tone
-    }
-
-    var body: some View {
-        HStack(spacing: 4) {
-            if let symbol {
-                Image(systemName: symbol)
-                    .font(.caption2.weight(.semibold))
-                    .accessibilityHidden(true)
-            }
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .foregroundStyle(tone.color)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 

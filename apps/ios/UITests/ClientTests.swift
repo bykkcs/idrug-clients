@@ -2,6 +2,84 @@ import XCTest
 
 final class ClientTests: XCTestCase {
     #if DEBUG && targetEnvironment(simulator)
+    @MainActor func testRussianGridAccessibilityAndMenuIsolation() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment["IOS_GRID_LAYOUT_FIXTURE"] = "1"
+        app.launchArguments += ["-AppleLanguages", "(ru)", "-AppleLocale", "ru_RU"]
+        app.launch()
+        let tiles = app.buttons.matching(identifier: "locations.tile")
+        let menus = app.buttons.matching(identifier: "locations.tile.menu")
+        let first = tiles.element(boundBy: 0)
+        let second = tiles.element(boundBy: 1)
+        let menu = menus.element(boundBy: 1)
+        guard second.waitForExistence(timeout: 10), menu.waitForExistence(timeout: 5) else {
+            XCTFail("Не найдена вторая плитка или её меню")
+            return
+        }
+        checkTileLayout(app)
+        XCTAssertTrue(first.isSelected)
+        XCTAssertFalse(second.isSelected)
+        XCTAssertTrue(menu.label.contains("Москва"))
+        XCTAssertEqual(menu.frame.maxY, second.frame.minY, accuracy: 2)
+        XCTAssertEqual(menu.frame.width, second.frame.width, accuracy: 2)
+        for control in menus.allElementsBoundByIndex {
+            XCTAssertGreaterThanOrEqual(control.frame.width, 44)
+            XCTAssertGreaterThanOrEqual(control.frame.height, 44)
+            for tile in tiles.allElementsBoundByIndex {
+                XCTAssertFalse(control.frame.intersects(tile.frame))
+            }
+        }
+        photo("RussianGrid")
+        if #available(iOS 17, *) {
+            try app.performAccessibilityAudit(for: [
+                .hitRegion, .contrast, .sufficientElementDescription, .dynamicType, .textClipped
+            ])
+        }
+        menu.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.12)).tap()
+        XCTAssertTrue(app.buttons["Проверить задержку"].waitForExistence(timeout: 5))
+        // Dismiss by tapping outside the menu, without selecting a command.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.9)).tap()
+        XCTAssertTrue(first.isSelected)
+        XCTAssertFalse(second.isSelected)
+        // Previously the lower trailing corner below the menu had no action.
+        second.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.75)).tap()
+        XCTAssertTrue(second.isSelected)
+        XCTAssertFalse(first.isSelected)
+        app.buttons["fixture.type"].tap()
+        let rows = app.buttons.matching(identifier: "locations.row")
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(rows.element(boundBy: 1).isSelected)
+        XCTAssertFalse(menus.firstMatch.exists)
+        photo("RussianGridLargeText")
+        if #available(iOS 17, *) {
+            try app.performAccessibilityAudit(for: [.textClipped, .hitRegion])
+        }
+    }
+
+    @MainActor func testLongLocationNamesKeepDistinctLabelsAndEqualTiles() {
+        let app = XCUIApplication()
+        app.launchEnvironment["IOS_GRID_LAYOUT_FIXTURE"] = "1"
+        app.launchEnvironment["IOS_GRID_LONG_NAMES"] = "1"
+        app.launchArguments += ["-AppleLanguages", "(ru)", "-AppleLocale", "ru_RU"]
+        app.launch()
+        checkTileLayout(app)
+        let tiles = app.buttons.matching(identifier: "locations.tile")
+        let menus = app.buttons.matching(identifier: "locations.tile.menu")
+        for (index, suffix) in ["Южный маршрут", "Северный маршрут"].enumerated() {
+            let tile = tiles.element(boundBy: index)
+            let menu = menus.element(boundBy: index)
+            guard tile.waitForExistence(timeout: 5), menu.exists else {
+                XCTFail("Не найдена локация с длинным именем")
+                return
+            }
+            XCTAssertTrue(tile.label.contains(suffix))
+            XCTAssertTrue(menu.label.contains(suffix))
+            XCTAssertEqual(menu.frame.maxY, tile.frame.minY, accuracy: 2)
+            XCTAssertEqual(menu.frame.width, tile.frame.width, accuracy: 2)
+        }
+        photo("RussianGridLongNames")
+    }
+
     @MainActor func testSessionAndProfileRowLayout() throws {
         let app = XCUIApplication()
         app.launchEnvironment["IOS_ROW_LAYOUT_FIXTURE"] = "1"
@@ -33,6 +111,13 @@ final class ClientTests: XCTestCase {
             XCTAssertLessThan(row.frame.height, 88, "Название не должно разбираться по одной букве на строку")
         }
         photo("SessionAndProfileRows")
+        app.buttons["fixture.time"].tap()
+        XCTAssertEqual(metrics[0].value as? String, "—")
+        XCTAssertTrue(metrics[1].label.contains("4.0 KB"))
+        XCTAssertTrue(metrics[2].label.contains("10.0 MB"))
+        photo("TrafficWithoutStartTime")
+        app.buttons["fixture.time"].tap()
+        XCTAssertNotEqual(metrics[0].value as? String, "—")
         if #available(iOS 17, *) {
             try app.performAccessibilityAudit(for: [.textClipped])
         }
@@ -72,7 +157,8 @@ final class ClientTests: XCTestCase {
         let center = CGPoint(x: back.frame.midX, y: back.frame.midY)
         XCTAssertTrue(bounds.contains(center))
         if app.frame.height > app.frame.width {
-            XCTAssertLessThanOrEqual(center.x - bounds.minX, bounds.width / 6)
+            // The native button can include the previous page's localized title.
+            XCTAssertLessThanOrEqual(back.frame.minX - bounds.minX, 44)
         }
         back.tap()
         XCTAssertTrue(app.navigationBars[previous].waitForExistence(timeout: 10))
@@ -154,11 +240,21 @@ final class ClientTests: XCTestCase {
         tab.tap()
         let row = app.descendants(matching: .any).matching(identifier: "routes.dns").firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "routes.dns.application")
+            .firstMatch.waitForExistence(timeout: 5))
         row.tap()
         let field = app.textFields["routes.dns.custom"]
         guard field.waitForExistence(timeout: 10), let initial = field.value as? String else {
             XCTFail("Не найден текущий DNS-сервер")
             return
+        }
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "routes.dns.explanation")
+            .firstMatch.waitForExistence(timeout: 5))
+        for name in ["AdGuard DNS", "Яндекс DNS"] {
+            XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", name)).firstMatch.exists)
+        }
+        for name in ["Cloudflare", "Google"] {
+            XCTAssertFalse(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", name)).firstMatch.exists)
         }
         field.tap()
         // Two separate edits. With the default address the first is still
@@ -177,18 +273,35 @@ final class ClientTests: XCTestCase {
         XCTAssertTrue(textMode.waitForExistence(timeout: 5))
         textMode.tap()
         let field = app.textViews["routes.domains.direct"]
+        let proxy = app.textViews["routes.domains.proxy"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(proxy.waitForExistence(timeout: 5))
+        let directBefore = field.value as? String ?? ""
+        let proxyBefore = proxy.value as? String ?? ""
+        proxy.tap()
+        proxy.typeText("\nexample.org\n")
+        let pendingProxy = proxy.value as? String ?? ""
+        XCTAssertNotEqual(proxyBefore, pendingProxy)
+        if !field.isHittable { app.swipeDown() }
         field.tap()
         field.typeText("!")
+        let pendingDirect = field.value as? String ?? ""
+        XCTAssertTrue(pendingDirect.contains("!"))
         let warning = app.descendants(matching: .any).matching(identifier: "routes.domains.invalid").firstMatch
-        if !warning.exists { app.swipeUp() }
+        if !warning.waitForExistence(timeout: 1) { app.swipeUp() }
         XCTAssertTrue(warning.waitForExistence(timeout: 5))
         goBack(app, from: "Правила доменов", to: "Маршруты")
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "routes.domains.rejected")
+            .firstMatch.waitForExistence(timeout: 5))
         app.buttons["Правила доменов"].tap()
-        XCTAssertTrue(textMode.waitForExistence(timeout: 5))
-        textMode.tap()
         XCTAssertTrue(field.waitForExistence(timeout: 5))
-        XCTAssertFalse((field.value as? String ?? "").contains("!"))
+        XCTAssertEqual(field.value as? String, pendingDirect)
+        XCTAssertEqual(proxy.value as? String, pendingProxy)
+        let cancel = app.buttons["routes.domains.cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.tap()
+        XCTAssertEqual(field.value as? String ?? "", directBefore)
+        XCTAssertEqual(proxy.value as? String ?? "", proxyBefore)
     }
 
     @MainActor private func checkTileLayout(_ app: XCUIApplication) {
@@ -285,6 +398,7 @@ final class ClientTests: XCTestCase {
         // Inspect the action exposed to VoiceOver without starting or stopping a tunnel.
         let power = app.buttons["vpn.power"]
         XCTAssertTrue(power.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.buttons.matching(identifier: "vpn.power").count, 1)
         XCTAssertTrue(power.isEnabled && power.isHittable)
         XCTAssertFalse(power.label.isEmpty)
         XCTAssertLessThanOrEqual(state.frame.maxY, power.frame.minY)
@@ -393,9 +507,15 @@ final class ClientTests: XCTestCase {
         // The draft stays local. Never tap Send or type a return key.
         field.typeText("12345")
         XCTAssertTrue((field.value as? String)?.contains("12345") == true)
+        let send = app.buttons["support.send"]
+        XCTAssertTrue(send.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(send.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(send.frame.height, 44)
+        XCTAssertFalse(field.frame.intersects(send.frame))
         let keyboard = app.keyboards.firstMatch
         if keyboard.waitForExistence(timeout: 3) {
             XCTAssertLessThanOrEqual(field.frame.maxY, keyboard.frame.minY + 1)
+            XCTAssertLessThanOrEqual(send.frame.maxY, keyboard.frame.minY + 1)
             photo("SupportKeyboard")
         }
     }

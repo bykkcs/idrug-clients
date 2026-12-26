@@ -41,7 +41,9 @@ enum SubscriptionImportSource: Equatable {
 // Present from the stable tab root. Menu rows disappear as soon as the user picks a source.
 @MainActor
 struct SubscriptionImporter: ViewModifier {
-    @ObservedObject var client: Client
+    // The URL editor observes the library while presented. The root modifier
+    // only needs the client to execute an explicit import.
+    let client: Client
     @Binding var source: SubscriptionImportSource?
     @ObservedObject var preference = Vault.subscriptionHWID
     private var hwid: Int { (preference.mode ?? .disabled).rawValue }
@@ -56,22 +58,26 @@ struct SubscriptionImporter: ViewModifier {
         })
     }
 
-    private var editingURL: Binding<Bool> {
+    private struct URLChange: Identifiable {
+        let id: UUID
+        let generation: UUID?
+    }
+
+    private var editingURL: Binding<URLChange?> {
         Binding(get: {
-            if case .changeURL = source { return true }
-            return false
-        }, set: { presented in
-            if !presented, case .changeURL = source { source = nil }
+            guard case let .changeURL(id, generation) = source else { return nil }
+            return URLChange(id: id, generation: generation)
+        }, set: { item in
+            // Dismissal may finish after the import has already started.
+            if item == nil, case .changeURL = source { source = nil }
         })
     }
 
     func body(content: Content) -> some View {
         content
-            .sheet(isPresented: editingURL) {
-                if case let .changeURL(id, generation) = source {
-                    SubscriptionURLSheet(client: client, id: id, generation: generation, hwid: hwid) { input, consent in
-                        install(input, shareHWID: consent, replacing: id, generation: generation)
-                    }
+            .sheet(item: editingURL) { request in
+                SubscriptionURLSheet(client: client, id: request.id, generation: request.generation, hwid: hwid) { input, consent in
+                    install(input, shareHWID: consent, replacing: request.id, generation: request.generation)
                 }
             }
             .sheet(isPresented: showing(.qr), onDismiss: finishScan) {

@@ -2,7 +2,7 @@ name: iOS device build
 on:
   workflow_dispatch:
   push:
-    branches: [feature/ios-client]
+    branches: [feature/ios-client, build/ios-transport-latency-4bc1ead]
     paths:
       - 'apps/ios/**'
       - 'apps/android/scripts/xray-patches/**'

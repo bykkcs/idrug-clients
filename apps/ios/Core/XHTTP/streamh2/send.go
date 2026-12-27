@@ -302,13 +302,13 @@ func (c *socket) writeLoop() error {
 	}
 	if err := w.WriteSettings(
 		http2.Setting{ID: http2.SettingEnablePush, Val: 0},
-		http2.Setting{ID: http2.SettingInitialWindowSize, Val: streamWindow},
+		http2.Setting{ID: http2.SettingInitialWindowSize, Val: uint32(c.streamLimit)},
 		http2.Setting{ID: http2.SettingMaxFrameSize, Val: frameBytes},
 		http2.Setting{ID: http2.SettingMaxHeaderListSize, Val: headerLimit},
 	); err != nil {
 		return err
 	}
-	if err := w.WriteWindowUpdate(0, connectionWindow-initialWindow); err != nil {
+	if err := w.WriteWindowUpdate(0, uint32(c.receiveLimit-initialWindow)); err != nil {
 		return err
 	}
 	var scratch dataBuffer

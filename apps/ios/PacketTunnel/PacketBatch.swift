@@ -7,7 +7,7 @@ import Darwin
 /// consumes both pointers synchronously, including any directly borrowed Data.
 struct PacketBatch: Sendable {
     private static let byteLimit = 65_536
-    private static let packetLimit = 64 // matches the core input queue
+    private static let packetLimit = 64 // bounded bridge batch; the core may queue several batches
     private var bytes = [UInt8]()
     private(set) var usedScratch = false
     var capacity: Int { bytes.count }

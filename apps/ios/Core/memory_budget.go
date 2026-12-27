@@ -1,15 +1,36 @@
-// Package mobilebudget paces the tunnel runtime from the existing footprint
-// samples. It never schedules a timer, runs a collection or changes flow limits.
+// Package mobilebudget paces the tunnel runtime and exposes an admission
+// hint from the existing footprint samples. It never schedules a timer
+// or runs a collection.
 package mobilebudget
 
-import "runtime/metrics"
+import (
+	"runtime/metrics"
+	"sync/atomic"
+)
 
 const (
-	MiB       = 1 << 20
-	Initial   = 10 * MiB
-	ceiling   = 31 * MiB
-	emergency = 32_000_000 // matches PacketMemoryPolicy
+	MiB          = 1 << 20
+	Initial      = 10 * MiB
+	ceiling      = 31 * MiB
+	softPressure = 24_000_000 // matches PacketMemoryPolicy
+	recovered    = 20_000_000
+	emergency    = 32_000_000
 )
+
+// Observe the existing footprint samples, without another timer or a new
+// collection. Admission can fall back to the original transport windows
+// under pressure; a live HTTP/2 socket keeps its already-advertised credit.
+var transportConstrained atomic.Bool
+
+func ObserveTransportPressure(footprint uint64, systemPressure bool) {
+	if systemPressure || footprint >= softPressure {
+		transportConstrained.Store(true)
+	} else if footprint != 0 && footprint < recovered {
+		transportConstrained.Store(false)
+	}
+}
+
+func AllowWideWindows() bool { return !transportConstrained.Load() }
 
 type Reading struct {
 	Live, Objects, Managed, Free uint64
@@ -48,11 +69,14 @@ func (r Reading) Target(footprint uint64, current int64, systemPressure bool) in
 	used := r.Managed - r.Free
 	overhead := used - r.Objects
 	base := min(r.Live, r.Objects) + overhead
-	// Go 1.27 reserves at least 1 MiB from the soft limit before setting
-	// heapGoal. Keeping the old 23 MiB cap below the live set plus overhead
-	// forced a collection every ~64 KiB on the device. Budget for at most
-	// one extra MiB of objects, even for an unusually large live heap.
-	const allowance = 2 * MiB
+	// Go reserves part of its soft limit before setting heapGoal. Leave
+	// two additional MiB of pacing room on a comfortable device rather
+	// than collecting on every burst. Taper that bonus as footprint nears
+	// the existing 24 MB warning threshold; never add it under OS pressure.
+	allowance := uint64(2 * MiB)
+	if !systemPressure && footprint < softPressure {
+		allowance += min(uint64(2*MiB), (uint64(softPressure)-footprint)/2)
+	}
 	spare := uint64(0)
 	if footprint < emergency && !systemPressure {
 		// Credit only part of the pacer's built-in reserve. This keeps

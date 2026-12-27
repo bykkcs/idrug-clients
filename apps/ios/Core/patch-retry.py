@@ -15,6 +15,7 @@ def replace_exact(path_str, before, after, expected=1):
 # Shared by the tunnel and the offline HTTP/2 pacing tests.
 Path("common/mobilebudget").mkdir(exist_ok=True)
 shutil.copyfile(Path(__file__).with_name("memory_budget.go"), "common/mobilebudget/budget.go")
+shutil.copyfile(Path(__file__).with_name("memory_budget_test.go"), "common/mobilebudget/budget_test.go")
 Path("mobile").mkdir(exist_ok=True)
 shutil.copyfile(Path(__file__).with_name("diagnostic_archive.go"), "mobile/diagnostic_archive.go")
 Path("common/mobileevents").mkdir(exist_ok=True)
@@ -126,7 +127,7 @@ replace_once("udp_fullcone.go", "conn.queue.close()", "conn.queue.discard()")
 replace_once("stack.go", "flow.queue.close()", "flow.queue.discard()")
 replace_once("stack.go", "u.queue.close()\n\t}", "u.queue.discard()\n\t}")
 replace_once("stack.go", "u.queue.close()\n\treturn nil", "u.queue.discard()\n\treturn nil")
-for source in ("tcp_mobile.go", "udp_mobile.go", "udp_budget_test.go", "udp_admission_test.go", "tcp_load_test.go"):
+for source in ("tcp_mobile.go", "udp_mobile.go", "udp_budget_test.go", "udp_admission_test.go", "tcp_load_test.go", "packet_queue_test.go"):
     shutil.copyfile(Path(__file__).with_name(source), Path("proxy/tun", source))
 
 # 5. Retire one-shot DNS flows above the tiny hot set immediately on reply.

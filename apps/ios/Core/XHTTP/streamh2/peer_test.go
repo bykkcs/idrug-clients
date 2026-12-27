@@ -11,6 +11,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/xtls/xray-core/common/mobilebudget"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
@@ -94,6 +95,7 @@ type downloadPeer struct {
 	w              *http2.Framer
 	credit, resets map[uint32]int
 	requests       []uint32
+	initialStream  uint32
 	probes         [][8]byte
 	resume         <-chan struct{}
 	closed         bool
@@ -120,6 +122,15 @@ func (p *downloadPeer) serve(t *testing.T, conn net.Conn) {
 		switch f := frame.(type) {
 		case *http2.SettingsFrame:
 			if !f.IsAck() {
+				if err := f.ForeachSetting(func(v http2.Setting) error {
+					if v.ID == http2.SettingInitialWindowSize {
+						p.initialStream = v.Val
+					}
+					return nil
+				}); err != nil {
+					t.Error(err)
+					return
+				}
 				if err := p.w.WriteSettingsAck(); err != nil {
 					return
 				}
@@ -424,4 +435,34 @@ func TestMobileH2CreditBeforeZeroWindow(t *testing.T) {
 			t.Fatal("partial connection credit retained until zero")
 		}
 	})
+}
+
+// Verify the actual frames on the wire, not only the socket fields.
+func TestMobileH2WindowProfilesOnWire(t *testing.T) {
+	defer mobilebudget.ObserveTransportPressure(16_000_000, false)
+	for _, tc := range []struct {
+		name      string
+		footprint uint64
+		conn      int
+		stream    int
+	}{
+		{"wide", 16_000_000, connectionWindow, streamWindow},
+		{"pressure", 24_000_000, baseConnectionWindow, baseStreamWindow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mobilebudget.ObserveTransportPressure(tc.footprint, false)
+			synctest.Test(t, func(t *testing.T) {
+				var d downloadFixture
+				defer d.pool.Close()
+				s := d.open(t)
+				defer s.Close()
+				peer := d.peers[0]
+				if peer.initialStream != uint32(tc.stream) || initialWindow+peer.credit[0] != tc.conn {
+					t.Fatalf("wire credit stream=%d connection=%d", peer.initialStream, initialWindow+peer.credit[0])
+				}
+				peer.headers(t, s, "200")
+				peer.finish(t, s, tc.stream)
+			})
+		})
+	}
 }

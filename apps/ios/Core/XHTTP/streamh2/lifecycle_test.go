@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/idrugpath"
+	"github.com/xtls/xray-core/common/mobilebudget"
 	"github.com/xtls/xray-core/common/mobileevents"
 	"golang.org/x/net/http2"
 )
@@ -350,5 +351,53 @@ func TestMobileH2HeaderBurstFairness(t *testing.T) {
 		if !ok || frame.kind != http2.FrameHeaders || frame.id != s.id {
 			t.Fatal("blocked writer prevented an opening HEADERS")
 		}
+	}
+}
+
+// Wider windows are a global, lazy credit allowance. Repeated socket
+// termination cannot leak or double-release a slot, and pressure must
+// prevent new enlarged windows without altering existing wire settings.
+func TestMobileH2WideWindowBudget(t *testing.T) {
+	mobilebudget.ObserveTransportPressure(16_000_000, false)
+	defer mobilebudget.ObserveTransportPressure(16_000_000, false)
+	if wideSockets.Load() != 0 {
+		t.Fatal("a prior socket leaked a wide-window reservation")
+	}
+	makeSocket := func() *socket {
+		wire, peer := net.Pipe()
+		c := newSocket(wire, "peer.invalid", 0)
+		t.Cleanup(func() {
+			c.stop(net.ErrClosed)
+			peer.Close()
+		})
+		return c
+	}
+	var wide [wideWindowSlots]*socket
+	for i := range wide {
+		wide[i] = makeSocket()
+		if wide[i].receiveLimit != connectionWindow || wide[i].streamLimit != streamWindow {
+			t.Fatalf("slot %d did not obtain wider window", i)
+		}
+	}
+	extra := makeSocket()
+	if extra.receiveLimit != baseConnectionWindow || extra.streamLimit != baseStreamWindow || wideSockets.Load() != wideWindowSlots {
+		t.Fatal("global limit did not retain the original window")
+	}
+	wide[0].stop(net.ErrClosed)
+	wide[0].stop(net.ErrClosed)
+	replacement := makeSocket()
+	if replacement.receiveLimit != connectionWindow || wideSockets.Load() != wideWindowSlots {
+		t.Fatal("wide-window reservation was not recycled")
+	}
+	wide[1].stop(net.ErrClosed)
+	mobilebudget.ObserveTransportPressure(24_000_000, false)
+	limited := makeSocket()
+	if limited.receiveLimit != baseConnectionWindow || wide[2].receiveLimit != connectionWindow {
+		t.Fatal("pressure changed existing credit or admitted a wider window")
+	}
+	mobilebudget.ObserveTransportPressure(19_000_000, false)
+	recovered := makeSocket()
+	if recovered.receiveLimit != connectionWindow || wideSockets.Load() != wideWindowSlots {
+		t.Fatal("headroom not restored after pressure recovery")
 	}
 }

@@ -19,8 +19,12 @@ const (
 	shortCap = 256
 	frameCap = 1536
 
-	packetQueueDepth = 64
-	shortReserve     = 8
+	// Separate per-direction burst limits. The additional slots accept
+	// ordinary MTU-sized packets only; jumbo packets keep the old cap.
+	legacyQueueDepth = 64
+	inputQueueDepth  = 128
+	packetQueueDepth = 192
+	shortReserve     = 16
 )
 
 var ackPool = sync.Pool{New: func() any { return new([ackCap]byte) }}
@@ -114,7 +118,7 @@ var Active atomic.Pointer[PacketPort]
 
 func NewTun(*Config) (Tun, error) {
 	p := &PacketPort{
-		in:  make(chan []byte, packetQueueDepth),
+		in:  make(chan []byte, inputQueueDepth),
 		out: make(chan []byte, packetQueueDepth+shortReserve),
 	}
 	if !Active.CompareAndSwap(nil, p) {
@@ -188,6 +192,16 @@ func (p *PacketPort) recordTCPTimeout() {
 	p.tcpTimeouts.Add(1)
 }
 
+func packetAdmissionLimit(capacity, size int) int {
+	if size > frameCap {
+		return min(capacity, legacyQueueDepth)
+	}
+	if size > shortCap {
+		return min(capacity, packetQueueDepth)
+	}
+	return capacity
+}
+
 func (p *PacketPort) enqueue(mu *sync.Mutex, q chan []byte, h, b []byte) error {
 	mu.Lock()
 	if p.closed {
@@ -196,18 +210,14 @@ func (p *PacketPort) enqueue(mu *sync.Mutex, q chan []byte, h, b []byte) error {
 	}
 	// All producers for this direction hold mu through the send. Keep a
 	// single FIFO so short packets cannot overtake older segments. Only
-	// downlink has extra slots, bounded to 8 * 256 bytes of packet data.
+	// downlink has the short-packet reserve.
 	size := len(h) + len(b)
-	limit := cap(q)
-	if size > shortCap {
-		limit = min(limit, packetQueueDepth)
-	}
+	limit := packetAdmissionLimit(cap(q), size)
 	depth := len(q)
-	if depth >= limit && q == p.out {
-		// With GOMAXPROCS=1 a burst can fill the FIFO before a runnable
-		// bridge reader gets a turn. It drains without outMu, so retain
-		// writer order and yield once. TCP may hold its connection lock
-		// here, so never wait for the reader to make progress.
+	if depth >= limit {
+		// A burst may fill the FIFO before a runnable consumer gets a
+		// turn. Consumers drain without the producer lock, so yield once
+		// in either direction and preserve order. Never block a TCP lock.
 		runtime.Gosched()
 		depth = len(q)
 	}
@@ -246,13 +256,18 @@ func (p *PacketPort) FeedBatch(src []byte, sizes []uint16) (accepted int, totalB
 		return 0, 0, true
 	}
 	off := 0
-	dropped := false
+	dropped, yielded := false, false
 	for _, sz := range sizes {
 		n := int(sz)
 		if n < 1 || off+n > len(src) {
 			break
 		}
-		if len(p.in) == cap(p.in) {
+		limit := packetAdmissionLimit(cap(p.in), n)
+		if len(p.in) >= limit && !yielded {
+			yielded = true
+			runtime.Gosched()
+		}
+		if len(p.in) >= limit {
 			p.inFull++
 			dropped = true
 			off += n

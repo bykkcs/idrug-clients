@@ -110,6 +110,7 @@ func DrugMemorySample(footprint C.uint64_t, active, holdGrowth, restrictFlows C.
 	if port := tun.Active.Load(); port != nil {
 		port.PruneFragments()
 	}
+	mobilebudget.ObserveTransportPressure(uint64(footprint), holdGrowth != 0 || restrictFlows != 0)
 	reading := mobilebudget.Read()
 	current := debug.SetMemoryLimit(-1)
 	if target := reading.Target(uint64(footprint), current, holdGrowth != 0); target != current {

@@ -6,26 +6,50 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/common/mobilebudget"
 	"github.com/xtls/xray-core/common/mobileevents"
 	"golang.org/x/net/http2"
 )
 
 const (
-	frameBytes       = 16 << 10
-	maxSendFrame     = 64 << 10
-	maxHeaderBurst   = 4
-	connectionWindow = 256 << 10
-	streamWindow     = 64 << 10
-	bulkWindow       = connectionWindow - streamWindow
-	initialWindow    = 65535
-	headerBudget     = 512 << 10
-	headerLimit      = 64 << 10
-	idleTimeout      = time.Minute
-	prefaceTimeout   = 6 * time.Second
-	writeTimeout     = 20 * time.Second
+	frameBytes           = 16 << 10
+	maxSendFrame         = 64 << 10
+	maxHeaderBurst       = 4
+	baseConnectionWindow = 256 << 10
+	baseStreamWindow     = 64 << 10
+	connectionWindow     = 512 << 10
+	streamWindow         = 128 << 10
+	bulkWindow           = connectionWindow - streamWindow
+	// Limit the extra advertised credit across ALL pools, not just one.
+	// Six wider sockets permit at most 1.5 MiB of extra live-window payload.
+	wideWindowSlots = 6
+	initialWindow   = 65535
+	headerBudget    = 512 << 10
+	headerLimit     = 64 << 10
+	idleTimeout     = time.Minute
+	prefaceTimeout  = 6 * time.Second
+	writeTimeout    = 20 * time.Second
 )
+
+var wideSockets atomic.Int32
+
+func reserveWideWindow() bool {
+	if !mobilebudget.AllowWideWindows() {
+		return false
+	}
+	for {
+		n := wideSockets.Load()
+		if n >= wideWindowSlots {
+			return false
+		}
+		if wideSockets.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
 
 // The connection owns two workers regardless of the number of streams.
 // The reader and writer never do socket I/O while holding mu.
@@ -48,6 +72,8 @@ type socket struct {
 	controls                       []control
 	sendWindow, initialSend        int64
 	receiveWindow, credit          int
+	receiveLimit, streamLimit      int
+	wideWindow                     bool
 	lastHeader                     time.Time
 	watch                          headerWatch
 	idle                           *time.Timer
@@ -84,10 +110,16 @@ type Stream struct {
 }
 
 func newSocket(wire net.Conn, authority string, ping time.Duration) *socket {
+	window, stream := baseConnectionWindow, baseStreamWindow
+	wide := reserveWideWindow()
+	if wide {
+		window, stream = connectionWindow, streamWindow
+	}
 	c := &socket{
 		id: sequence.Add(1), wire: wire, authority: authority, streams: make(map[uint32]*Stream),
 		nextID: 1, maxStreams: maxStreams, maxHeaders: headerLimit,
-		sendWindow: initialWindow, initialSend: initialWindow, receiveWindow: connectionWindow, sendFrame: frameBytes,
+		sendWindow: initialWindow, initialSend: initialWindow, receiveWindow: window, sendFrame: frameBytes,
+		receiveLimit: window, streamLimit: stream, wideWindow: wide,
 		lastRead: time.Now(), pingInterval: ping, settingsReady: make(chan struct{}),
 	}
 	c.work.L = &c.mu
@@ -100,7 +132,7 @@ func (c *socket) openLocked(headers []byte, listBytes uint32, mode Mode) *Stream
 		c.idle = nil
 	}
 	s := &Stream{c: c, id: c.nextID, mode: mode, headers: headers, listBytes: listBytes,
-		sendWindow: c.initialSend, receiveWindow: streamWindow, responseLength: -1}
+		sendWindow: c.initialSend, receiveWindow: c.streamLimit, responseLength: -1}
 	if mode != Upload {
 		s.waiting = mobileevents.Headers.Start()
 	}
@@ -144,9 +176,9 @@ func (s *Stream) Read(dst []byte) (int, error) {
 		// doesn't reserve pages or raise the connection's memory budget.
 		if c.bulk == nil && !s.receivedEOF && s.err == nil {
 			s.readBytes += n
-			if s.readBytes >= streamWindow && (s.responseLength < 0 || s.responseLength > streamWindow) {
+			if s.readBytes >= c.streamLimit && (s.responseLength < 0 || s.responseLength > int64(c.streamLimit)) {
 				c.bulk = s
-				s.credit += bulkWindow - streamWindow
+				s.credit += c.receiveLimit - 2*c.streamLimit
 			}
 		}
 		c.consumed(s, n)
@@ -246,7 +278,7 @@ func (c *socket) consumed(s *Stream, n int) {
 	c.credit += n
 	if s != nil && !s.receivedEOF && s.err == nil {
 		s.credit += n
-		if s.credit >= streamWindow/4 || s.receiveWindow <= frameBytes {
+		if s.credit >= frameBytes || s.receiveWindow <= frameBytes {
 			c.enqueue(s)
 		}
 	}
@@ -311,6 +343,12 @@ func (c *socket) failLocked(err error) {
 		err = io.ErrUnexpectedEOF
 	}
 	c.err = err
+	if c.wideWindow {
+		// No more DATA is admitted on this connection. The existing
+		// stream/GC lifecycle owns any already-buffered bytes.
+		c.wideWindow = false
+		wideSockets.Add(-1)
+	}
 	if !c.settingsReceived {
 		close(c.settingsReady)
 	}

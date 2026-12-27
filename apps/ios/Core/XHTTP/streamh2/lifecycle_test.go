@@ -157,7 +157,7 @@ func TestMobileH2StalledPreface(t *testing.T) {
 		if len(pending) > 0 {
 			t.Fatal("accepted a second request without server settings")
 		}
-		time.Sleep(writeTimeout)
+		time.Sleep(prefaceTimeout)
 		synctest.Wait()
 		if dials != 1 || len(pending) != cap(pending) {
 			t.Fatalf("dial count %d returns %d", dials, len(pending))

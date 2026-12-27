@@ -271,7 +271,7 @@ func (c *socket) send() {
 
 func (c *socket) writeLoop() error {
 	w := http2.NewFramer(c.wire, nil)
-	if err := c.wire.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+	if err := c.wire.SetWriteDeadline(time.Now().Add(prefaceTimeout)); err != nil {
 		return err
 	}
 	if _, err := io.WriteString(c.wire, http2.ClientPreface); err != nil {

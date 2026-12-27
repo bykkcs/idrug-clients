@@ -720,6 +720,9 @@ replace_exact("app/dns/nameserver_doh.go", """\ts.httpClient = &http.Client{
 \t\t\tDialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {""", """\tvar dohH2 http.Protocols
 \tdohH2.SetHTTP2(true)
 \ts.httpClient = &http.Client{
+\t\t// Bound the entire DoH exchange, including a stalled shared connection.
+\t\t// The resolver still owns its existing fallback and cancellation policy.
+\t\tTimeout: 6 * time.Second,
 \t\tTransport: &http.Transport{
 \t\t\tProtocols:           &dohH2,
 \t\t\tMaxIdleConns:        1,

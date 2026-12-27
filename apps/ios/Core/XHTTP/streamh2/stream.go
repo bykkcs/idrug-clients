@@ -22,6 +22,7 @@ const (
 	headerBudget     = 512 << 10
 	headerLimit      = 64 << 10
 	idleTimeout      = time.Minute
+	prefaceTimeout   = 6 * time.Second
 	writeTimeout     = 20 * time.Second
 )
 

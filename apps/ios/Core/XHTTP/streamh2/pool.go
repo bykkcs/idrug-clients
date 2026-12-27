@@ -23,7 +23,7 @@ const (
 	Upload
 	maxSockets    = 3
 	maxStreams    = 256
-	dialTimeout   = 20 * time.Second
+	dialTimeout   = 8 * time.Second
 	headerDelay   = 3 * time.Second
 	rotationDelay = 45 * time.Second
 )
@@ -245,7 +245,9 @@ func (c *socket) shouldDrain(last time.Time) bool {
 		return false
 	}
 	now := time.Now()
-	if now.Sub(last) < rotationDelay || now.Sub(c.lastHeader) < headerDelay {
+	// An already expired batch is stronger evidence than the global
+	// speculative-rotation cooldown; don't feed it new streams.
+	if (!c.watch.expired && now.Sub(last) < rotationDelay) || now.Sub(c.lastHeader) < headerDelay {
 		return false
 	}
 	pending, unread, slow := 0, 0, 0

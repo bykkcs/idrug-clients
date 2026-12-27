@@ -25,7 +25,7 @@ func (c *socket) readLoop() error {
 	r.SetMaxReadFrameSize(frameBytes)
 	r.MaxHeaderListSize = headerLimit
 	r.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
-	if err := c.wire.SetReadDeadline(time.Now().Add(writeTimeout)); err != nil {
+	if err := c.wire.SetReadDeadline(time.Now().Add(prefaceTimeout)); err != nil {
 		return err
 	}
 	first := true
@@ -54,7 +54,7 @@ func (c *socket) readLoop() error {
 			first = false
 		}
 		c.mu.Lock()
-		if c.pingInterval > 0 {
+		if c.pingInterval > 0 || c.watch.waiting != 0 {
 			c.lastRead = time.Now()
 		}
 		err = c.accept(f)

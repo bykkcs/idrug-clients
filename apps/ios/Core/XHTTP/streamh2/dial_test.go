@@ -105,7 +105,7 @@ func TestMobileH2DialGroup(t *testing.T) {
 				case "handshake_timeout":
 					// This is virtual time. All nine calls must finish on
 					// one deadline, with no serialized retries by waiters.
-					time.Sleep(20*time.Second - time.Millisecond)
+					time.Sleep(dialTimeout - time.Millisecond)
 					synctest.Wait()
 					if len(leader) != 0 || attempts.Load() != 1 {
 						t.Fatal("dial ended or retried before its deadline")

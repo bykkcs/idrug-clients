@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/xtls/xray-core/common/idrugpath"
 	"github.com/xtls/xray-core/common/mobileevents"
 	"golang.org/x/net/http2"
 )
@@ -40,6 +41,18 @@ func sendFirst(t *testing.T, s *Stream) {
 	synctest.Wait()
 }
 
+func ackProbe(t *testing.T, peer *downloadPeer) {
+	t.Helper()
+	synctest.Wait()
+	if len(peer.probes) == 0 {
+		t.Fatal("missing probe")
+	}
+	if err := peer.w.WritePing(true, peer.probes[len(peer.probes)-1]); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Wait()
+}
+
 func TestMobileH2SmallStallUsesFreshSocket(t *testing.T) {
 	for _, n := range []int{1, 2} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
@@ -52,7 +65,9 @@ func TestMobileH2SmallStallUsesFreshSocket(t *testing.T) {
 					sendFirst(t, s)
 					slow = append(slow, s)
 				}
-				time.Sleep(4 * time.Second)
+				time.Sleep(probeDelay)
+				ackProbe(t, d.peers[0])
+				time.Sleep(responsiveDelay - probeDelay + time.Millisecond)
 				synctest.Wait()
 				if len(d.peers) != 1 {
 					t.Fatal("unexpected speculative dial")
@@ -64,7 +79,7 @@ func TestMobileH2SmallStallUsesFreshSocket(t *testing.T) {
 				}
 				d.peers[1].headers(t, fresh, "200")
 				d.peers[1].finish(t, fresh, 1024)
-				time.Sleep(3200 * time.Millisecond)
+				time.Sleep(2199 * time.Millisecond)
 				for _, s := range slow {
 					d.peers[0].headers(t, s, "200")
 					d.peers[0].finish(t, s, 1024)
@@ -87,7 +102,9 @@ func TestMobileH2MissingHeadersExpireWithoutNewOpen(t *testing.T) {
 		sendFirst(t, stalled)
 		done := make(chan error, 1)
 		go func() { _, err := stalled.Read(make([]byte, 1)); done <- err }()
-		time.Sleep(6 * time.Second)
+		time.Sleep(probeDelay)
+		ackProbe(t, peer)
+		time.Sleep(6*time.Second - probeDelay)
 		peer.headers(t, stalled, "103")
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
@@ -174,7 +191,9 @@ func TestMobileH2ExpireOnlyOldest(t *testing.T) {
 		b := d.duplex(t)
 		sendFirst(t, b)
 		peer := d.peers[0]
-		time.Sleep(8600 * time.Millisecond)
+		time.Sleep(probeDelay - 1500*time.Millisecond)
+		ackProbe(t, peer)
+		time.Sleep(headerTimeout - probeDelay + 100*time.Millisecond)
 		synctest.Wait()
 		if len(peer.probes) != 1 || peer.resets[a.id] != 1 || peer.resets[b.id] != 0 || b.c.watch.waiting != 1 {
 			t.Fatalf("expiration affected younger request: probes=%d resets=%v", len(peer.probes), peer.resets)
@@ -196,7 +215,12 @@ func TestMobileH2TimeoutRetiresEmptySocket(t *testing.T) {
 		s := d.duplex(t)
 		sendFirst(t, s)
 		peer := d.peers[0]
-		time.Sleep(headerTimeout)
+		time.Sleep(probeDelay + probeTimeout - time.Millisecond)
+		synctest.Wait()
+		if s.err != nil || peer.closed {
+			t.Fatal("probe expired prematurely")
+		}
+		time.Sleep(time.Millisecond)
 		synctest.Wait()
 		if !peer.closed || peer.resets[s.id] != 1 {
 			t.Fatal("unresponsive socket not drained")
@@ -292,4 +316,92 @@ func TestMobileH2SuccessfulAndCancelledWatchesGoIdle(t *testing.T) {
 			t.Fatal("cancellation or success left a probe running")
 		}
 	})
+}
+
+// The wire becomes quiet while a batch of requests is waiting. The fresh
+// connection must be available even inside the speculative rotation cooldown.
+func TestMobileH2SilentPeerReleasesBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d downloadFixture
+		defer d.pool.Close()
+		active := d.duplex(t)
+		peer := d.peers[0]
+		sendFirst(t, active)
+		peer.headers(t, active, "200")
+		var stalled [9]*Stream
+		for i := range stalled {
+			stalled[i] = d.duplex(t)
+			sendFirst(t, stalled[i])
+		}
+		d.pool.lastRotation = time.Now()
+		time.Sleep(probeDelay)
+		synctest.Wait()
+		if len(peer.probes) != 1 {
+			t.Fatal("missing probe for batch")
+		}
+		// A later write doesn't inherit that probe's deadline.
+		young := d.duplex(t)
+		sendFirst(t, young)
+		time.Sleep(probeTimeout)
+		synctest.Wait()
+		for _, s := range stalled {
+			if !errors.Is(s.err, os.ErrDeadlineExceeded) || peer.resets[s.id] != 1 {
+				t.Fatal("silent peer did not release a pending stream")
+			}
+		}
+		if active.err != nil || young.err != nil || peer.resets[active.id] != 0 || peer.resets[young.id] != 0 {
+			t.Fatal("probe affected an established or younger stream")
+		}
+		fresh := d.duplex(t)
+		if len(d.peers) != 2 || fresh.c == active.c {
+			t.Fatal("rotation cooldown kept using a silent peer")
+		}
+		sendFirst(t, fresh)
+		d.peers[1].headers(t, fresh, "200")
+		d.peers[1].finish(t, fresh, 16)
+		peer.headers(t, young, "200")
+		peer.finish(t, young, 16)
+		peer.finish(t, active, 16)
+	})
+}
+
+func TestMobileH2ProbeRetainsResponsiveOrChangedPath(t *testing.T) {
+	for _, pathChanged := range []bool{false, true} {
+		t.Run(fmt.Sprint(pathChanged), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var d downloadFixture
+				defer d.pool.Close()
+				active := d.duplex(t)
+				peer := d.peers[0]
+				sendFirst(t, active)
+				peer.headers(t, active, "200")
+				stalled := d.duplex(t)
+				sendFirst(t, stalled)
+				time.Sleep(probeDelay + time.Millisecond)
+				synctest.Wait()
+				if len(peer.probes) != 1 {
+					t.Fatal("missing probe")
+				}
+				if pathChanged {
+					idrugpath.Physical.Set(false)
+					idrugpath.Physical.Set(true)
+				} else {
+					// Application data also proves the connection can receive.
+					peer.data(t, active, []byte{1}, false)
+					var one [1]byte
+					if n, err := active.Read(one[:]); n != 1 || err != nil || one[0] != 1 {
+						t.Fatalf("active sibling read: %d %v", n, err)
+					}
+				}
+				time.Sleep(probeTimeout)
+				synctest.Wait()
+				if stalled.err != nil || stalled.c.draining {
+					t.Fatal("fast expiry despite path change or peer progress")
+				}
+				peer.headers(t, stalled, "200")
+				peer.finish(t, stalled, 16)
+				peer.finish(t, active, 16)
+			})
+		})
+	}
 }

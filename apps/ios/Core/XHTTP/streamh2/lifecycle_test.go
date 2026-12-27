@@ -301,3 +301,54 @@ func TestMobileH2BatchBoundaries(t *testing.T) {
 		t.Fatal("incorrect payload, outstanding credit or queue")
 	}
 }
+
+// A large burst of new requests cannot delay an established writer behind
+// every opening HEADERS. When that writer has no credit, HEADERS still flow.
+func TestMobileH2HeaderBurstFairness(t *testing.T) {
+	client, peer := net.Pipe()
+	defer peer.Close()
+	c := newSocket(client, "peer.invalid", 0)
+	defer c.stop(net.ErrClosed)
+	var scratch dataBuffer
+	active := c.openLocked([]byte{1}, 1, Duplex)
+	if frame, ok := c.next(&scratch); !ok || frame.id != active.id || frame.kind != http2.FrameHeaders {
+		t.Fatal("missing active header")
+	}
+	active.out = []byte{1}
+	c.enqueue(active)
+	var pending [12]*Stream
+	for i := range pending {
+		pending[i] = c.openLocked([]byte{1}, 1, Duplex)
+	}
+	sent := 0
+	for {
+		frame, ok := c.next(&scratch)
+		if !ok {
+			t.Fatal("writer stopped")
+		}
+		if frame.kind == http2.FrameData {
+			if frame.id != active.id || sent >= maxHeaderBurst {
+				t.Fatal("existing DATA starved by HEADERS")
+			}
+			break
+		}
+		if frame.kind != http2.FrameHeaders || frame.id != pending[sent].id {
+			t.Fatal("opening HEADERS reordered")
+		}
+		sent++
+		if sent >= maxHeaderBurst {
+			t.Fatal("header burst exceeded limit")
+		}
+	}
+	// A zero-window writer stays queued but must never prevent the rest
+	// of the increasing-ID HEADERS from being sent.
+	active.out = []byte{2}
+	active.sendWindow = 0
+	c.enqueue(active)
+	for _, s := range pending[sent:] {
+		frame, ok := c.next(&scratch)
+		if !ok || frame.kind != http2.FrameHeaders || frame.id != s.id {
+			t.Fatal("blocked writer prevented an opening HEADERS")
+		}
+	}
+}

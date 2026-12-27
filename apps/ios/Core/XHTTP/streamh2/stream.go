@@ -15,6 +15,7 @@ import (
 const (
 	frameBytes       = 16 << 10
 	maxSendFrame     = 64 << 10
+	maxHeaderBurst   = 4
 	connectionWindow = 256 << 10
 	streamWindow     = 64 << 10
 	bulkWindow       = connectionWindow - streamWindow
@@ -40,7 +41,7 @@ type socket struct {
 	nextID, maxStreams, maxHeaders uint32
 	lastID, active                 uint32
 	sendFrame                      int
-	queuedHeaders                  int
+	queuedHeaders, headerBurst     int
 	streams                        map[uint32]*Stream
 	pending, ready                 *Stream
 	bulk                           *Stream
@@ -245,11 +246,11 @@ func (c *socket) consumed(s *Stream, n int) {
 	c.credit += n
 	if s != nil && !s.receivedEOF && s.err == nil {
 		s.credit += n
-		if s.credit >= streamWindow/4 || s.receiveWindow == 0 {
+		if s.credit >= streamWindow/4 || s.receiveWindow <= frameBytes {
 			c.enqueue(s)
 		}
 	}
-	if c.credit >= frameBytes || c.receiveWindow == 0 {
+	if c.credit >= frameBytes || c.receiveWindow <= frameBytes {
 		c.work.Signal()
 	}
 }

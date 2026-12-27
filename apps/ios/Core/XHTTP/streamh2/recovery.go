@@ -31,6 +31,7 @@ type headerWatch struct {
 	probeAt      time.Time
 	probeEpoch   context.Context
 	probeChecked bool
+	suspect      bool
 	acked        bool
 	expired      bool
 }
@@ -68,6 +69,7 @@ func (c *socket) unwatchHeaders(s *Stream) {
 	w.probeAt = time.Time{}
 	w.probeEpoch = nil
 	w.probeChecked = false
+	w.suspect = false
 	w.acked = false
 	if w.waiting != 0 && c.err == nil {
 		var oldest time.Time
@@ -89,6 +91,7 @@ func (c *socket) probeAck(data [8]byte) {
 		return
 	}
 	w.acked = true
+	w.suspect = false
 	if mobileevents.H2 != nil {
 		mobileevents.H2(mobileevents.ProbeACK, c.id, w.waiting, 0, c.sendFrame, time.Since(w.probeAt).Milliseconds())
 	}
@@ -105,19 +108,12 @@ func (c *socket) checkHeaders() {
 		return
 	}
 	now := time.Now()
-	// No ACK and no incoming frame since the probe was queued: the
-	// exchange is stalled, including a writer blocked before sending PING.
-	// An unrelated frame proves peer progress. A physical-network change
-	// invalidates the probe. In both cases retain the individual hard limit.
-	deadProbe := false
+	// A quiet peer is a bad candidate for *new* streams, not proof that
+	// already-sent requests cannot recover. Preserve their hard deadline
+	// (the journal includes successful replies at almost ten seconds).
 	if !w.probeAt.IsZero() && !w.acked && !w.probeChecked && !now.Before(w.probeAt.Add(probeTimeout)) {
 		w.probeChecked = true
-		if w.probeEpoch != nil && w.probeEpoch.Err() == nil && !c.lastRead.After(w.probeAt) {
-			deadProbe = true
-			w.expired = true
-			c.draining = true
-			c.work.Signal()
-		}
+		w.suspect = w.probeEpoch != nil && w.probeEpoch.Err() == nil && !c.lastRead.After(w.probeAt)
 	}
 	var oldest time.Time
 	for _, s := range c.streams {
@@ -125,12 +121,16 @@ func (c *socket) checkHeaders() {
 			continue
 		}
 		age := now.Sub(s.stagedAt)
-		if age >= headerTimeout || (deadProbe && s.probed) {
+		if age >= headerTimeout {
 			if mobileevents.H2 != nil {
 				mobileevents.H2(mobileevents.Expire, c.id, w.waiting, 0, c.sendFrame, age.Milliseconds())
 			}
 			if now.Sub(c.lastHeader) >= headerDelay {
 				w.expired = true
+			}
+			if w.suspect && w.probeEpoch != nil && w.probeEpoch.Err() == nil {
+				c.draining = true
+				c.work.Signal()
 			}
 			c.end(s, os.ErrDeadlineExceeded, true)
 			continue
@@ -155,6 +155,7 @@ func (c *socket) checkHeaders() {
 			w.probeAt = now
 			w.probeEpoch = epoch
 			w.probeChecked = false
+			w.suspect = false
 			w.covered = w.waiting
 			for _, s := range c.streams {
 				if !s.stagedAt.IsZero() && !s.waiting.IsZero() {
@@ -172,8 +173,8 @@ func (c *socket) checkHeaders() {
 			}
 		}
 	}
-	// The same lazy timer enforces the probe deadline. Do not wait until
-	// the ten-second per-stream limit just to discover a silent connection.
+	// The same lazy timer quarantines a quiet socket for admission before
+	// the per-stream deadline. No additional workers or PINGs are needed.
 	if !w.probeAt.IsZero() && !w.acked && !w.probeChecked {
 		if probeDue := w.probeAt.Add(probeTimeout); probeDue.Before(due) {
 			due = probeDue

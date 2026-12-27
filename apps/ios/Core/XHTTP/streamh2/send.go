@@ -185,6 +185,32 @@ func (c *socket) take(s *Stream, scratch *dataBuffer) (f outgoing, ok bool) {
 	return f, true
 }
 
+// Opening HEADERS remain in increasing stream-ID order. Count consecutive
+// openings so a burst of new connections cannot starve existing DATA or
+// stream WINDOW_UPDATE frames. Never wait if all existing writers are blocked.
+func (c *socket) takeHeader() (outgoing, bool) {
+	for c.err == nil && c.pending != nil && c.active < c.maxStreams {
+		s := c.pending
+		if s.listBytes > c.maxHeaders {
+			c.end(s, errors.New("XHTTP/2 peer header limit"), false)
+			continue
+		}
+		c.dequeue(s)
+		c.lastID = s.id
+		c.active++
+		block := s.headers
+		s.headers = nil
+		c.queuedHeaders -= cap(block)
+		s.sentEOF = s.mode == Download
+		if len(s.out) > 0 || s.wantEOF {
+			c.enqueue(s)
+		}
+		c.headerBurst = min(c.headerBurst+1, maxHeaderBurst)
+		return outgoing{control: control{kind: http2.FrameHeaders, id: s.id}, payload: block, end: s.sentEOF}, true
+	}
+	return outgoing{}, false
+}
+
 func (c *socket) next(scratch *dataBuffer) (outgoing, bool) {
 	*scratch = (*scratch)[:0]
 	c.mu.Lock()
@@ -198,28 +224,16 @@ func (c *socket) next(scratch *dataBuffer) (outgoing, bool) {
 		if len(c.streams) == 0 && c.draining {
 			return outgoing{}, false
 		}
-		if c.credit > 0 && (c.credit >= frameBytes || c.receiveWindow == 0) {
+		if c.credit > 0 && (c.credit >= frameBytes || c.receiveWindow <= frameBytes) {
 			credit := c.credit
 			c.credit = 0
 			c.receiveWindow += credit
 			return outgoing{control: control{kind: http2.FrameWindowUpdate}, increment: uint32(credit)}, true
 		}
-		if s := c.pending; s != nil && c.active < c.maxStreams {
-			if s.listBytes > c.maxHeaders {
-				c.end(s, errors.New("XHTTP/2 peer header limit"), false)
-				continue
+		if c.headerBurst < maxHeaderBurst || c.ready == nil {
+			if frame, ok := c.takeHeader(); ok {
+				return frame, true
 			}
-			c.dequeue(s)
-			c.lastID = s.id
-			c.active++
-			block := s.headers
-			s.headers = nil
-			c.queuedHeaders -= cap(block)
-			s.sentEOF = s.mode == Download
-			if len(s.out) > 0 || s.wantEOF {
-				c.enqueue(s)
-			}
-			return outgoing{control: control{kind: http2.FrameHeaders, id: s.id}, payload: block, end: s.sentEOF}, true
 		}
 		if c.ready != nil {
 			last := c.ready.prev
@@ -227,6 +241,7 @@ func (c *socket) next(scratch *dataBuffer) (outgoing, bool) {
 				s := c.ready
 				c.ready = s.next
 				if f, ok := c.take(s, scratch); ok {
+					c.headerBurst = 0
 					// Combine up to four already runnable streams in one TLS
 					// write. Never wait for more data or overtake a control.
 					if f.kind == http2.FrameData && !f.end {
@@ -253,6 +268,14 @@ func (c *socket) next(scratch *dataBuffer) (outgoing, bool) {
 			if c.err != nil || len(c.controls) > 0 || len(c.streams) == 0 && c.draining {
 				continue
 			}
+		}
+		// If existing writers have no send credit, continue opening
+		// streams rather than waiting on an unrelated WINDOW_UPDATE.
+		if frame, ok := c.takeHeader(); ok {
+			return frame, true
+		}
+		if c.err != nil || len(c.controls) > 0 || len(c.streams) == 0 && c.draining {
+			continue
 		}
 		c.work.Wait()
 	}

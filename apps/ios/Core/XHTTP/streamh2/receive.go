@@ -56,6 +56,7 @@ func (c *socket) readLoop() error {
 		c.mu.Lock()
 		if c.pingInterval > 0 || c.watch.waiting != 0 {
 			c.lastRead = time.Now()
+			c.watch.suspect = false // incoming frames demonstrate transport progress
 		}
 		err = c.accept(f)
 		c.mu.Unlock()
@@ -277,13 +278,13 @@ func (c *socket) data(s *Stream, f *http2.DataFrame) error {
 	if f.StreamEnded() {
 		c.remoteEOF(s)
 	}
-	// A small earlier read may be below the coalescing threshold. If
-	// this DATA exhausts either window, that credit must be sent now,
-	// even when the reader never calls Read again.
-	if c.receiveWindow == 0 && c.credit > 0 {
+	// A small earlier read may be below the coalescing threshold.
+	// Advertise it when only a frame remains, before the peer is forced
+	// to wait at zero. No additional credit or memory is created.
+	if c.receiveWindow <= frameBytes && c.credit > 0 {
 		c.work.Signal()
 	}
-	if s.receiveWindow == 0 && s.credit > 0 && !s.receivedEOF {
+	if s.receiveWindow <= frameBytes && s.credit > 0 && !s.receivedEOF {
 		c.enqueue(s)
 	}
 	return nil

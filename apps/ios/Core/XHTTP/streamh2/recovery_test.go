@@ -215,12 +215,12 @@ func TestMobileH2TimeoutRetiresEmptySocket(t *testing.T) {
 		s := d.duplex(t)
 		sendFirst(t, s)
 		peer := d.peers[0]
-		time.Sleep(probeDelay + probeTimeout - time.Millisecond)
+		time.Sleep(probeDelay + probeTimeout)
 		synctest.Wait()
-		if s.err != nil || peer.closed {
-			t.Fatal("probe expired prematurely")
+		if s.err != nil || peer.closed || !s.c.watch.suspect {
+			t.Fatal("quiet peer was not quarantined without canceling the stream")
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(headerTimeout - probeDelay - probeTimeout)
 		synctest.Wait()
 		if !peer.closed || peer.resets[s.id] != 1 {
 			t.Fatal("unresponsive socket not drained")
@@ -318,9 +318,10 @@ func TestMobileH2SuccessfulAndCancelledWatchesGoIdle(t *testing.T) {
 	})
 }
 
-// The wire becomes quiet while a batch of requests is waiting. The fresh
-// connection must be available even inside the speculative rotation cooldown.
-func TestMobileH2SilentPeerReleasesBatch(t *testing.T) {
+// A delayed batch gets another connection before the first stream deadline,
+// even if an old peer never ACKs the probe. Do not lose data from recoverable
+// requests just to obtain a shorter timeout number.
+func TestMobileH2SilentPeerIsolatesNewRequests(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var d downloadFixture
 		defer d.pool.Close()
@@ -339,29 +340,84 @@ func TestMobileH2SilentPeerReleasesBatch(t *testing.T) {
 		if len(peer.probes) != 1 {
 			t.Fatal("missing probe for batch")
 		}
-		// A later write doesn't inherit that probe's deadline.
-		young := d.duplex(t)
-		sendFirst(t, young)
-		time.Sleep(probeTimeout)
-		synctest.Wait()
-		for _, s := range stalled {
-			if !errors.Is(s.err, os.ErrDeadlineExceeded) || peer.resets[s.id] != 1 {
-				t.Fatal("silent peer did not release a pending stream")
-			}
-		}
-		if active.err != nil || young.err != nil || peer.resets[active.id] != 0 || peer.resets[young.id] != 0 {
-			t.Fatal("probe affected an established or younger stream")
-		}
 		fresh := d.duplex(t)
 		if len(d.peers) != 2 || fresh.c == active.c {
-			t.Fatal("rotation cooldown kept using a silent peer")
+			t.Fatal("delayed batch kept attracting new requests")
 		}
 		sendFirst(t, fresh)
 		d.peers[1].headers(t, fresh, "200")
 		d.peers[1].finish(t, fresh, 16)
-		peer.headers(t, young, "200")
-		peer.finish(t, young, 16)
+		time.Sleep(probeTimeout)
+		synctest.Wait()
+		if !active.c.watch.suspect {
+			t.Fatal("silent peer not quarantined")
+		}
+		for _, s := range stalled {
+			if s.err != nil || peer.resets[s.id] != 0 {
+				t.Fatal("quiet probe canceled recoverable requests")
+			}
+		}
+		next := d.duplex(t)
+		if len(d.peers) != 2 || next.c != fresh.c {
+			t.Fatal("failed to reuse healthy alternative")
+		}
+		next.Close()
+		time.Sleep(3200 * time.Millisecond)
+		for _, s := range stalled {
+			peer.headers(t, s, "200")
+			peer.finish(t, s, 16)
+		}
 		peer.finish(t, active, 16)
+		if active.c.draining || active.c.watch.suspect {
+			t.Fatal("recovered socket was permanently excluded")
+		}
+	})
+}
+
+// Other streams can still get headers on a socket with an accumulating batch.
+// Their progress must not mask that batch for new requests. With the pool at
+// its existing cap, use the healthy third connection rather than the first.
+func TestMobileH2AdmissionPrefersHealthyAtCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d downloadFixture
+		defer d.pool.Close()
+		a, b := d.duplex(t), d.duplex(t)
+		sendFirst(t, a)
+		sendFirst(t, b)
+		quick := d.duplex(t)
+		sendFirst(t, quick)
+		time.Sleep(probeDelay + time.Millisecond)
+		ackProbe(t, d.peers[0])
+		d.peers[0].headers(t, quick, "200")
+		d.peers[0].finish(t, quick, 1)
+		c, e := d.duplex(t), d.duplex(t)
+		if len(d.peers) != 2 || c.c == a.c || e.c != c.c || a.c.draining {
+			t.Fatal("recent unrelated headers masked a delayed batch")
+		}
+		sendFirst(t, c)
+		sendFirst(t, e)
+		time.Sleep(probeDelay + time.Millisecond)
+		ackProbe(t, d.peers[1])
+		fresh := d.duplex(t)
+		if len(d.peers) != maxSockets || fresh.c == c.c || fresh.c == a.c {
+			t.Fatal("failed to isolate another delayed batch within cap")
+		}
+		sendFirst(t, fresh)
+		d.peers[2].headers(t, fresh, "200")
+		next := d.duplex(t)
+		if next.c != fresh.c || len(d.peers) != maxSockets {
+			t.Fatal("first eligible but delayed socket won at capacity")
+		}
+		next.Close()
+		d.peers[2].finish(t, fresh, 1)
+		for _, s := range []*Stream{a, b} {
+			d.peers[0].headers(t, s, "200")
+			d.peers[0].finish(t, s, 1)
+		}
+		for _, s := range []*Stream{c, e} {
+			d.peers[1].headers(t, s, "200")
+			d.peers[1].finish(t, s, 1)
+		}
 	})
 }
 
@@ -395,7 +451,7 @@ func TestMobileH2ProbeRetainsResponsiveOrChangedPath(t *testing.T) {
 				}
 				time.Sleep(probeTimeout)
 				synctest.Wait()
-				if stalled.err != nil || stalled.c.draining {
+				if stalled.err != nil || stalled.c.draining || stalled.c.watch.suspect {
 					t.Fatal("fast expiry despite path change or peer progress")
 				}
 				peer.headers(t, stalled, "200")
@@ -404,4 +460,36 @@ func TestMobileH2ProbeRetainsResponsiveOrChangedPath(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A failed new handshake must not fail the request if the original socket
+// is still usable. No retries on a new connection and no replayed bytes.
+func TestMobileH2FailedExpansionKeepsUsableSocket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d downloadFixture
+		defer d.pool.Close()
+		a, b := d.duplex(t), d.duplex(t)
+		peer := d.peers[0]
+		sendFirst(t, a)
+		sendFirst(t, b)
+		time.Sleep(probeDelay + time.Millisecond)
+		ackProbe(t, peer)
+		attempts := 0
+		tr := &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+			attempts++
+			peer.headers(t, a, "200")
+			peer.headers(t, b, "200")
+			return nil, io.ErrUnexpectedEOF
+		}}
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://peer.invalid/data", nil)
+		fresh, err := d.pool.Open(t.Context(), req, Duplex, tr)
+		if err != nil || fresh == nil || fresh.c != a.c || attempts != 1 {
+			t.Fatalf("recovered socket not used after failed expansion: attempts=%d err=%v", attempts, err)
+		}
+		sendFirst(t, fresh)
+		peer.headers(t, fresh, "200")
+		peer.finish(t, fresh, 1)
+		peer.finish(t, a, 1)
+		peer.finish(t, b, 1)
+	})
 }

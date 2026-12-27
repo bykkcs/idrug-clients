@@ -396,3 +396,32 @@ func TestMobileH2SettingsKeepHeaderOrder(t *testing.T) {
 		}
 	})
 }
+
+// Replenish an already consumed partial grant while one frame remains,
+// instead of forcing the peer to hit zero and wait for another round trip.
+func TestMobileH2CreditBeforeZeroWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d downloadFixture
+		defer d.pool.Close()
+		const partial = 4096
+		first := d.open(t)
+		peer := d.peers[0]
+		peer.headers(t, first, "200")
+		peer.data(t, first, make([]byte, partial), false)
+		if _, err := io.ReadFull(first, make([]byte, partial)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if peer.credit[first.id] != 0 {
+			t.Fatal("partial credit was not coalesced with ample window")
+		}
+		peer.data(t, first, make([]byte, streamWindow-frameBytes-partial), false)
+		if peer.credit[first.id] != partial {
+			t.Fatal("partial stream credit retained until zero")
+		}
+		d.stall(t, connectionWindow/streamWindow-1)
+		if initialWindow+peer.credit[0] != connectionWindow+partial {
+			t.Fatal("partial connection credit retained until zero")
+		}
+	})
+}

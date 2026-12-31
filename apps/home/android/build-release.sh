@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Run from a checkout containing the agent, UI sources and android/.
+# Existing APK signing identities are intentionally kept outside the checkout.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${ANDROID_HOME:?Expected Android SDK}"
+: "${ANDROID_NDK_HOME:?Expected Android NDK}"
+: "${APK_BIN:?Expected OpenWrt apk wrapper from ImageBuilder}"
+: "${GRADLE:=gradle}"
+export GOTOOLCHAIN=go1.27.5
+test -s "$HOME/.local/state/idrug-home/mobile/release.p12"
+test -s "$HOME/.local/state/idrug-home/mobile/release.pass"
+scripts/build.sh
+target=android/app/src/main/assets
+mkdir -p "$target" build/phone
+packaging/build-ipk.sh build/idrug-home-arm64 - build/phone
+packaging/build-apk.sh build/idrug-home-arm64 - build/phone
+args=()
+if [[ -n "${FIRMWARE:-}" ]]; then args+=(--firmware "$FIRMWARE"); fi
+python3 scripts/release-api.py --replace "${args[@]}"
+cp build/public/api/v1/home/releases/0.18.0/manifest.sha256 "$target/release.pin"
+android/build-bridge.sh
+(cd android && "$GRADLE" :app:assembleRelease :app:testDebugUnitTest)
+android/verify-release.sh

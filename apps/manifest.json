@@ -17,6 +17,12 @@
       "name": "iDRUG Connections for macOS",
       "path": "apps/macos",
       "build_manifest": "Package.swift"
+    },
+    {
+      "id": "home",
+      "name": "iDrug Home",
+      "path": "apps/home",
+      "build_manifest": "android/app/build.gradle"
     }
   ]
 }

@@ -1,0 +1,11 @@
+{
+  "format": "idrug-smart-v1",
+  "profile": {
+    "name": "Семейный",
+    "fallback": "direct",
+    "services": {
+      "youtube": "vpn",
+      "discord": "vpn"
+    }
+  }
+}

@@ -1,0 +1,70 @@
+plugins {
+    id 'com.android.application' version '9.3.0'
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.3.20'
+    id 'org.jetbrains.kotlin.plugin.serialization' version '2.3.20'
+}
+
+def keyDir = new File(System.getProperty("user.home"),".local/state/idrug-home/mobile")
+def hasKey = new File(keyDir, "release.p12").isFile()
+
+android {
+    namespace 'pw.idrug.home'
+    compileSdk 37
+    defaultConfig {
+        applicationId 'pw.idrug.home'
+        ndk { abiFilters "arm64-v8a", "armeabi-v7a", "x86_64" }
+        minSdk 29
+        targetSdk 36
+        versionCode 30
+        versionName '0.18.0'
+    }
+    buildFeatures { buildConfig = true; compose = true }
+    signingConfigs {
+        if (hasKey) {
+            localRelease {
+                storeFile new File(keyDir,"release.p12")
+                storePassword new File(keyDir,"release.pass").text.trim()
+                keyAlias 'home'
+                keyPassword storePassword
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasKey) signingConfig signingConfigs.localRelease
+        }
+    }
+    testOptions { unitTests.includeAndroidResources = true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.1'
+    implementation 'androidx.activity:activity-compose:1.13.0'
+    implementation 'androidx.compose.ui:ui:1.12.0-beta01'
+    implementation 'androidx.compose.ui:ui-text-google-fonts:1.12.0-beta01'
+    implementation 'androidx.compose.foundation:foundation:1.12.0-beta01'
+    implementation 'androidx.compose.animation:animation:1.12.0-beta01'
+    implementation 'androidx.compose.material3:material3:1.5.0-alpha24'
+    implementation 'androidx.compose.material3:material3-adaptive-navigation-suite:1.5.0-alpha24'
+    implementation 'androidx.compose.material:material-icons-extended:1.7.8'
+    implementation 'androidx.lifecycle:lifecycle-runtime-compose:2.10.0'
+    implementation 'androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0'
+    implementation 'io.coil-kt.coil3:coil-compose:3.5.0'
+    implementation 'io.coil-kt.coil3:coil-network-okhttp:3.5.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.0'
+    implementation 'androidx.browser:browser:1.9.0'
+    implementation 'com.google.android.material:material:1.12.0'
+    implementation files('libs/bridge.aar')
+    testImplementation 'org.robolectric:robolectric:4.18.1'
+    testImplementation 'androidx.compose.ui:ui-test-junit4:1.12.0-beta01'
+    debugImplementation 'androidx.compose.ui:ui-test-manifest:1.12.0-beta01'
+    testImplementation 'junit:junit:4.13.2'
+}
+tasks.withType(Test).configureEach { systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2' }

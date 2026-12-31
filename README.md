@@ -1,13 +1,13 @@
 # iDRUG Connections
 
-Нативные VPN-клиенты iDRUG для Android, Windows и macOS в одном приватном репозитории.
-Общий продукт, отдельные платформенные приложения и единые правила разработки.
+В этом приватном репозитории находятся нативные клиенты iDRUG Connections для Android, Windows и macOS, а также iDrug Home для управления роутером с телефона.
 
 | Приложение | Технологии | Исходники | Сборка | Выпуск |
 |---|---|---|---|---|
 | Android | Kotlin · Jetpack Compose | [apps/android](apps/android) | [Инструкция](apps/android/docs/BUILD.md) | [Проверки](apps/android/docs/RELEASE.md) |
 | Windows | Rust · Iced | [apps/windows](apps/windows) | [Инструкция](apps/windows/docs/BUILD.md) | [Проверки](apps/windows/docs/RELEASE.md) |
 | macOS | Swift · SwiftUI | [apps/macos](apps/macos) | [Инструкция](apps/macos/docs/BUILD.md) | [Проверки](apps/macos/docs/RELEASE.md) |
+| iDrug Home | Android · Jetpack Compose · OpenWrt · Go | [apps/home](apps/home) | [Инструкция](apps/home/docs/BUILD.md) | [Проверки](apps/home/docs/RELEASE.md) |
 
 ## Начало работы
 
@@ -25,6 +25,7 @@ apps/
   android/                 Android-приложение
   windows/                 Windows-приложение
   macos/                   macOS-приложение
+  home/                    Android-приложение, служба OpenWrt и веб-панель
   manifest.json            Каталог приложений
 docs/                     Общие правила и карта переноса
 tools/                    Проверки структуры

@@ -1,0 +1,153 @@
+.net-groups {
+  align-items: start;
+}
+.net-groups > div {
+  display: grid;
+  min-width: 0;
+  gap: 20px;
+}
+.net-groups section {
+  min-width: 0;
+}
+.net-groups h2 {
+  margin: 0 0 8px 4px;
+  color: var(--primary);
+  font-size: 16px;
+  letter-spacing: 0;
+}
+.net-items {
+  display: grid;
+  gap: 2px;
+  border-radius: 20px;
+  overflow: hidden;
+}
+.net-items .row {
+  min-height: 68px;
+  padding: 11px 16px;
+  background: var(--card);
+  border: none;
+  border-radius: 5px;
+  text-decoration: none;
+}
+.net-items .row:hover,
+.net-items .row:focus-visible {
+  outline-offset: -3px;
+  background: color-mix(in srgb, var(--primary) 8%, var(--card));
+}
+.net-items .row > .icon {
+  display: block;
+  flex-shrink: 0;
+}
+.net-items .square {
+  width: 26px;
+  height: 26px;
+  color: var(--primary);
+  background: none;
+}
+.net-items .description > * {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.net-items .description small {
+  font-size: 14px;
+}
+.net-data {
+  margin: 0;
+  padding: 10px 18px;
+  background: var(--card);
+  border-radius: 20px;
+  font-size: 14px;
+}
+.net-data > div {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  align-items: center;
+  gap: 10px;
+  padding: 9px 0;
+  overflow-wrap: anywhere;
+}
+.net-data dt {
+  color: var(--muted);
+}
+.net-data dd {
+  margin: 0;
+  text-align: end;
+  font-weight: 600;
+}
+dialog .net-data {
+  background: var(--card-hi);
+}
+#wifi-left {
+  color: var(--primary);
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+}
+@media (max-width: 700px) {
+  .grid.net-groups {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+}
+.net-options label {
+  min-height: 48px;
+}
+.net-switch,
+.net-size {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.net-switch {
+  background: var(--card-hi);
+  border-radius: 16px;
+  min-height: 62px;
+  padding: 10px 15px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.net-switch input[type="checkbox"] {
+  flex: none;
+  appearance: none;
+  width: 52px;
+  height: 32px;
+  min-height: 0;
+  border-radius: 20px;
+  border: 2px solid var(--outline);
+  margin: 0;
+  padding: 0;
+  cursor: pointer;
+}
+.net-switch input::before {
+  content: "";
+  display: block;
+  width: 16px;
+  height: 16px;
+  margin: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.net-switch input[type="checkbox"]:checked {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+.net-switch input:checked::before {
+  width: 24px;
+  height: 24px;
+  margin: 2px 2px 2px auto;
+  background: var(--on-primary);
+}
+.net-size {
+  margin-top: 8px;
+  color: var(--muted);
+}
+.net-size small,
+.net-size output {
+  font-size: 12px;
+}
+.net-size output {
+  white-space: nowrap;
+}
+.net-over {
+  color: var(--red);
+}

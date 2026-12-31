@@ -1,0 +1,9 @@
+{
+  "name": "idrug-home",
+  "private": true,
+  "scripts": {
+    "test": "node tests/lists-policy.cjs && node tests/import.cjs && node tests/offline.cjs && node tests/simple-policy.cjs && sh scripts/test-ui.sh",
+    "demo": "python3 scripts/standalone.py"
+  },
+  "devDependencies": { "playwright": "1.63.0" }
+}

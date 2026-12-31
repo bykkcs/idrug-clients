@@ -1,0 +1,12 @@
+<resources>
+    <color name="primary">#B5C5FF</color>
+    <color name="on_primary">#233766</color>
+    <color name="background">#121318</color>
+    <color name="surface">#1B1B21</color>
+    <color name="ink">#E3E2EA</color>
+    <color name="muted">#C6C6D0</color>
+    <color name="accent">#3B4E81</color>
+    <color name="on_accent">#DCE2FF</color>
+    <color name="danger">#FFB4AB</color>
+    <bool name="light">false</bool>
+</resources>

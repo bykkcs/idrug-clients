@@ -21,18 +21,26 @@ case "${1:-all}" in
     xcodebuild -project iDrug.xcodeproj -scheme iDrug -destination "id=$sim" -parallel-testing-enabled NO -derivedDataPath build/Derived -resultBundlePath build/Checks.xcresult -test-timeouts-enabled YES -default-test-execution-time-allowance 90 -maximum-test-execution-time-allowance 180 test
     ;;
   package)
-    rm -rf build/Payload dist
-    mkdir -p build/Payload dist
-    ditto build/Derived/Build/Products/Release-iphoneos/iDrug.app build/Payload/iDrug.app
-    app=build/Payload/iDrug.app
+    # Stage away from dist; a failed check must not erase the last good IPA.
+    mkdir -p dist
+    stage=$(mktemp -d "$PWD/dist/.device-stage.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    mkdir "$stage/Payload" "$stage/out"
+    ditto build/Derived/Build/Products/Release-iphoneos/iDrug.app "$stage/Payload/iDrug.app"
+    app=$stage/Payload/iDrug.app
     test -s "$app/Routing.json"
     ext=$app/PlugIns/PacketTunnel.appex
     live=$app/PlugIns/LiveVPN.appex
     # Strip unlinked static XCFramework stub bundles (Firebase SPM ships MinimumOSVersion=100.0 stubs that break IPA install).
     if [ -d "$app/Frameworks" ]; then
-      if ! otool -L "$app/iDrug" "$ext/PacketTunnel" "$live/LiveVPN" | grep -q '@rpath/'; then
-        rm -rf "$app/Frameworks"
+      # Never treat a failed inspection (or grep -q SIGPIPE) as proof that
+      # frameworks are unused. This target currently links statically.
+      otool -L "$app/iDrug" "$ext/PacketTunnel" "$live/LiveVPN" > "$stage/linked.txt"
+      if grep -F '@rpath/' "$stage/linked.txt" >/dev/null; then
+        echo "Unexpected dynamically linked frameworks; refusing to strip or package" >&2
+        exit 1
       fi
+      rm -rf -- "$app/Frameworks"
     fi
     test ! -d "$app/Frameworks"
     test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$live/Info.plist")" = com.apple.widgetkit-extension
@@ -52,10 +60,25 @@ case "${1:-all}" in
     test "$(plutil -extract BUNDLE_ID raw "$config")" = "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")"
     test "$(plutil -extract REVERSED_CLIENT_ID raw "$config")" = "$(plutil -extract CFBundleURLTypes.1.CFBundleURLSchemes.0 raw "$app/Info.plist")"
     test "$(plutil -extract CLIENT_ID raw "$config")" != ""
-    ipa=iDrug-Connections-iOS-1.1.2-arm64-unsigned.ipa
-    (cd build && zip -qry "../dist/$ipa" Payload)
-    cp build/module.json Tunnel.entitlements dist/
-    (cd dist && unzip -tq "$ipa" && shasum -a 256 "$ipa" | tee SHA256SUMS)
+    id=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")
+    test "$id" = pw.idrug.connections
+    test "$(plutil -extract CFBundleIdentifier raw "$live/Info.plist")" = "$id.LiveVPN"
+    version=$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")
+    build=$(plutil -extract CFBundleVersion raw "$app/Info.plist")
+    [[ "$version" =~ ^[0-9]+([.][0-9]+){0,2}$ && "$build" =~ ^[0-9]+([.][0-9]+){0,2}$ ]]
+    for plist in "$ext/Info.plist" "$live/Info.plist"; do
+      test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$version"
+      test "$(plutil -extract CFBundleVersion raw "$plist")" = "$build"
+    done
+    ipa=iDrug-Connections-iOS-$version-arm64-unsigned.ipa
+    (cd "$stage" && zip -qry "out/$ipa" Payload)
+    cp build/module.json Tunnel.entitlements "$stage/out/"
+    (cd "$stage/out" && unzip -tq "$ipa" && shasum -a 256 "$ipa" | tee SHA256SUMS)
+    # All checks passed. Replace each output via a same-filesystem rename;
+    # publish the matching checksum last. Unrelated dist files stay intact.
+    for name in module.json Tunnel.entitlements "$ipa" SHA256SUMS; do
+      mv -f "$stage/out/$name" "dist/$name"
+    done
     ;;
   *) exit 2 ;;
 esac

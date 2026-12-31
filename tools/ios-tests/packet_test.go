@@ -174,10 +174,17 @@ func TestMobilePacketFull(t *testing.T) {
 	}
 }
 
+// Independent release acceptance values: do not infer them from the queue.
+const (
+	inputDepth    = 128
+	ordinaryDepth = 192
+	reservedDepth = 16
+)
+
 func TestMobilePacketReserve(t *testing.T) {
 	p := mobilePacketPort(t)
 	var frame [257]byte
-	for i := range 64 {
+	for i := range ordinaryDepth {
 		frame[0] = byte(i)
 		if err := p.WritePacket(frame[:40], frame[40:]); err != nil {
 			t.Fatal(err)
@@ -187,8 +194,8 @@ func TestMobilePacketReserve(t *testing.T) {
 	if err := p.WritePacket(frame[:40], frame[40:]); err != io.ErrShortWrite {
 		t.Fatalf("257 bytes entered the reserve: %v", err)
 	}
-	for i := range 8 {
-		frame[0] = byte(i + 64)
+	for i := range reservedDepth {
+		frame[0] = byte(i + ordinaryDepth)
 		if err := p.WritePacket(frame[:40], frame[40:256]); err != nil {
 			t.Fatal(err)
 		}
@@ -202,7 +209,7 @@ func TestMobilePacketReserve(t *testing.T) {
 
 	var dst [32 * 257]byte
 	var sizes [32]uint16
-	for first := 0; first < 64; first += 32 {
+	for first := 0; first < ordinaryDepth; first += 32 {
 		if n := p.ReadBatch(dst[:], sizes[:]); n != 32 {
 			t.Fatalf("batch size %d", n)
 		}
@@ -217,11 +224,11 @@ func TestMobilePacketReserve(t *testing.T) {
 	if p.ReadBatch(dst[:255], sizes[:]) != 0 {
 		t.Fatal("expected a pending reserve packet")
 	}
-	frame[0] = 72
+	frame[0] = ordinaryDepth + reservedDepth
 	if err := p.WritePacket(nil, frame[:]); err != nil {
 		t.Fatal(err)
 	}
-	for i := 64; i <= 72; i++ {
+	for i := ordinaryDepth; i <= ordinaryDepth+reservedDepth; i++ {
 		b, err := p.ReadOutput(dst[:])
 		if err != nil || len(b) < 256 || b[0] != byte(i) {
 			t.Fatalf("output %d: size %d, err %v", i, len(b), err)
@@ -232,7 +239,7 @@ func TestMobilePacketReserve(t *testing.T) {
 func TestMobilePacketConcurrentReserve(t *testing.T) {
 	p := mobilePacketPort(t)
 	var bulk [1200]byte
-	for range 64 {
+	for range ordinaryDepth {
 		if err := p.WritePacket(nil, bulk[:]); err != nil {
 			t.Fatal(err)
 		}
@@ -250,13 +257,13 @@ func TestMobilePacketConcurrentReserve(t *testing.T) {
 		})
 	}
 	writers.Wait()
-	if in, out, short := p.QueueDrops(); in != 0 || out != 56 || short != 24 {
+	if in, out, short := p.QueueDrops(); in != 0 || out != 64-reservedDepth || short != 32-reservedDepth {
 		t.Fatalf("unexpected drops: %d / %d / %d", in, out, short)
 	}
 	if err := p.Close(); err != nil || p.WritePacket(nil, bulk[:40]) != io.ErrClosedPipe {
 		t.Fatalf("close full queue: %v", err)
 	}
-	if _, out, short := p.QueueDrops(); out != 56 || short != 24 {
+	if _, out, short := p.QueueDrops(); out != 64-reservedDepth || short != 32-reservedDepth {
 		t.Fatal("closed writes counted as overflow")
 	}
 }
@@ -266,7 +273,7 @@ func TestMobilePacketConcurrentReserve(t *testing.T) {
 // can vary, so check progress over the whole burst.
 func TestMobilePacketBurstDrain(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	for _, tc := range []struct{ size, limit int }{{1400, 64}, {96, 72}} {
+	for _, tc := range []struct{ size, limit int }{{1400, ordinaryDepth}, {96, ordinaryDepth + reservedDepth}} {
 		t.Run(fmt.Sprint(tc.size), func(t *testing.T) {
 			p := mobilePacketPort(t)
 			frame := make([]byte, tc.size)
@@ -318,7 +325,7 @@ func TestMobilePacketBurstDrain(t *testing.T) {
 
 func TestMobilePacketUplinkDrops(t *testing.T) {
 	p := mobilePacketPort(t)
-	for range 63 {
+	for range inputDepth - 1 {
 		if err := p.FeedPacket([]byte{1}); err != nil {
 			t.Fatal(err)
 		}
@@ -328,7 +335,7 @@ func TestMobilePacketUplinkDrops(t *testing.T) {
 		t.Fatalf("partial feed: %d, %d, %t", n, size, closed)
 	}
 	if err := p.FeedPacket([]byte{1}); err != io.ErrShortWrite {
-		t.Fatalf("uplink exceeded 64 slots: %v", err)
+		t.Fatalf("uplink exceeded %d slots: %v", inputDepth, err)
 	}
 	if in, out, short := p.QueueDrops(); in != 3 || out != 0 || short != 0 {
 		t.Fatalf("unexpected drops: %d / %d / %d", in, out, short)
@@ -348,7 +355,7 @@ func TestMobilePacketClose(t *testing.T) {
 			}
 		} else if attempt%4 == 3 {
 			// Also race Close against a writer at the short-packet limit.
-			for range 72 {
+			for range ordinaryDepth + reservedDepth {
 				if err := p.WritePacket(nil, src); err != nil {
 					t.Fatal(err)
 				}

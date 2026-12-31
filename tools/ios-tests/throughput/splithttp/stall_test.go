@@ -214,25 +214,43 @@ func (s *mobileH2Scenario) checkPool(want int32) {
 }
 
 func TestMobileH2StalledHeadersRotateOnceAndDrain(t *testing.T) {
-	runMobileH2Scenario(t, []byte{1, 2, 3, 4}, func(s *mobileH2Scenario) { s.firstRotation(false) })
+	// Delayed responses on socket 1 are isolated at admission. Once
+	// healthy again, that socket may serve new requests; it is not retired.
+	runMobileH2Scenario(t, []byte{1, 2, 3}, func(s *mobileH2Scenario) {
+		for i := byte(1); i <= 3; i++ {
+			s.open(i, 1)
+		}
+		time.Sleep(2*time.Second + time.Millisecond)
+		synctest.Wait()
+		s.checkPool(1) // no speculative connection without a new request
+		s.open(4, 2)
+		s.echo(4, 4)
+		s.open(5, 2)
+		s.echo(5, 5)
+		if s.closed[1].Load() {
+			t.Fatal("closed previously admitted streams")
+		}
+		s.drain(1, 1, 3)
+		s.open(7, 1)
+		s.echo(7, 7)
+		s.echo(4, 100)
+		s.checkPool(2)
+	})
 }
 
 func TestMobileH2BlockedHeaderWriteRotateOnceAndDrain(t *testing.T) {
-	runMobileH2Scenario(t, nil, func(s *mobileH2Scenario) { s.firstRotation(true) })
+	runMobileH2Scenario(t, nil, func(s *mobileH2Scenario) { s.blockedWriteRotation() })
 }
 
-func (s *mobileH2Scenario) firstRotation(blockWrite bool) {
-	want := int32(1)
-	if blockWrite {
-		s.open(0, 1)
-		s.echo(0, 0)
-		s.gate.armed.Store(true)
-		want = 0 // The transport cannot consume request bodies before HEADERS.
-	}
+func (s *mobileH2Scenario) blockedWriteRotation() {
+	s.open(0, 1)
+	s.echo(0, 0)
+	s.gate.armed.Store(true)
+	const want = 0 // The transport cannot consume request bodies before HEADERS.
 	for i := byte(1); i <= 3; i++ {
 		s.open(i, want)
 	}
-	if blockWrite && !s.gate.blocked.Load() {
+	if !s.gate.blocked.Load() {
 		s.t.Fatal("no HEADERS write on the first socket")
 	}
 	time.Sleep(2 * time.Second)
@@ -273,7 +291,7 @@ func (s *mobileH2Scenario) expired(first, last byte) {
 func TestMobileH2RepeatedStall(t *testing.T) {
 	for _, old := range []string{"pending", "live", "peer_closed"} {
 		t.Run(old, func(t *testing.T) {
-			runMobileH2Scenario(t, []byte{1, 2, 3, 5, 6, 7, 12}, func(s *mobileH2Scenario) {
+			runMobileH2Scenario(t, []byte{1, 2, 3, 5, 6, 7}, func(s *mobileH2Scenario) {
 				s.open(0, 1)
 				s.echo(0, 0)
 				for i := byte(1); i <= 3; i++ {
@@ -297,48 +315,41 @@ func TestMobileH2RepeatedStall(t *testing.T) {
 					s.echo(4, 104)
 				}
 				s.checkPool(2)
+				if old == "live" {
+					// Recovered socket 1 is preferred to another handshake.
+					for i := byte(5); i <= 7; i++ {
+						s.open(i, 1)
+						s.echo(i, i)
+					}
+					s.echo(0, 102)
+					s.echo(4, 105)
+					s.checkPool(2)
+					return
+				}
 				for i := byte(5); i <= 7; i++ {
 					s.open(i, 2)
 				}
 				time.Sleep(4 * time.Second)
-				s.open(8, 2) // Still inside the rotation cooldown.
-				s.echo(8, 8)
-				// Check both a live neighbour and the cooldown after the old
-				// waits have expired and left the stream map.
-				time.Sleep(8 * time.Second)
-				synctest.Wait()
-				s.open(11, 2)
-				s.echo(11, 11)
-				s.stop(11)
-				s.echo(4, 105)
-				time.Sleep(time.Minute)
-				// A single new request on this recovered socket can stall again.
-				s.open(12, 2)
-				time.Sleep(6 * time.Second)
 				synctest.Wait()
 				s.checkPool(2)
-				s.open(9, 3)
-				s.echo(9, 9)
+				// Both candidates are delayed (or the old peer is gone). A
+				// new open can create a third socket after bounded expansion.
+				s.open(8, 3)
+				s.echo(8, 8)
+				s.echo(4, 104)
+				s.open(11, 3)
+				s.echo(11, 11)
 				s.checkPool(3)
-
+				time.Sleep(11 * time.Second)
+				synctest.Wait()
 				if old == "pending" {
 					s.expired(1, 3)
-				}
-				if old != "peer_closed" {
 					s.echo(0, 102)
 					s.stop(0)
 				}
 				s.expired(5, 7)
-				s.drain(2, 12, 12)
-				s.echo(4, 106)
-				s.stop(4)
-				s.stop(8)
-				synctest.Wait()
-				if !s.closed[1].Load() || !s.closed[2].Load() {
-					s.t.Fatal("old socket retained after drain")
-				}
-				s.open(10, 3)
-				s.echo(10, 10)
+				s.echo(4, 105)
+				s.echo(8, 108)
 				s.checkPool(3)
 			})
 		})

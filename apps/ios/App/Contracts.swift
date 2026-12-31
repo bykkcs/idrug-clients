@@ -371,13 +371,21 @@ enum AccountResponse {
 }
 
 enum SessionExchange {
+    // Match the native browser callback's bounded printable-ASCII token.
+    // These values go directly into an HTTP Authorization header.
+    private static func bearer(_ value: String?) -> String? {
+        guard let value, (1...16384).contains(value.utf8.count),
+              value.utf8.allSatisfy({ $0 > 32 && $0 < 127 }) else { return nil }
+        return value
+    }
+
     static func token(_ data: Data) -> String? {
-        guard let json = try? JSONSerialization.jsonObject(with:data) as? [String:Any] else { return nil }
-        if let token = json["jwt"] as? String, !token.isEmpty { return token }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let direct = json["jwt"] { return bearer(direct as? String) }
         guard let redirect = json["redirect"] as? String,
-              let values = URLComponents(string:redirect)?.queryItems?.filter({$0.name == "jwt"}),
-              values.count == 1, let jwt = values.first?.value, !jwt.isEmpty else { return nil }
-        return jwt
+              let values = URLComponents(string: redirect)?.queryItems?.filter({ $0.name == "jwt" }),
+              values.count == 1 else { return nil }
+        return bearer(values.first?.value)
     }
 }
 

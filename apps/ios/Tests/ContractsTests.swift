@@ -1,6 +1,19 @@
 import XCTest
 
 final class ContractsTests: XCTestCase {
+    func testSessionExchangeRejectsUnusableBearerCredentials() throws {
+        for token in ["", " ", "a b", "a\r\nb", "é", String(repeating: "a", count: 16_385)] {
+            let direct = try JSONSerialization.data(withJSONObject: ["jwt": token])
+            XCTAssertNil(SessionExchange.token(direct))
+        }
+        let duplicated = Data(#"{"redirect":"idrug://auth?jwt=first&jwt=second"}"#.utf8)
+        let whitespace = Data(#"{"redirect":"idrug://auth?jwt=a%20b"}"#.utf8)
+        XCTAssertNil(SessionExchange.token(duplicated))
+        XCTAssertNil(SessionExchange.token(whitespace))
+        XCTAssertEqual(SessionExchange.token(Data(#"{"jwt":"token.one"}"#.utf8)), "token.one")
+        XCTAssertEqual(SessionExchange.token(Data(#"{"redirect":"idrug://auth?jwt=two"}"#.utf8)), "two")
+    }
+
     func testSubscriptionURLAndLocalFileHaveDifferentBudgets() throws {
         let base = "https://example.org/"
         let limit = SubscriptionInput.maxURLBytes

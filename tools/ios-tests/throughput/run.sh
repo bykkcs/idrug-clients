@@ -32,6 +32,20 @@ export root
 bash -eu -o pipefail "$tmp/prepare.sh" > "$tmp/patch.log" || { tail -20 "$tmp/patch.log"; exit 1; }
 # Same Linux adaptation as ios-portable.yml. No physical TUN is created.
 sed -i 's/^func NewTun(/func newLinuxTun(/' proxy/tun/tun_linux.go
+if [[ ${RELEASE_CHECKS:-0} == 1 ]]; then
+    # Keep the older end-to-end subscription/Geo fixtures and use exactly
+    # the mobile patch sequence from the release (never build an Apple target).
+    export IOS_SMART_OUTPUT="$root/build/PortableTests/smart"
+    test -f "$IOS_SMART_OUTPUT/yandex-5.json" || { echo "Run the portable Swift suite first" >&2; exit 1; }
+    export IOS_MIXED_FIXTURE="$root/../android/ui/src/test/resources/full-profile/mixed.json"
+    export IOS_ROUTING_GZ="$root/../android/ui/src/main/resources/idrug/incy-routing.json.gz"
+    mkdir -p mobilejson
+    cp "$root/Core/"{mobilejson,mobilejson_compile,geotables,geotables_test}.go "$suite/smart/"*_test.go mobilejson/
+    cp "$suite/../packet_test.go" proxy/tun/
+    go test -timeout 120s -count=1 -v -run '^Test(GeoTables|IOSSmartDNSRoutes)$' ./mobilejson
+    go test -timeout 120s -count=1 -v -run '^TestMobile' ./proxy/tun ./common/mobilebudget
+    exit 0
+fi
 if [[ ${SMART_OFFLINE:-0} == 1 ]]; then
     export IOS_SMART_OUTPUT="$root/build/PortableTests/smart"
     test -f "$IOS_SMART_OUTPUT/yandex-5.json" || { echo "Run apps/ios/Scripts/test-portable.sh first" >&2; exit 1; }

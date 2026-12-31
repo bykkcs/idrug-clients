@@ -58,7 +58,10 @@ extension Client {
             method: "POST",
             body: JSONSerialization.data(withJSONObject: body)
         )
-        return SessionExchange.token(data)
+        // A malformed success response is not proof that the account is gone.
+        // refresh(_:) clears the saved session when renewal returns nil.
+        guard let jwt = SessionExchange.token(data) else { throw ApiError.invalidResponse }
+        return jwt
     }
 
     func googleLogin() {

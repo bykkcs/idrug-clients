@@ -8,100 +8,30 @@ permissions:
 jobs:
   subscriptions:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Run shared Swift subscription tests
+      - name: Check source coverage, native UI and offline release tooling
         run: |
-          set -eu
-          folder=$RUNNER_TEMP/Subscriptions
-          mkdir -p "$folder/Tests/Subscriptions"
-          cp apps/macos/Sources/iDrug/Core/{Models,SubscriptionParser,ConfigParser}.swift \
-             apps/ios/Shared/{AllowedNetwork,SmartSnapshot,TunnelJournal}.swift \
-             apps/ios/App/{Profile,Contracts,Direct}.swift \
-             apps/ios/Tests/{ContractsTests,ParserTests,SmartSnapshotTests}.swift \
-             "$folder/Tests/Subscriptions/"
-          sed -i 's/^import CryptoKit$/import Crypto/' "$folder"/Tests/Subscriptions/*.swift
-          export IOS_MIXED_FIXTURE="$PWD/apps/android/ui/src/test/resources/full-profile/mixed.json"
-          cd "$folder"
-          cat > Package.swift <<'EOF'
-          // swift-tools-version: 6.0
-          import PackageDescription
-          let package = Package(name: "Subscriptions", dependencies: [
-              .package(url: "https://github.com/apple/swift-crypto.git", exact: "3.12.3")
-          ], targets: [
-              .testTarget(name: "Subscriptions", dependencies: [.product(name: "Crypto", package: "swift-crypto")])
-          ])
-          EOF
-          export IOS_SMART_OUTPUT="$RUNNER_TEMP/smart"
-          export IOS_SMART_GEO="$RUNNER_TEMP/routing.json"
-          mkdir -p "$IOS_SMART_OUTPUT"
-          gzip -dc "$GITHUB_WORKSPACE/apps/android/ui/src/main/resources/idrug/incy-routing.json.gz" > "$IOS_SMART_GEO"
-          echo "IOS_SMART_OUTPUT=$IOS_SMART_OUTPUT" >> "$GITHUB_ENV"
-          swift test -q
-      - run: swiftc -frontend -parse apps/ios/{App,PacketTunnel,Tests,UITests,Shared,LiveVPN}/*.swift
+          python3 -m venv "$RUNNER_TEMP/ios-guards"
+          "$RUNNER_TEMP/ios-guards/bin/python" -m pip install PyYAML==6.0.3
+          "$RUNNER_TEMP/ios-guards/bin/python" apps/ios/Scripts/check-architecture.py
+          python3 apps/ios/Scripts/check-native-ui.py
+          python3 -B -m unittest discover -s apps/ios/Scripts/tests -v
+      - name: Run actual portable Swift suite and produce Smart fixtures
+        run: bash apps/ios/Scripts/test-portable.sh
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
           cache: false
-      - name: Exercise Xray packet queues and 50 MiB Smart profile memory budget
+      - name: Cache pinned Xray and its dependencies
         run: |
-          set -eu
-          repo=$PWD
+          set -euo pipefail
           version=$(sed -n 's/^version=//p' apps/ios/Core/build.sh)
-          go mod download github.com/xtls/xray-core@$version
-          cp -R "$(go env GOMODCACHE)/github.com/xtls/xray-core@$version" "$RUNNER_TEMP/core"
-          chmod -R u+w "$RUNNER_TEMP/core"
-          patches="$repo/apps/android/scripts/xray-patches"
-          native_path="$repo/apps/android/scripts/native-path"
-          cd "$RUNNER_TEMP/core"
-          for name in \
-            core activity-timer-lifetime transports xhttp-drain xhttp-reader-lifetime \
-            dns dns-tcp-cancellation dns-owner-lifetime dns-quic-lifetime dns-cache-publication dns-waiter-cancellation \
-            hysteria-lifetime grpc-drain udp-dispatcher-lifetime udp-dial-cancellation \
-            inbound_runtime observatory_network burst-network-lifetime burst-config-bounds; do
-            patch --batch --forward -p1 < "$patches/$name.patch"
-          done
-          mkdir -p common/idrugpath
-          cp "$native_path/gate.go" "$native_path/health.go" common/idrugpath/
-          cp "$patches/persistent.go" app/dns/fakedns/idrug_persistent.go
-          cp "$patches/udp_dial_context.go" transport/internet/idrug_udp_context.go
-          cp "$patches/inbound_runtime.go" app/proxyman/inbound/idrug_runtime.go
-          cp "$patches/dns_runtime.go" app/dns/idrug_runtime.go
-          cp "$patches/dns_owner_lifetime.go" app/dns/idrug_owner_lifetime.go
-          cp "$patches/hysteria_runtime.go" transport/internet/hysteria/idrug_runtime.go
-          cp "$patches/grpc_runtime.go" transport/internet/grpc/idrug_runtime.go
-          cp "$patches/xhttp_runtime.go" transport/internet/splithttp/idrug_runtime.go
-          python3 - <<'PY'
-          p = "common/geodata/rule_parser.go"
-          t = open(p, "r", encoding="utf-8").read()
-          old_check = "if err := checkFile(file, code); err != nil {\n\t\treturn nil, err\n\t}"
-          new_check = "if !hasCompactGeo(file, code) {\n\t\tif err := checkFile(file, code); err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t}"
-          assert t.count(old_check) == 2
-          open(p, "w", encoding="utf-8").write(t.replace(old_check, new_check))
-          for path, old, new in [
-              ("common/geodata/ip_registry.go",
-               "func (r *IPRegistry) BuildIPMatcher(rules []*IPRule) (IPMatcher, error) {\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n",
-               "func (r *IPRegistry) BuildIPMatcher(rules []*IPRule) (IPMatcher, error) {\n\tif m, ok := tryBuildCompactIPMatcher(rules); ok {\n\t\treturn m, nil\n\t}\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n"),
-              ("common/geodata/domain_registry.go",
-               "func (r *DomainRegistry) BuildDomainMatcher(rules []*DomainRule) (DomainMatcher, error) {\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n",
-               "func (r *DomainRegistry) BuildDomainMatcher(rules []*DomainRule) (DomainMatcher, error) {\n\tif m, ok := tryBuildCompactDomainMatcher(rules); ok {\n\t\treturn m, nil\n\t}\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n"),
-              ("common/geodata/ip_registry.go", "NewDynamicIPMatcher(rules, m)", "NewDynamicIPMatcher(nil, m)"),
-              ("common/geodata/domain_registry.go", "NewDynamicDomainMatcher(rules, m)", "NewDynamicDomainMatcher(nil, m)"),
-              ("proxy/tun/tun_linux.go", "\nfunc NewTun(", "\nfunc newLinuxTun("),
-          ]:
-              text = open(path, "r", encoding="utf-8").read()
-              assert old in text
-              open(path, "w", encoding="utf-8").write(text.replace(old, new, 1))
-          PY
-          cp "$repo/apps/ios/Core/compact_geo.go" common/geodata/idrug_compact.go
-          python3 "$repo/apps/ios/Core/patch-retry.py"
-          mkdir -p mobilejson
-          cp "$repo/apps/ios/Core/"mobilejson{,_compile}.go mobilejson/
-          cp "$repo/apps/ios/Core/"geotables{,_test}.go mobilejson/
-          cp "$repo/apps/ios/Core/packet.go" proxy/tun/packet_port.go
-          go test ./mobilejson -run "^TestGeoTables$"
-          cp "$repo/tools/ios-tests/packet_test.go" proxy/tun/
-          export IOS_MIXED_FIXTURE="$repo/apps/android/ui/src/test/resources/full-profile/mixed.json"
-          export IOS_ROUTING_GZ="$repo/apps/android/ui/src/main/resources/idrug/incy-routing.json.gz"
-          go test -timeout 120s -v ./proxy/tun -run '^TestMobile'
+          go mod download "github.com/xtls/xray-core@$version"
+          cd "$(go env GOMODCACHE)/github.com/xtls/xray-core@$version"
+          go mod download
+      - name: Verify actual mobile patches, queues, Smart profiles and Go budget
+        run: RELEASE_CHECKS=1 TRIALS=0 bash tools/ios-tests/throughput/run.sh
+      - name: Exercise local stream and packet recovery
+        run: TRIALS=0 bash tools/ios-tests/throughput/run.sh

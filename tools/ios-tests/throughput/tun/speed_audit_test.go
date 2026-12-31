@@ -33,6 +33,8 @@ func TestAuditShortResponse(t *testing.T) {
 		{64, "retry", time.Millisecond}, {64, "retry", 3 * time.Millisecond},
 		{63, "production", time.Millisecond},
 		{64, "production", time.Millisecond}, {64, "production", 3 * time.Millisecond},
+		{packetQueueDepth - 1, "production", time.Millisecond},
+		{packetQueueDepth, "production", time.Millisecond}, {packetQueueDepth, "production", 3 * time.Millisecond},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			raw, e := NewTun(&Config{MTU: 1400})
@@ -75,7 +77,12 @@ func TestAuditShortResponse(t *testing.T) {
 				return p.segment(b)
 			}
 			ack := func(p *peer) { st.Input(p.bytes(p.seq, tcpAck, nil, nil)) }
-			const bulk = 4
+			bulk := 4
+			if tc.n > 64 {
+				// Keep the original burst per TCP window, and fill the actual
+				// production queue without stalling a writer on its own credit.
+				bulk = (tc.n + 15) / 16
+			}
 			for i := range bulk + 1 {
 				p, _ := newPeer(t, fmt.Sprintf("198.18.0.1:%d", 31000+i), "192.0.2.1:443")
 				st.Input(p.bytes(p.seq, tcpSyn, nil, nil))
@@ -128,7 +135,7 @@ func TestAuditShortResponse(t *testing.T) {
 				if len(port.out) != tc.n {
 					t.Fatalf("expected %d packets, got %d", tc.n, len(port.out))
 				}
-				if tc.mode == "production" && tc.n == 64 && raw.WritePacket(nil, data) != io.ErrShortWrite {
+				if tc.mode == "production" && tc.n == packetQueueDepth && raw.WritePacket(nil, data) != io.ErrShortWrite {
 					t.Fatal("bulk packet entered reserve")
 				}
 				start := time.Now()

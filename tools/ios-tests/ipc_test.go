@@ -26,7 +26,9 @@ func TestMobilePerformanceStats(t *testing.T) {
 	}
 	defer raw.Close()
 	port := raw.(*tun.PacketPort)
-	for range 100 {
+	// One beyond the 192 normal + 16 short output slots; input depth is 128.
+	const packets = 209
+	for range packets {
 		_ = port.FeedPacket([]byte{1})
 		_ = port.WritePacket(nil, []byte{2})
 	}
@@ -39,7 +41,7 @@ func TestMobilePerformanceStats(t *testing.T) {
 		t.Fatalf("invalid pacing metrics: %+v", perf)
 	}
 	in, out, short := port.QueueDrops()
-	if in == 0 || out == 0 || short == 0 || perf.InFull != in || perf.OutFull != out ||
+	if in != packets-128 || out != 1 || short != 1 || perf.InFull != in || perf.OutFull != out ||
 		perf.ShortDrop != short || perf.TCPTimeouts != port.TCPTimeouts() {
 		t.Fatalf("missing queue counters: %+v", perf)
 	}

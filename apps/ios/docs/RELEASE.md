@@ -1,9 +1,9 @@
-# Приёмка на физическом iPhone (1.0.0)
+# Приёмка на физическом iPhone: 1.1.2 (22)
 
 1. Локально на Mac проверьте публичный сертификат и три профиля подписи
    `python3 verify-signing.py App.mobileprovision Tunnel.mobileprovision Public.cer UDID --live LiveVPN.mobileprovision`
    Скрипт проверяет сроки, App ID, Team ID, сертификат, устройство и разрешения Network Extension. Не загружайте ключи в GitHub или чат.
-2. Внедрите `GoogleService-Info.plist` через `python3 Scripts/configure.py` и подпишите пакет (например, в Feather или локально на Mac) с сохранением `pw.idrug.connections`, `pw.idrug.connections.PacketTunnel` и entitlement `packet-tunnel-provider` для приложения и PacketTunnel. Для виджета подпишите отдельный идентификатор `pw.idrug.connections.LiveVPN` без VPN entitlement. Проверка на Mac: `codesign --verify --deep --strict Payload/iDrug.app`.
+2. Если используете штатный Firebase, подписывайте собранную IPA без изменений. Для замены клиентского Firebase-проекта на свой используйте `python3 Scripts/configure.py` до подписи (см. BUILD.md). Подпишите приложение и оба расширения (например, в Feather или локально на Mac) с сохранением `pw.idrug.connections`, `pw.idrug.connections.PacketTunnel` и entitlement `packet-tunnel-provider` для приложения и PacketTunnel. Для виджета подпишите отдельный идентификатор `pw.idrug.connections.LiveVPN` без VPN entitlement. Проверка на Mac: `codesign --verify --deep --strict Payload/iDrug.app`.
 3. Установите приложение, войдите через Google или браузер (`ASWebAuthenticationSession`) и убедитесь, что загрузились как Smart-локации (`🧠`), так и прямые узлы (`🍏`, AmneziaWG).
 4. Подключите Smart-профиль (`🇪🇺 Лучший для вас`). Проверьте:
    - российские сайты и банки открываются напрямую с российским IP;

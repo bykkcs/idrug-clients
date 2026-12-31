@@ -24,14 +24,14 @@ jobs:
         working-directory: apps/ios
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - run: swiftc -frontend -parse {App,PacketTunnel,Tests,UITests,Shared,LiveVPN}/*.swift
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
           cache: false
       - run: |
           sudo xcode-select -s /Applications/Xcode_26.3.app
           xcodebuild -version
+          find App PacketTunnel Tests UITests Shared LiveVPN -type f -name '*.swift' -print0 | xargs -0 swiftc -frontend -parse
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip -o xcodegen.zip
           echo "ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53  xcodegen.zip" | shasum -a 256 -c -
@@ -44,14 +44,14 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/Library/Caches/go-build
-          key: ios26.3-go1273-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**','apps/android/scripts/native-path/**') }}
+          key: ios26.3-go1275-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**','apps/android/scripts/native-path/**') }}
       - uses: actions/cache/restore@v4
         id: native
         with:
           path: |
             apps/ios/build/iphone*
             apps/ios/build/module.json
-          key: ios-device-26.3-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**','apps/android/scripts/native-path/**') }}
+          key: ios-device-26.3-go1275-${{ hashFiles('apps/ios/Core/**','apps/android/scripts/xray-patches/**','apps/android/scripts/native-path/**') }}
       - run: IOS_DEVICE_ONLY=1 bash Core/build.sh
         if: steps.native.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4

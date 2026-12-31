@@ -118,25 +118,31 @@ private fun rememberDocument(store:RouterStore,type:String,finish:String,bytes:(
     val context=LocalContext.current
     val scope=rememberCoroutineScope()
     var writing by remember { mutableStateOf(false) }
-    val latest by rememberUpdatedState(bytes)
+    val selection=remember(store,type) { DocumentSelection() }
     val launcher=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(type)) { uri->
-        if(uri!=null && uri.scheme=="content" && !writing) scope.launch {
-            writing=true
-            val data=latest
-            try {
-                withContext(Dispatchers.IO) {
-                    val result=data()
-                    require(result.isNotEmpty())
-                    requireNotNull(context.contentResolver.openOutputStream(uri,"wt")).use { it.write(result) }
-                }
-                store.message(finish)
-            } catch (cancel:CancellationException) {throw cancel}
-            catch (_:Exception) { store.message("Не удалось проверить и сохранить файл.") }
-            finally { writing=false }
+        val data=selection.take()
+        if(uri!=null && uri.scheme=="content") {
+            if(data==null) store.message("Выберите файл заново: исходные данные изменились.")
+            else scope.launch {
+                writing=true
+                try {
+                    withContext(Dispatchers.IO) {
+                        val result=data()
+                        require(result.isNotEmpty())
+                        requireNotNull(context.contentResolver.openOutputStream(uri,"wt")).use { it.write(result) }
+                    }
+                    store.message(finish)
+                } catch (cancel:CancellationException) {throw cancel}
+                catch (_:Exception) { store.message("Не удалось проверить и сохранить файл.") }
+                finally { writing=false }
+            }
         }
     }
     if(writing) AlertDialog(onDismissRequest={},title={Text("Сохраняем файл")},text={LinearProgressIndicator(Modifier.fillMaxWidth())},confirmButton={})
-    return {name-> if(!writing) runCatching { launcher.launch(name) }.onFailure { store.message("Выбор файла недоступен.") } }
+    return {name-> if(!writing && selection.begin(bytes)) runCatching { launcher.launch(name) }.onFailure {
+        selection.take()
+        store.message("Выбор файла недоступен.")
+    } }
 }
 
 @Composable

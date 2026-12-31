@@ -21,7 +21,7 @@ installed_version() {
 }
 version() { [ "$(installed_version)" = "$1" ]; }
 state() {
-    for name in owner.sha256 local-tls.pem plan.json pilot-device pilot-vless.json; do
+    for name in owner.sha256 local-tls.pem plan.json pilot-device pilot-vless.json home-enabled; do
         file="$dir/$name"
         [ ! -L "$file" ] || return 1
         if [ -e "$file" ]; then regular "$file" && sha256sum "$file" || return 1; fi

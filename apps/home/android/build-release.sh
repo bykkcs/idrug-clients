@@ -17,8 +17,17 @@ packaging/build-ipk.sh build/idrug-home-arm64 - build/phone
 packaging/build-apk.sh build/idrug-home-arm64 - build/phone
 args=()
 if [[ -n "${FIRMWARE:-}" ]]; then args+=(--firmware "$FIRMWARE"); fi
-python3 scripts/release-api.py --replace "${args[@]}"
-cp build/public/api/v1/home/releases/0.18.0/manifest.sha256 "$target/release.pin"
+# Do not replace an immutable directory just because someone ran a build.
+python3 scripts/release-api.py "${args[@]}"
+# The checked-in pin is the last verified build. Only promote a new pin
+# after Gradle, signing and all independent artifact checks succeed.
+candidate=$(mktemp -d "$PWD/build/release-assets.XXXXXXXX")
+trap 'rm -rf -- "$candidate"' EXIT
+cp -R "$target/." "$candidate/"
+cp build/public/api/v1/home/releases/0.18.0/manifest.sha256 "$candidate/release.pin"
+export IDRUG_RELEASE_ASSETS="$candidate"
 android/build-bridge.sh
 (cd android && "$GRADLE" :app:assembleRelease :app:testDebugUnitTest)
 android/verify-release.sh
+# build/ and the tracked assets are in this checkout; rename atomically.
+mv -f -- "$candidate/release.pin" "$target/release.pin"

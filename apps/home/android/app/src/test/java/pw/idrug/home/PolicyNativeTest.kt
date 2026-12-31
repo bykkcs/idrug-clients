@@ -228,6 +228,20 @@ class PolicyNativeTest {
         assertEquals("0 Б",bytes(0))
     }
 
+    @Test fun exportPickerWritesOnlySelectedRevision() {
+        val pick=DocumentSelection()
+        val first=plan
+        val second=Plan(first.version+1,first.config.cloneConfig())
+        assertTrue(pick.begin(first::backup))
+        assertFalse(pick.begin(second::backup))
+        assertEquals(first.version,JSONObject(pick.take()!!().decodeToString()).getLong("version"))
+        assertNull(pick.take())
+        assertTrue(pick.begin(second::backup))
+        pick.take() // picker cancelled
+        assertNull(pick.take())
+        assertNull(DocumentSelection().take()) // process/activity recreated
+    }
+
     @Test fun validateBackupBeforePreview() {
         val first=plan.backup()
         val file=JSONObject(first.decodeToString())

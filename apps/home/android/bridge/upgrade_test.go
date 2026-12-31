@@ -211,3 +211,39 @@ run 0 "$owner" "$sum" confirm
 run 20 "$owner" "$sum" confirm
 echo 'UPGRADE OK'
 `
+
+// Exercise only the read-only, embedded state comparator on synthetic files.
+// Upgrade must not report success if package hooks have changed or lost the
+// user's persisted choice to run the VPN after a reboot.
+func TestUpgradeStateIncludesHomeAutostart(t *testing.T) {
+	before, _, found := strings.Cut(upgradeScript, "IFS= read -r owner")
+	if !found {
+		t.Fatal("upgrade entry point missing")
+	}
+	// Source the functions, not the package operations. No router is contacted.
+	capture := func(dir string) string {
+		cmd := exec.Command("sh", "-c", before+"\ndir=$1; state", "state-fixture", dir)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	dir := t.TempDir()
+	write := func(name, value string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("plan.json", "{}\n")
+	off := capture(dir)
+	write("home-enabled", "smart-v1\n")
+	on := capture(dir)
+	if off == on {
+		t.Fatal("upgrade did not detect a change of autostart state")
+	}
+	write("home-enabled", "different\n")
+	if capture(dir) == on {
+		t.Fatal("upgrade did not detect changed marker content")
+	}
+}

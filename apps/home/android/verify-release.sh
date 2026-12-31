@@ -9,11 +9,12 @@ tools="$ANDROID_HOME/build-tools/36.0.0"
 "$tools/zipalign" -c -P 16 4 "$app"
 "$tools/aapt2" dump badging "$app" | grep -E "^(package:|minSdkVersion|targetSdkVersion|uses-permission|native-code|launchable-activity)"
 release="$PWD/build/public/api/v1/home/releases/0.18.0"
-python3 scripts/release-api.py --verify --pin android/app/src/main/assets/release.pin
-python3 - "$app" "$release" <<'PY'
+assets="${IDRUG_RELEASE_ASSETS:-android/app/src/main/assets}"
+python3 scripts/release-api.py --verify --pin "$assets/release.pin"
+python3 - "$app" "$release" "$assets" <<'PY'
 from pathlib import Path
 import io, re, sys, tarfile, zipfile, subprocess, tempfile
-assets=Path('android/app/src/main/assets')
+assets=Path(sys.argv[3])
 agent=Path('build/idrug-home-arm64').read_bytes()
 release=Path(sys.argv[2])
 with zipfile.ZipFile(sys.argv[1]) as z:

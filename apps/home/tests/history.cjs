@@ -68,7 +68,10 @@ async function run(engine) {
     assert.equal(await page.locator(".meter-device:visible").count(),1);
     await page.locator(".meter-device:visible summary").click();
     await page.locator(".meter-device:visible a").click();
-    await page.locator(".saved-chart .plot svg").waitFor();
+    // hashchange is asynchronous: the already-visible WAN chart is not proof
+    // that the selected device has rendered or its history request completed.
+    const deviceChart=page.locator(".saved-chart").filter({has:page.getByRole("heading",{name:"Трафик IPv4",exact:true})});
+    await deviceChart.locator(".plot svg").waitFor();
     assert.deepEqual(queries.at(-1),{window:3600,device:clients[0].mac});
     await checkWidths();
     await page.locator("#history-window").selectOption("86400");

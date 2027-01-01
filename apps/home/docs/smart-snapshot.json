@@ -1,0 +1,14 @@
+{
+  "version": "202612301011.202612301028.ru-direct-v2",
+  "source": "https://idrug.pw/api/v1/routing/rules",
+  "sha256": "3d57aa1d0abab908376ef2700e5ae5203579a44f6dc6185797d7677fa7109fbe",
+  "direct": "https://idrug.pw/api/v1/routing/incy-direct/geosite.dat",
+  "directSHA256": "7f09a7c5b972bfe6352487e8248a59a7012b7cb1b9efdd90d9ac17a3d22de782",
+  "generatedAt": "2026-12-30T10:29:32Z",
+  "suffixes": 73008,
+  "directExclusions": 19912,
+  "namedMatches": 431,
+  "otherDomains": 52665,
+  "namedServices": 104,
+  "namedDomains": 453
+}

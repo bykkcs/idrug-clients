@@ -1,0 +1,6 @@
+#!/bin/sh
+[ -z "$IPKG_INSTROOT" ] || exit 0
+init=/etc/init.d/idrug-home
+if "$init" enabled; then
+    "$init" restart
+fi

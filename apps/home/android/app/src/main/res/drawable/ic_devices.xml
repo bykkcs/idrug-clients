@@ -1,0 +1,16 @@
+<!-- Adapted from the web panel icons. See web/Lucide-LICENSE.txt. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M18,7V5.5Q18,3.5 16,3.5H4Q2,3.5 2,5.5V13Q2,15 4,15H12
+            M10,15V19M7,19H12
+            M17,10.5H20.5Q22,10.5 22,12V20Q22,21.5 20.5,21.5H17Q15.5,21.5 15.5,20V12Q15.5,10.5 17,10.5Z" />
+</vector>

@@ -1,0 +1,6 @@
+#!/bin/sh
+init=/etc/init.d/idrug-home
+if [ -n "$IPKG_INSTROOT" ]; then
+    exec /bin/sh "$IPKG_INSTROOT/etc/rc.common" "$IPKG_INSTROOT$init" enable
+fi
+"$init" enable && "$init" start

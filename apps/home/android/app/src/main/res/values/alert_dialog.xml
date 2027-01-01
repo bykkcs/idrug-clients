@@ -1,0 +1,45 @@
+<resources>
+    <!-- Keep Material's scrollable body and button styles. Only alert
+         dialogs inherit this overlay, not pickers, sheets or regular buttons. -->
+    <style name="HomeAlertTheme" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="alertDialogStyle">@style/HomeAlertContainer</item>
+        <item name="dialogPreferredPadding">20dp</item>
+        <item name="buttonBarPositiveButtonStyle">@style/HomeAlertButton</item>
+        <item name="buttonBarNegativeButtonStyle">@style/HomeAlertButton.Tonal</item>
+        <item name="buttonBarNeutralButtonStyle">@style/HomeAlertButton.Tonal</item>
+    </style>
+
+    <style name="HomeAlertContainer" parent="MaterialAlertDialog.Material3">
+        <item name="backgroundTint">@color/surface</item>
+        <item name="backgroundInsetStart">16dp</item>
+        <item name="backgroundInsetEnd">16dp</item>
+        <item name="backgroundInsetTop">24dp</item>
+        <item name="backgroundInsetBottom">24dp</item>
+    </style>
+
+    <style name="HomeAlertButton" parent="Widget.Material3.Button">
+        <item name="backgroundTint">@color/primary</item>
+        <item name="android:textColor">@color/on_primary</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:singleLine">false</item>
+        <item name="android:ellipsize">none</item>
+        <item name="android:gravity">center</item>
+        <item name="android:minWidth">96dp</item>
+        <item name="android:minHeight">52dp</item>
+        <item name="android:insetTop">3dp</item>
+        <item name="android:insetBottom">3dp</item>
+        <item name="android:paddingLeft">16dp</item>
+        <item name="android:paddingRight">16dp</item>
+        <item name="android:paddingTop">10dp</item>
+        <item name="android:paddingBottom">10dp</item>
+        <item name="android:layout_marginStart">4dp</item>
+        <item name="android:layout_marginEnd">4dp</item>
+        <item name="android:layout_marginTop">2dp</item>
+        <item name="android:layout_marginBottom">2dp</item>
+    </style>
+
+    <style name="HomeAlertButton.Tonal">
+        <item name="backgroundTint">@color/accent</item>
+        <item name="android:textColor">@color/on_accent</item>
+    </style>
+</resources>

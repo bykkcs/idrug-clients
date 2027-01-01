@@ -1,0 +1,134 @@
+{
+  "host": "Linux 5.15.167.4-microsoft-standard-WSL2 x86_64",
+  "transport": "isolated HTTPS, HTTP/1.1 keep-alive, sequential",
+  "go_max_procs": 2,
+  "leases": 64,
+  "global_rules": 512,
+  "device_preferences": 10,
+  "resolves_per_round": 200,
+  "rounds": 3,
+  "results": [
+    {
+      "agent": "v05-amd64",
+      "medians": {
+        "plan_response_bytes": 28329,
+        "config_json_bytes": 28305,
+        "loaded_rss_kib": 11732,
+        "resolve_median_us": 996.2,
+        "resolve_sample_max_rss_kib": 13872,
+        "resolved_rss_kib": 13872,
+        "preview_response_bytes": 15816,
+        "preview_rules": 7,
+        "preview_rss_kib": 14360,
+        "page_rss_kib": 11712,
+        "web_bytes": 253930,
+        "plan_file_bytes": 28346
+      },
+      "runs": [
+        {
+          "plan_response_bytes": 28329,
+          "config_json_bytes": 28305,
+          "loaded_rss_kib": 11732,
+          "resolve_median_us": 1031.8,
+          "resolve_sample_max_rss_kib": 14344,
+          "resolved_rss_kib": 14344,
+          "preview_response_bytes": 15816,
+          "preview_rules": 7,
+          "preview_rss_kib": 14360,
+          "page_rss_kib": 11712,
+          "web_bytes": 253930,
+          "plan_file_bytes": 28346
+        },
+        {
+          "plan_response_bytes": 28329,
+          "config_json_bytes": 28305,
+          "loaded_rss_kib": 11780,
+          "resolve_median_us": 996.2,
+          "resolve_sample_max_rss_kib": 13872,
+          "resolved_rss_kib": 13872,
+          "preview_response_bytes": 15816,
+          "preview_rules": 7,
+          "preview_rss_kib": 14412,
+          "page_rss_kib": 11744,
+          "web_bytes": 253930,
+          "plan_file_bytes": 28346
+        },
+        {
+          "plan_response_bytes": 28329,
+          "config_json_bytes": 28305,
+          "loaded_rss_kib": 10640,
+          "resolve_median_us": 976.2,
+          "resolve_sample_max_rss_kib": 13212,
+          "resolved_rss_kib": 13212,
+          "preview_response_bytes": 15816,
+          "preview_rules": 7,
+          "preview_rss_kib": 13396,
+          "page_rss_kib": 10232,
+          "web_bytes": 253930,
+          "plan_file_bytes": 28346
+        }
+      ]
+    },
+    {
+      "agent": "idrug-home-amd64",
+      "medians": {
+        "plan_response_bytes": 28329,
+        "config_json_bytes": 28305,
+        "loaded_rss_kib": 12328,
+        "resolve_median_us": 983.0,
+        "resolve_sample_max_rss_kib": 15216,
+        "resolved_rss_kib": 15216,
+        "preview_response_bytes": 15816,
+        "preview_rules": 7,
+        "preview_rss_kib": 15916,
+        "page_rss_kib": 11928,
+        "web_bytes": 267574,
+        "plan_file_bytes": 28346
+      },
+      "runs": [
+        {
+          "plan_response_bytes": 28329,
+          "config_json_bytes": 28305,
+          "loaded_rss_kib": 12328,
+          "resolve_median_us": 1029.2,
+          "resolve_sample_max_rss_kib": 15216,
+          "resolved_rss_kib": 15216,
+          "preview_response_bytes": 15816,
+          "preview_rules": 7,
+          "preview_rss_kib": 15916,
+          "page_rss_kib": 11928,
+          "web_bytes": 267574,
+          "plan_file_bytes": 28346
+        },
+        {
+          "plan_response_bytes": 28329,
+          "config_json_bytes": 28305,
+          "loaded_rss_kib": 11772,
+          "resolve_median_us": 983.0,
+          "resolve_sample_max_rss_kib": 13868,
+          "resolved_rss_kib": 13868,
+          "preview_response_bytes": 15816,
+          "preview_rules": 7,
+          "preview_rss_kib": 14484,
+          "page_rss_kib": 11752,
+          "web_bytes": 267574,
+          "plan_file_bytes": 28346
+        },
+        {
+          "plan_response_bytes": 28329,
+          "config_json_bytes": 28305,
+          "loaded_rss_kib": 13844,
+          "resolve_median_us": 860.0,
+          "resolve_sample_max_rss_kib": 15952,
+          "resolved_rss_kib": 15952,
+          "preview_response_bytes": 15816,
+          "preview_rules": 7,
+          "preview_rss_kib": 16540,
+          "page_rss_kib": 13816,
+          "web_bytes": 267574,
+          "plan_file_bytes": 28346
+        }
+      ]
+    }
+  ]
+}

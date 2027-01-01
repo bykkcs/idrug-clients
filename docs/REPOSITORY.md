@@ -1,8 +1,9 @@
 # Стандарт репозитория
 
-Продукт: **iDRUG Connections**. Названия приложений: **iDRUG Connections for Android**,
-**iDRUG Connections for Windows**, **iDRUG Connections for macOS**.
-Slug репозитория — `idrug-clients`, платформ — `android`, `windows`, `macos`.
+В `idrug-clients` собраны **iDRUG Connections for Android**, **iDRUG Connections for Windows**,
+**iDRUG Connections for macOS** и **iDrug Home**. Их идентификаторы в каталоге приложений
+соответственно `android`, `windows`, `macos` и `home`. В `apps/home/` вместе хранятся
+клиент Android, служба OpenWrt и веб-панель. Служба использует собственный `go.mod`.
 
 Каждое приложение находится в `apps/<платформа>/` и содержит:
 

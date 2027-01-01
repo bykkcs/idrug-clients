@@ -1,0 +1,58 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=10
+USE_PROCD=1
+
+# Only accept a private address whose entire prefix stays within RFC 1918.
+valid_lan() {
+	printf '%s\n' "$1" | awk -F '[./]' '
+		NR != 1 || NF != 5 { exit 1 }
+		{
+			for (i = 1; i <= 5; i++)
+				if ($i !~ /^[0-9]+$/ || $i > 255) exit 1
+			if ($5 < 8 || $5 > 30) exit 1
+			hosts = 1
+			for (i = $5; i < 32; i++) hosts *= 2
+			id = (($2 * 256 + $3) * 256 + $4) % hosts
+			if (id == 0 || id == hosts - 1) exit 1
+			if ($1 == 10 && $5 >= 8) next
+			if ($1 == 172 && $2 >= 16 && $2 <= 31 && $5 >= 12) next
+			if ($1 == 192 && $2 == 168 && $5 >= 16) next
+			exit 1
+		}'
+}
+
+start_service() {
+	local cidr lan_dev wan_dev
+	local dir=/etc/idrug-home
+	. /lib/functions/network.sh
+	network_flush_cache
+
+	# With no valid LAN, rc.common submits an empty instance list. This
+	# withdraws any stale listener while keeping interface triggers active.
+	network_is_up lan && network_get_subnet cidr lan &&
+		network_get_device lan_dev lan && valid_lan "$cidr" || return 0
+	case "$lan_dev" in
+		""|lo|*[!a-zA-Z0-9_.-]*) return 0 ;;
+	esac
+	[ -s "$dir/owner.sha256" ] || return 0
+	network_is_up wan && network_get_device wan_dev wan || wan_dev=wan
+
+	procd_open_instance
+	procd_set_param command /usr/bin/idrug-home \
+		-lan "$cidr" -lan-device "$lan_dev" -port 9443 \
+		-iface "${wan_dev:-wan}" -owner "$dir/owner.sha256" \
+		-tls-dir "$dir" -state "$dir/plan.json"
+	procd_set_param netdev "$lan_dev"
+	procd_set_param file "$dir/owner.sha256"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_interface_trigger lan
+	procd_add_reload_interface_trigger wan
+}

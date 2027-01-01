@@ -1,0 +1,30 @@
+<!-- Same mark as web/services.js. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="30dp"
+    android:height="30dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#1b4163"
+        android:pathData="M0 12A12 12 0 1 1 24 12A12 12 0 1 1 0 12Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#ffffff"
+        android:strokeWidth="1.5"
+        android:pathData="M11.7 8.7A4 4 0 1 1 19.7 8.7A4 4 0 1 1 11.7 8.7Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#ffffff"
+        android:strokeWidth="1"
+        android:pathData="M13.7 8.7A2 2 0 1 1 17.7 8.7A2 2 0 1 1 13.7 8.7Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#ffffff"
+        android:strokeWidth="1"
+        android:pathData="M5.6 16.1A2.7 2.7 0 1 1 11 16.1A2.7 2.7 0 1 1 5.6 16.1Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#ffffff"
+        android:strokeWidth="2.2"
+        android:pathData="m.6 12 7.6 4m.5 -1.7L13 9.7m-2.7 6.7 5.3 -4.1" />
+</vector>

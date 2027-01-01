@@ -1,0 +1,168 @@
+{
+  "version": 3,
+  "presets": [
+    {
+      "id": "home",
+      "description": "YouTube, Telegram и Discord через iDrug.",
+      "profile": {
+        "name": "Домашний",
+        "fallback": "direct",
+        "services": {
+          "youtube": "vpn",
+          "telegram": "vpn",
+          "discord": "vpn"
+        }
+      }
+    },
+    {
+      "id": "cinema",
+      "description": "YouTube, Netflix и Twitch через iDrug.",
+      "profile": {
+        "name": "Кино и видео",
+        "fallback": "direct",
+        "services": {
+          "youtube": "vpn",
+          "netflix": "vpn",
+          "twitch": "vpn"
+        }
+      }
+    },
+    {
+      "id": "games",
+      "description": "Steam и PlayStation напрямую, Discord через iDrug.",
+      "profile": {
+        "name": "Для игр",
+        "fallback": "direct",
+        "services": {
+          "steam": "direct",
+          "playstation": "direct",
+          "discord": "vpn"
+        }
+      }
+    },
+    {
+      "id": "privacy",
+      "description": "Всё через iDrug, кроме Steam и PlayStation.",
+      "profile": {
+        "name": "Всё через iDrug",
+        "fallback": "vpn",
+        "services": {
+          "steam": "direct",
+          "playstation": "direct"
+        }
+      }
+    },
+    {
+      "id": "smart",
+      "description": "Сервисы и другие заблокированные сайты через iDrug.",
+      "profile": {
+        "name": "iDrug Smart",
+        "fallback": "direct",
+        "services": {
+          "youtube": "vpn",
+          "telegram": "vpn",
+          "discord": "vpn",
+          "netflix": "vpn",
+          "spotify": "vpn",
+          "instagram": "vpn",
+          "whatsapp": "vpn",
+          "tiktok": "vpn",
+          "facebook": "vpn",
+          "messenger": "vpn",
+          "twitter": "vpn",
+          "signal": "vpn",
+          "viber": "vpn",
+          "snapchat": "vpn",
+          "linkedin": "vpn",
+          "line": "vpn",
+          "matrix": "vpn",
+          "bumble": "vpn",
+          "openai": "vpn",
+          "sora": "vpn",
+          "claude": "vpn",
+          "perplexity": "vpn",
+          "deepseek": "vpn",
+          "grok": "vpn",
+          "notebooklm": "vpn",
+          "antigravity": "vpn",
+          "googleplay": "vpn",
+          "meet": "vpn",
+          "googlenews": "vpn",
+          "google": "vpn",
+          "googlestudio": "vpn",
+          "googlelabs": "vpn",
+          "gemini": "vpn",
+          "elevenlabs": "vpn",
+          "huggingface": "vpn",
+          "cursor": "vpn",
+          "windsurf": "vpn",
+          "copilot": "vpn",
+          "jetbrains": "vpn",
+          "github-copilot": "vpn",
+          "github": "vpn",
+          "bitbucket": "vpn",
+          "atlassian": "vpn",
+          "disney": "vpn",
+          "hbo": "vpn",
+          "primevideo": "vpn",
+          "dailymotion": "vpn",
+          "rumble": "vpn",
+          "streamable": "vpn",
+          "tmdb": "vpn",
+          "formula1": "vpn",
+          "soundcloud": "vpn",
+          "deezer": "vpn",
+          "tidal": "vpn",
+          "roblox": "vpn",
+          "supercell": "vpn",
+          "nintendo": "vpn",
+          "chesscom": "vpn",
+          "itchio": "vpn",
+          "curseforge": "vpn",
+          "modrinth": "vpn",
+          "wbgames": "vpn",
+          "notion": "vpn",
+          "canva": "vpn",
+          "adobe": "vpn",
+          "autodesk": "vpn",
+          "tutanota": "vpn",
+          "mega": "vpn",
+          "patreon": "vpn",
+          "zendesk": "vpn",
+          "envato": "vpn",
+          "aws": "vpn",
+          "digitalocean": "vpn",
+          "hetzner": "vpn",
+          "hashicorp": "vpn",
+          "redis": "vpn",
+          "tailscale": "vpn",
+          "sentry": "vpn",
+          "medium": "vpn",
+          "bbc": "vpn",
+          "meduza": "vpn",
+          "dw": "vpn",
+          "rferl": "vpn",
+          "deviantart": "vpn",
+          "pixiv": "vpn",
+          "archiveofourown": "vpn",
+          "paypal": "vpn",
+          "wise": "vpn",
+          "speedtest": "vpn",
+          "torproject": "vpn",
+          "nordvpn": "vpn",
+          "protonmail": "vpn",
+          "apkmirror": "vpn",
+          "adguard": "vpn",
+          "cisco": "vpn",
+          "intel": "vpn",
+          "broadcom": "vpn",
+          "ubiquiti": "vpn",
+          "rutracker": "vpn",
+          "miro": "vpn",
+          "etsy": "vpn",
+          "blocked": "vpn"
+        }
+      }
+    }
+  ]
+}

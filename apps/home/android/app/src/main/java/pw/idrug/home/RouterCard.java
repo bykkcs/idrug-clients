@@ -27,7 +27,7 @@ final class RouterCard extends LinearLayout {
     private final Photo photo;
     private final boolean reveal;
 
-    RouterCard(Context context, String detail, String action, boolean reveal, Runnable open) {
+    RouterCard(Context context, String model, int artwork, String detail, String action, boolean reveal, Runnable open) {
         super(context);
         this.reveal = reveal;
         setOrientation(VERTICAL);
@@ -37,14 +37,14 @@ final class RouterCard extends LinearLayout {
         setOnClickListener(v -> open.run());
         setFocusable(true);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
-        setContentDescription("Cudy WR3000S, " + detail + ", " + action);
+        setContentDescription(model + ", " + detail + ", " + action);
 
         LinearLayout body = new LinearLayout(context);
         body.setOrientation(VERTICAL);
         body.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         addView(body, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
-        TextView name = label("Cudy WR3000S", 22, Color.WHITE, true);
+        TextView name = label(model, 22, Color.WHITE, true);
         name.setLetterSpacing(-0.02f);
         name.setGravity(Gravity.CENTER_HORIZONTAL);
         name.setPadding(dp(16), dp(20), dp(16), dp(5));
@@ -54,7 +54,7 @@ final class RouterCard extends LinearLayout {
         hint.setPadding(dp(12), 0, dp(12), 0);
         body.addView(hint);
 
-        photo = new Photo(context);
+        photo = new Photo(context,artwork);
         int height = getResources().getConfiguration().screenHeightDp < 730 ? 134 : 173;
         body.addView(photo, new LayoutParams(LayoutParams.MATCH_PARENT, dp(height)));
 
@@ -113,9 +113,9 @@ final class RouterCard extends LinearLayout {
         private ValueAnimator animator;
         private float fraction = 1;
 
-        Photo(Context context) {
+        Photo(Context context,int artwork) {
             super(context);
-            setImageResource(R.drawable.wr3000s);
+            setImageResource(artwork);
             setScaleType(ScaleType.FIT_CENTER);
             setPadding(0, Math.round(14 * getResources().getDisplayMetrics().density), 0, 0);
         }

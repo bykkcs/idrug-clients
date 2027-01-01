@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"idrug.local/router/internal/imageboard"
 	"net"
 	"net/netip"
 	"os"
@@ -58,8 +59,7 @@ func newClientMeter(o options, lan netip.Prefix) *clientMeter {
 		return nil
 	}
 	board, _ := os.ReadFile("/tmp/sysinfo/board_name")
-	switch strings.TrimSpace(string(board)) {
-	case "cudy,wr3000s-v1", "cudy,wr3000s-v1-ubootmod":
+	if imageboard.Matches(strings.TrimSpace(string(board))) {
 		return &clientMeter{lan: lan, leases: o.leases, netdev: o.netdev, iface: o.iface}
 	}
 	return nil

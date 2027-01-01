@@ -46,6 +46,7 @@ internal fun NetworkRoute(store:RouterStore,editor:WifiEditor,list:LazyListState
                     Icon(Icons.Rounded.Refresh,"Обновить Wi-Fi")
                 }
             }
+            if(editor.firmwareImage) Hint("Лабораторный образ: параметры Wi-Fi только для чтения. Настройте сеть через LuCI на стенде.")
             Band.entries.forEachIndexed { index,band->
                 val radio=profile?.band(band)
                 val ssid=radio?.draft?.ssid ?: status?.optString("ssid"+band.suffix).orEmpty()

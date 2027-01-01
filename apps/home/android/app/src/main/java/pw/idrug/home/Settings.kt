@@ -146,7 +146,7 @@ private fun rememberDocument(store:RouterStore,type:String,finish:String,bytes:(
 }
 
 @Composable
-internal fun Maintenance(store:RouterStore, checkUpgrade:()->Unit) {
+internal fun Maintenance(store:RouterStore,firmwareImage:Boolean=false,checkUpgrade:()->Unit) {
     val s=store.sample ?: return
     val stats=s.system
     val board=stats.optString("board")
@@ -165,8 +165,8 @@ internal fun Maintenance(store:RouterStore, checkUpgrade:()->Unit) {
             MenuRow("Адрес роутера",store.address,Icons.Rounded.Router,0,3)
             MenuRow("OpenWrt",stats.optString("release","—"),Icons.Rounded.Dns,1,3)
             val current=s.version==ReleaseApi.VERSION
-            val upgrade=if(current) null else checkUpgrade
-            MenuRow("iDrug Home",if(current) "${s.version} · версия из приложения" else "${s.version} · проверить обновление",
+            val upgrade=if(current || firmwareImage) null else checkUpgrade
+            MenuRow("iDrug Home",if(firmwareImage) "${s.version} · лабораторный образ" else if(current) "${s.version} · версия из приложения" else "${s.version} · проверить обновление",
                 Icons.Rounded.Widgets,2,3,!store.busy,click=upgrade)
             Section("Состояние")
             MenuRow("Время работы",elapsed(s.uptime),Icons.Rounded.Schedule,0,6)
@@ -176,9 +176,13 @@ internal fun Maintenance(store:RouterStore, checkUpgrade:()->Unit) {
             MenuRow("Память iDrug Home",memory("agentRSSKiB"),Icons.Rounded.DataUsage,4,6)
             MenuRow("Хранилище","Свободно ${memory("diskAvailableKiB")} из ${memory("diskTotalKiB")}",Icons.Rounded.SdStorage,5,6)
         }
-        if(board==ReleaseApi.BOARD) item {
+        if(!firmwareImage && board==ReleaseApi.BOARD) item {
             Section("Прошивка")
             MenuRow("Скачать образ OpenWrt","25.12.7 · WR3000S v1",Icons.Rounded.Download,0,1){confirm=true}
+        }
+        if(firmwareImage) item {
+            Section("Прошивка")
+            Hint("Обновление этого лабораторного образа и восстановление выполняются отдельно на стенде. Пакеты Cudy и автоматическая прошивка недоступны.")
         }
     }
     if(confirm) Confirm("Скачать OpenWrt?", "Проверим контрольную сумму образа для стандартной разметки WR3000S v1. Прошивка роутера останется прежней.",

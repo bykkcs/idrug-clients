@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"idrug.local/router/internal/imageboard"
 	"io"
 	"net"
 	"net/http"
@@ -77,7 +78,7 @@ func newPilot(o options, store *planStore) *pilot {
 	}
 	board, _ := os.ReadFile("/tmp/sysinfo/board_name")
 	id := strings.TrimSpace(string(board))
-	if id != "cudy,wr3000s-v1" && id != "cudy,wr3000s-v1-ubootmod" {
+	if !imageboard.Matches(id) {
 		return nil
 	}
 	if !engineAvailable() {

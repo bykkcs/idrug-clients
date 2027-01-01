@@ -7,6 +7,8 @@ cd "$(dirname "$0")/.."
 : "${ANDROID_NDK_HOME:?Expected Android NDK}"
 : "${APK_BIN:?Expected OpenWrt apk wrapper from ImageBuilder}"
 : "${GRADLE:=gradle}"
+# Do not promote production assets/pin from a lab build.
+[[ "${IDRUG_IMAGE_BENCH:-0}" == 0 ]] || { echo "Bench build: use build-bridge.sh and Gradle app-only, not build-release.sh" >&2; exit 1; }
 export GOTOOLCHAIN=go1.27.5
 test -s "$HOME/.local/state/idrug-home/mobile/release.p12"
 test -s "$HOME/.local/state/idrug-home/mobile/release.pass"

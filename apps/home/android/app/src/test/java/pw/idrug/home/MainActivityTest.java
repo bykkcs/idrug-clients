@@ -74,6 +74,7 @@ public class MainActivityTest {
         connectWifi();
         try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity activity = controller.get();
+            activity.selectRouter(ReleaseApi.BOARD,false);
             assertTrue(text(automatic(activity), "У меня заводская прошивка Cudy").performClick());
             shadowOf(Looper.getMainLooper()).idle();
             var dialog = org.robolectric.shadows.ShadowDialog.getLatestDialog();
@@ -98,55 +99,32 @@ public class MainActivityTest {
         } finally { nav.edit().clear().commit(); }
     }
 
-    @Test @Config(qualifiers = "w360dp-h740dp-port-notnight-xhdpi")
-    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
-    public void disconnectedPhoneShowsWifiInstructionsAndIndependentAccount() throws Exception {
-        try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
-            MainActivity activity = controller.get();
-            List<TextView> screen = automatic(activity);
-            assertTrue(text(screen, "Настройки Wi-Fi").isEnabled());
-            assertTrue(screen.stream().anyMatch(v -> !v.isClickable() && v.getText().toString().contains("Wi-Fi")));
-            preview(activity, "-offline");
-            TextView account = text(screen, "Профиль iDrug");
-            assertTrue(account.getGlobalVisibleRect(new android.graphics.Rect()));
-            assertTrue(account.performClick());
-            var intent = shadowOf(activity).getNextStartedActivity();
-            assertNotNull(intent);
-            assertEquals(AccountActivity.class.getName(), intent.getComponent().getClassName());
-            assertTrue(intent.getBooleanExtra("accountOnly", false));
-            assertEquals(java.util.Set.of("accountOnly"), intent.getExtras().keySet());
-        }
-    }
-
     @Test public void routerSetupRequiresRealWifi() {
         try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
-            MainActivity activity = controller.get();
-            List<TextView> screen = automatic(activity);
-            text(screen, "Мои роутеры");
-            View card = text(screen, "Cudy WR3000S");
-            while (!(card instanceof RouterCard)) card = (View) card.getParent();
-            assertTrue(card.isFocusable());
-            assertTrue(card.performClick());
-            android.content.Intent intent = shadowOf(activity).getNextStartedActivity();
+            MainActivity activity=controller.get();
+            activity.selectRouter(ReleaseApi.BOARD,false);
+            List<TextView> screen=automatic(activity);
+            assertTrue(text(screen,"Настройки Wi-Fi").performClick());
+            android.content.Intent intent=shadowOf(activity).getNextStartedActivity();
             assertNotNull(intent);
-            assertEquals(android.provider.Settings.ACTION_WIFI_SETTINGS, intent.getAction());
-            assertFalse(screen.stream().anyMatch(v -> v.getText().toString().toLowerCase().contains("демо")));
+            assertEquals(android.provider.Settings.ACTION_WIFI_SETTINGS,intent.getAction());
         }
     }
 
-    @Test @Config(qualifiers = "w412dp-h882dp-port-notnight-xhdpi")
-    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
-    public void routerPickerHasRoomForThePhotoAndActions() throws Exception {
-        connectWifi();
-        try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
-            MainActivity activity = controller.get();
-            preview(activity, "");
-            List<TextView> screen = automatic(activity);
-            assertEquals(1, text(screen, "Cudy WR3000S").getLineCount());
-            assertTrue(text(screen, "Проверить роутер").isShown());
-            assertTrue(text(screen, "Профиль iDrug").isShown());
-            assertEquals(1, screen.stream().filter(v -> "Проверить роутер".contentEquals(v.getText())).count());
+    @Test public void newCatalogOwnsTheColdStartWithoutStartingSsh() {
+        try (var controller=Robolectric.buildActivity(MainActivity.class).setup()) {
+            View root=controller.get().findViewById(android.R.id.content);
+            assertTrue(hasCatalog(root));
+            assertNull(shadowOf(controller.get()).getNextStartedActivity());
+            assertFalse(bridgeStarted);
         }
+    }
+
+    private static boolean hasCatalog(View view) {
+        if(view instanceof androidx.compose.ui.platform.ComposeView && view.isShown()) return true;
+        if(view instanceof ViewGroup group) for(int i=0;i<group.getChildCount();i++)
+            if(hasCatalog(group.getChildAt(i))) return true;
+        return false;
     }
 
     static void preview(MainActivity activity, String suffix) throws java.io.IOException {
@@ -169,6 +147,7 @@ public class MainActivityTest {
     @Test public void wifiGatewayIsDetectedWithoutStartingSsh() throws Exception {
         connectWifi();
         try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            controller.get().selectRouter(ReleaseApi.BOARD,false);
             assertGateway(automatic(controller.get()));
         }
     }
@@ -177,6 +156,7 @@ public class MainActivityTest {
         connectWifi();
         try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity activity = controller.get();
+            activity.selectRouter(ReleaseApi.BOARD,false);
             assertTrue(text(automatic(activity), "Ввести вручную").performClick());
             List<TextView> manual = firstScreen(activity);
             assertEquals(2, manual.stream().filter(EditText.class::isInstance).count());
@@ -196,7 +176,7 @@ public class MainActivityTest {
     @Test @Config(qualifiers = "port-night")
     public void installerSurvivesRotationInDarkMode() {
         try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
-            automatic(controller.get());
+            assertTrue(hasCatalog(controller.get().findViewById(android.R.id.content)));
             Configuration portrait = controller.get().getResources().getConfiguration();
             assertEquals(Configuration.ORIENTATION_PORTRAIT, portrait.orientation);
             assertEquals(Configuration.UI_MODE_NIGHT_YES, portrait.uiMode & Configuration.UI_MODE_NIGHT_MASK);
@@ -208,7 +188,7 @@ public class MainActivityTest {
             Configuration rotated = controller.get().getResources().getConfiguration();
             assertEquals(Configuration.ORIENTATION_LANDSCAPE, rotated.orientation);
             assertEquals(Configuration.UI_MODE_NIGHT_YES, rotated.uiMode & Configuration.UI_MODE_NIGHT_MASK);
-            automatic(controller.get());
+            assertTrue(hasCatalog(controller.get().findViewById(android.R.id.content)));
         }
     }
 

@@ -110,7 +110,7 @@ internal data class WifiProfile(val low:Radio,val high:Radio,val revision:String
     }
 }
 
-internal class WifiEditor(private val store:RouterStore) {
+internal class WifiEditor(private val store:RouterStore, val firmwareImage:Boolean=false) {
     var profile by mutableStateOf<WifiProfile?>(null)
         private set
     var loading by mutableStateOf(false)
@@ -126,7 +126,7 @@ internal class WifiEditor(private val store:RouterStore) {
         private set
     val waiting get()=until!=0L
     val canConfirm get()=receipt!=null && !applying && SystemClock.elapsedRealtime()>=settle && remaining>0
-    val editable get()=store.writable && profile?.editable==true && !applying && !waiting && !loading
+    val editable get()=!firmwareImage && store.writable && profile?.editable==true && !applying && !waiting && !loading
     val dirty get()=profile?.dirty==true && !waiting
 
     fun update(next:WifiProfile) {if(editable && next.revision==profile?.revision){profile=next;problem=null}}

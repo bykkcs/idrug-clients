@@ -68,9 +68,36 @@ field LAN "$lan"
 # the original twelve fields.
 if command -v idrug_has_engine >/dev/null; then
     needs=1
-    case "$board" in
-        cudy,wr3000s-v1|cudy,wr3000s-v1-ubootmod)
-            idrug_has_engine && needs=0 ;;
-    esac
+    if [ ! -e /rom/usr/share/idrug-home-image/board ]; then
+        case "$board" in
+            cudy,wr3000s-v1|cudy,wr3000s-v1-ubootmod)
+                idrug_has_engine && needs=0 ;;
+        esac
+    fi
     field NEEDS_ENGINE "$needs"
+fi
+
+# Read-only identification of images carrying an immutable per-board claim hook.
+# No change to network, firmware, or existing package checks.
+if [ -e /rom/usr/share/idrug-home-image/board ] || [ -L /rom/usr/share/idrug-home-image/board ]; then
+    image_board=$(head -n 1 /rom/usr/share/idrug-home-image/board)
+    field IMAGE_BOARD "${image_board:-invalid}"
+    field IMAGE_TARGET "$(release_field DISTRIB_TARGET /rom/etc/openwrt_release)"
+    field IMAGE_REVISION "$(release_field DISTRIB_REVISION /rom/etc/openwrt_release)"
+    # Identify the known immutable payload, and refuse a replacement in overlay.
+    # This is a read-only integrity check through already authenticated SSH,
+    # not hardware/boot attestation. No resident binary is executed.
+    image_hash() {
+        for file in /usr/bin/idrug-home /usr/bin/sing-box /etc/init.d/idrug-home /usr/sbin/idrug-home-claim; do
+            [ -f "/rom$file" ] && [ ! -L "/rom$file" ] && [ -f "$file" ] && [ ! -L "$file" ] && cmp -s "/rom$file" "$file" || return 1
+        done
+        for file in /usr/bin/idrug-home /usr/bin/sing-box /etc/init.d/idrug-home /usr/sbin/idrug-home-claim; do
+            sum=$(sha256sum "/rom$file") || return 1
+            printf '%s\n' "${sum%% *}"
+        done
+    }
+    hashes=$(image_hash) || hashes=
+    payload=
+    [ -z "$hashes" ] || payload=$(printf '%s\n' "$hashes" | sha256sum | cut -d' ' -f1)
+    field IMAGE_PAYLOAD "$payload"
 fi

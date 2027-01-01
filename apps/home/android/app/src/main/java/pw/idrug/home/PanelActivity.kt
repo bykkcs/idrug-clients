@@ -59,7 +59,7 @@ class PanelActivity:AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         window.isNavigationBarContrastEnforced=false
         val id=intent.getStringExtra("router")
-        if(id.isNullOrBlank() || intent.getBooleanExtra("demo",false)) { finish();return }
+        if(id.isNullOrBlank() || intent.getBooleanExtra("demo",false) || !OwnerStore(this).canOpen(id,BuildConfig.IMAGE_BENCH)) { finish();return }
         val link=try { LocalTransport(this,id) } catch (_:Exception){finish();return}
         val setup=takeSetup(intent,savedInstanceState)
         val feedback=SnackbarHostState()
@@ -147,7 +147,8 @@ internal fun HousePanel(
     var setupPending by rememberSaveable {mutableStateOf(setup)}
     var leaving by remember { mutableStateOf<Page?>(null) }
     var confirmWifi by remember { mutableStateOf(false) }
-    val wifi=remember(store){WifiEditor(store)}
+    val imageRouter=remember(store.fingerprint){OwnerStore(host).isImage(store.fingerprint)}
+    val wifi=remember(store,imageRouter){WifiEditor(store,imageRouter)}
     val p=store.plan
     val s=store.sample
     val catalog=store.catalog
@@ -300,7 +301,7 @@ internal fun HousePanel(
                             }
                             page==Page.NETWORK -> NetworkRoute(store,wifi,list,::navigate)
                             page.radio -> RadioRoute(wifi,if(page==Page.LOW)Band.LOW else Band.HIGH)
-                            page==Page.INFO -> Maintenance(store){navigate(Page.UPGRADE)}
+                            page==Page.INFO -> Maintenance(store,imageRouter){navigate(Page.UPGRADE)}
                             page==Page.EVENTS -> Journal(s)
                             page==Page.BACKUP -> BackupRoute(store,!compatible)
                         }

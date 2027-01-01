@@ -82,6 +82,14 @@ public final class OwnerStore {
     }
 
     public void finish(String sshFingerprint, String host, String tlsHex) {
+        finish(sshFingerprint,host,tlsHex,null,false);
+    }
+
+    /** Board and image status are saved atomically with the key association, never a user's guess. */
+    public void finish(String sshFingerprint, String host, String tlsHex, String board, boolean image) {
+        RouterCatalog.Profile p=RouterCatalog.find(board);
+        if ((board!=null && p==null) || (image && (p==null || !p.lab)) || (!image && p!=null && !p.legacyPackage))
+            throw new IllegalArgumentException("Неизвестный профиль роутера.");
         String id = ownerId(sshFingerprint);
         if (host == null || !host.matches("[a-zA-Z0-9._:\\[\\]%-]+")) {
             throw new IllegalArgumentException("Некорректный адрес роутера.");
@@ -93,8 +101,16 @@ public final class OwnerStore {
             if (!prefs.contains(id) || pending.contains(id)) {
                 throw new IllegalStateException("Сначала сохраните ключ роутера.");
             }
-            commit(prefs.edit().putString("host." + id, host).putString("tls." + id, tlsHex)
-                    .putString("latest", sshFingerprint));
+            String old=board(sshFingerprint);
+            if(old!=null && board!=null && !old.equals(board))
+                throw new IllegalStateException("Идентификатор платы изменился. Проверьте прежнюю привязку.");
+            if(isImage(sshFingerprint) && !image)
+                throw new IllegalStateException("Лабораторную привязку нельзя заменить пакетной.");
+            SharedPreferences.Editor edit=prefs.edit().putString("host." + id, host).putString("tls." + id, tlsHex)
+                    .putString("latest", sshFingerprint);
+            if(board!=null) edit.putString("board."+id,board);
+            edit.putBoolean("image."+id,image);
+            commit(edit);
         }
     }
 
@@ -108,6 +124,23 @@ public final class OwnerStore {
 
     public String tls(String sshFingerprint) {
         return prefs.getString("tls." + ownerId(sshFingerprint), null);
+    }
+
+    public String board(String fingerprint) {
+        return fingerprint==null?null:prefs.getString("board."+ownerId(fingerprint),null);
+    }
+
+    public boolean isImage(String fingerprint) {
+        return fingerprint!=null && prefs.getBoolean("image."+ownerId(fingerprint),false);
+    }
+
+    public boolean canOpen(String fingerprint,boolean bench) {
+        if(fingerprint==null)return false;
+        String id=board(fingerprint);
+        RouterCatalog.Profile p=RouterCatalog.find(id);
+        if(isImage(fingerprint)) return bench && p!=null && p.lab;
+        // Pre-catalog owner records were created only for the original Cudy package.
+        return id==null || (p!=null && p.legacyPackage);
     }
 
     private static String ownerId(String fingerprint) {

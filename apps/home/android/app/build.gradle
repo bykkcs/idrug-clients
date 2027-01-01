@@ -6,6 +6,8 @@ plugins {
 
 def keyDir = new File(System.getProperty("user.home"),".local/state/idrug-home/mobile")
 def hasKey = new File(keyDir, "release.p12").isFile()
+def imageBench = providers.environmentVariable('IDRUG_IMAGE_BENCH').orElse('0').get()
+if (!(imageBench in ['0','1'])) throw new GradleException('IDRUG_IMAGE_BENCH must be 0 or 1')
 
 android {
     namespace 'pw.idrug.home'
@@ -14,16 +16,18 @@ android {
     if (releaseAssets != null) sourceSets.main.assets.setSrcDirs([file(releaseAssets)])
     compileSdk 37
     defaultConfig {
-        applicationId 'pw.idrug.home'
+        applicationId (imageBench == '1' ? 'pw.idrug.home.bench' : 'pw.idrug.home')
+        manifestPlaceholders = [routerAppLabel: imageBench == '1' ? 'iDrug Home LAB' : '@string/app_name']
         ndk { abiFilters "arm64-v8a", "armeabi-v7a", "x86_64" }
         minSdk 29
         targetSdk 36
-        versionCode 31
-        versionName '0.18.1'
+        versionCode 32
+        versionName (imageBench == '1' ? '0.18.2-lab' : '0.18.2')
+        buildConfigField 'boolean', 'IMAGE_BENCH', (imageBench == '1' ? 'true' : 'false')
     }
     buildFeatures { buildConfig = true; compose = true }
     signingConfigs {
-        if (hasKey) {
+        if (hasKey && imageBench == "0") {
             localRelease {
                 storeFile new File(keyDir,"release.p12")
                 storePassword new File(keyDir,"release.pass").text.trim()
@@ -37,13 +41,20 @@ android {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            if (hasKey) signingConfig signingConfigs.localRelease
+            if (hasKey && imageBench == "0") signingConfig signingConfigs.localRelease
         }
     }
     testOptions { unitTests.includeAndroidResources = true }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// Standalone lab build must never use a release variant or a production signing key.
+androidComponents {
+    beforeVariants(selector().withBuildType("release")) { variant ->
+        if (imageBench == "1") variant.enable = false
     }
 }
 

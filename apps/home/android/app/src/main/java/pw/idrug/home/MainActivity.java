@@ -26,6 +26,8 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.ImageButton;
+import android.widget.FrameLayout;
+import androidx.compose.ui.platform.ComposeView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -56,6 +58,12 @@ public final class MainActivity extends AppCompatActivity {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private ScrollView scroll;
+    private FrameLayout root;
+    private ComposeView catalogView;
+    private RouterPickerState catalogState;
+    // The user's choice is NOT an assertion of compatibility: compare with the authenticated report.
+    private String selectedBoard = "";
+    private boolean connectionEntry;
     private LinearLayout content;
     private TextInputEditText passwordInput;
     private androidx.appcompat.app.AlertDialog keyDialog;
@@ -99,7 +107,9 @@ public final class MainActivity extends AppCompatActivity {
         content.setGravity(Gravity.CENTER_HORIZONTAL);
         content.setPadding(dp(22), dp(28), dp(22), dp(32));
         scroll.addView(content);
-        setContentView(scroll);
+        root = new FrameLayout(this);
+        root.addView(scroll,new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
+        setContentView(root);
         ViewCompat.setOnApplyWindowInsetsListener(scroll, (v, insets) -> {
             Insets safe = insets.getInsets(WindowInsetsCompat.Type.systemBars()
                     | WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.ime());
@@ -110,7 +120,12 @@ public final class MainActivity extends AppCompatActivity {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() {
                 if (busy) hint("Дождитесь завершения операции.");
-                else if (initial) {
+                else if (catalogView != null) {
+                    if (owners.latest() != null) showPicker();
+                    else finish();
+                } else if (connectionEntry && selecting) {
+                    showCatalog("");
+                } else if (initial) {
                     if (anotherRouter) showPicker();
                     else if (!switching || !openRemembered()) finish();
                 } else if (reviewingUpgrade || (selecting && !manual && owners.latest() != null)) {
@@ -122,11 +137,19 @@ public final class MainActivity extends AppCompatActivity {
             }
         });
         switching = state != null && state.getBoolean("switching");
-        if (state != null || !openRemembered()) showPicker();
+        if (state != null && state.getBoolean("catalogConnection")) {
+            connectionEntry=true;
+            manual=state.getBoolean("catalogManual");
+            selectedBoard=state.getString("catalogBoard","");
+            start("");
+        } else if (state != null || !openRemembered()) showPicker();
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putBoolean("switching", switching);
+        state.putBoolean("catalogConnection", connectionEntry && selecting);
+        state.putBoolean("catalogManual",manual);
+        state.putString("catalogBoard",selectedBoard);
         super.onSaveInstanceState(state);
     }
 
@@ -139,7 +162,7 @@ public final class MainActivity extends AppCompatActivity {
             target = latest;
         }
         if (latest == null || !latest.equals(target) || owners.host(latest) == null
-                || owners.tls(latest) == null || localWifi() == null) return false;
+                || owners.tls(latest) == null || localWifi() == null || !owners.canOpen(latest,BuildConfig.IMAGE_BENCH)) return false;
         openPanelActivity(new Intent(this, PanelActivity.class).putExtra("router", latest));
         return true;
     }
@@ -169,6 +192,12 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void refreshGateway() {
+        if (catalogState != null) {
+            displayedWifi=localWifi();
+            suggested=gateway.address(displayedWifi);
+            catalogState.update(displayedWifi!=null,suggested);
+            return;
+        }
         if (savedPicker && !java.util.Objects.equals(localWifi(), displayedWifi)) {
             showPicker();
             return;
@@ -186,39 +215,56 @@ public final class MainActivity extends AppCompatActivity {
                 || !gateway.address(current).equals(suggested)) start("");
     }
 
+    private void showCatalog(String error) {
+        beginScreen();
+        connectionEntry=manual=false;
+        selectedBoard="";
+        credential=fingerprint=null;
+        wifi=null;
+        host=null;
+        port=22;
+        anotherRouter=owners.latest()!=null;
+        displayedWifi=localWifi();
+        suggested=gateway.address(displayedWifi);
+        initial=true;
+        catalogState=new RouterPickerState(displayedWifi!=null,suggested,owners.latest()!=null,error);
+        catalogView=RouterPickerHost.create(this,catalogState,new RouterPickerActions() {
+            @Override public void choose(String board,boolean useManual) { selectRouter(board,useManual); }
+            @Override public void profile() { startActivity(new Intent(MainActivity.this,AccountActivity.class).putExtra("accountOnly",true)); }
+            @Override public void wifi() { openWifiSettings(); }
+            @Override public void reference(String url) { MainActivity.this.reference(url); }
+            @Override public void back() { showPicker(); }
+        });
+        scroll.setVisibility(View.GONE);
+        root.addView(catalogView,new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    // Package-private for connection-screen tests, same entry point as Compose.
+    void selectRouter(String board, boolean useManual) {
+        if (busy) return;
+        if (board==null || (!board.isEmpty() && RouterCatalog.find(board)==null)) { showCatalog("Неизвестная модель.");return; }
+        selectedBoard=board;
+        connectionEntry=true;
+        manual=useManual;
+        host=null;
+        port=22;
+        start("");
+    }
+
     private void start(String error) {
+        if (!connectionEntry && !manual) { showCatalog(error);return; }
         credential = fingerprint = null;
         wifi = null;
-        boolean discover = !manual && !anotherRouter && owners.latest() == null;
-        if (discover) pickerHeading(false);
-        else heading("Добавить роутер", "1 из 3  ·  Подключение");
+        heading("Добавить роутер", "1 из 3  ·  Подключение");
         initial = !manual && error.isEmpty();
         selecting = true;
         displayedWifi = localWifi();
         suggested = gateway.address(displayedWifi);
-        if (discover) {
-            boolean offline = suggested.isEmpty();
-            add(new RouterCard(this, "v1  ·  OpenWrt 24.10 или 25.12",
-                    offline ? "Настройки Wi-Fi" : "Проверить роутер", !revealed, () -> {
-                if (suggested.isEmpty()) openWifiSettings();
-                else connect(suggested, 22);
-            }), 16);
-            revealed = true;
-            if (!error.isEmpty()) warning(error);
-            else pickerHint(!offline ? "Шлюз Wi-Fi  ·  " + suggested + "\nПроверим модель и версию OpenWrt после входа."
-                    : displayedWifi == null ? "Подключитесь к Wi-Fi роутера и отключите VPN на телефоне."
-                    : "Не удалось определить адрес роутера. Проверьте Wi-Fi или введите адрес вручную.");
-            accountRow();
-            LinearLayout options = pickerGroup();
-            pickerRow(options, "Ввести вручную", R.drawable.ic_smart_tune, () -> {
-                manual = true;
-                host = null;
-                port = 22;
-                start("");
-            });
-            pickerRow(options, "У меня заводская прошивка Cudy", R.drawable.pref_info, this::stockInfo);
-            return;
-        }
+        RouterCatalog.Profile selection=RouterCatalog.find(selectedBoard);
+        if (selection!=null) {
+            text(selection.brand+" "+selection.title,19,R.color.ink,14,true);
+            note(selection.variant+" · "+selection.board);
+        } else note("Автоматическая проверка модели. Совместимость определим после входа.");
         if (manual) {
             note("Укажите адрес, по которому открывается LuCI.");
             TextInputEditText address = field("Адрес роутера", host == null ? suggested : host, false);
@@ -258,8 +304,10 @@ public final class MainActivity extends AppCompatActivity {
             port = 22;
             start("");
         });
-        text("Cudy WR3000S v1  ·  OpenWrt 24.10 или 25.12", 14, R.color.muted, 14, false);
-        if (!manual) action("У меня заводская прошивка Cudy", false, this::stockInfo);
+        if (selection!=null && selection.legacyPackage)
+            action("У меня заводская прошивка Cudy", false, this::stockInfo);
+        else if (selection!=null) action("Сведения о модели",false,()->reference(selection.reference));
+        action("К выбору модели",false,()->showCatalog(""));
         if (owners.latest() != null) action("К моей панели", false, () -> {
             fingerprint = owners.latest();
             host = owners.host(fingerprint);
@@ -346,9 +394,11 @@ public final class MainActivity extends AppCompatActivity {
         passwordInput = password;
         note("Обычно это пароль для входа в LuCI. Телефон его не сохраняет.");
         TextView message = warning(error);
-        note("Приложение проверит модель и установит iDrug Home. Настройки Wi-Fi и прошивка сохранятся. "
-                + "После установки подключите подписку во вкладке «Профиль». Если нужна ещё и LuCI, выберите «Сначала проверить».");
-        engineNotice(false);
+        RouterCatalog.Profile selection=RouterCatalog.find(selectedBoard);
+        boolean legacyChoice=selection!=null && selection.legacyPackage;
+        note(legacyChoice ? "Приложение проверит точную плату. На уже совместимой Cudy можно установить прежний пакет без замены прошивки."
+                : "Сначала читаем модель и версию OpenWrt. Никаких записей прошивки или установки пакета при диагностике.");
+        if (legacyChoice) engineNotice(false);
         Consumer<Boolean> inspect = quickInstall -> {
             if (!confirmed.isChecked()) {
                 explain(message, "Сначала подтвердите отпечаток SSH.");
@@ -361,10 +411,12 @@ public final class MainActivity extends AppCompatActivity {
             run("Проверяем OpenWrt", "Читаем модель, версию системы и свободное место.",
                 () -> {
                     Report result = Bridge.inspect(host, port, fingerprint, value);
-                    if (result.getInstalled() && result.getOwner() && host.equals(result.getLan())
+                    if (RouterCatalog.matchesSelection(selectedBoard,result.getBoard(),result.getModel())
+                            && RouterCatalog.legacy(result.getBoard(),result.getModel()) && result.getImageBoard().isEmpty()
+                            && result.getInstalled() && result.getOwner() && host.equals(result.getLan())
                             && owners.reveal(fingerprint) != null) {
                         String tls = Bridge.recover(host, port, fingerprint, value, owners.prepare(fingerprint));
-                        owners.finish(fingerprint, host, tls);
+                        owners.finish(fingerprint, host, tls,result.getBoard(),false);
                     }
                     return result;
                 }, report -> {
@@ -374,7 +426,8 @@ public final class MainActivity extends AppCompatActivity {
                     }
                     credential = value;
                     checkedAt = SystemClock.elapsedRealtime();
-                    if (quickInstall && !report.getInstalled()) {
+                    if (quickInstall && legacyChoice && RouterCatalog.matchesSelection(selectedBoard,report.getBoard(),report.getModel())
+                            && !report.getInstalled() && report.getImageBoard().isEmpty()) {
                         try {
                             report.check(host, false);
                         } catch (Exception unsupported) {
@@ -385,8 +438,8 @@ public final class MainActivity extends AppCompatActivity {
                     } else review(report);
                 }, this::login);
         };
-        action("Установить iDrug Home", true, () -> inspect.accept(true));
-        action("Сначала проверить", false, () -> inspect.accept(false));
+        if (legacyChoice) action("Установить iDrug Home", true, () -> inspect.accept(true));
+        action("Сначала проверить", !legacyChoice, () -> inspect.accept(false));
         action("Назад", false, () -> start(""));
     }
 
@@ -397,6 +450,39 @@ public final class MainActivity extends AppCompatActivity {
                 + "\nСвободно " + report.getFree() / 1024 + " МиБ для пакетов и "
                 + report.getTmp() / 1024 + " МиБ для временных файлов."
                 + (report.getLuci() ? "\nLuCI уже установлена." : "\nLuCI отсутствует."));
+        note("Плата: "+report.getBoard());
+        if (!RouterCatalog.matchesSelection(selectedBoard,report.getBoard(),report.getModel())) {
+            credential=null;
+            warning("Плата или ревизия не совпадает с выбранной моделью. Установка и привязка остановлены.");
+            action("К выбору модели",false,()->showCatalog(""));
+            return;
+        }
+        RouterCatalog.Profile actual=RouterCatalog.exact(report.getBoard(),report.getModel());
+        if (!report.getImageBoard().isEmpty()) {
+            try {
+                if (!BuildConfig.IMAGE_BENCH) throw new IllegalStateException("Лабораторная привязка отключена в этой сборке.");
+                report.checkImage(host);
+            }
+            catch (Exception e) { credential=null; warning(e.getMessage()); action("Назад", false, () -> start("")); return; }
+            note("Это предустановленная лабораторная прошивка. Подтверди привязку только на своём стенде. Прошивка, маршруты и сохранённый ключ не заменяются.");
+            if (report.getOwner() && owners.reveal(fingerprint)==null) {
+                credential=null; note("Панель уже привязана. Для входа нужен ключ прежнего владельца.");
+            } else {
+                confirming=true;
+                ui.postDelayed(expire,120_000L);
+                MaterialCheckBox confirmed=check("Точная ревизия проверена, это мой изолированный стенд",false);
+                MaterialButton claim=action("Привязать предустановленную панель",true,()->claimImage(report));
+                claim.setEnabled(false);
+                confirmed.setOnCheckedChangeListener((box,on)->claim.setEnabled(on));
+            }
+            action("Назад", false, () -> start("")); return;
+        }
+        if (!actual.legacyPackage) {
+            credential=null;
+            note("Для этой платы доступна только диагностика и лабораторная привязка заранее установленного точного образа. Пакеты Cudy сюда не устанавливаются.");
+            action("К выбору модели",false,()->showCatalog(""));
+            return;
+        }
         if (report.getInstalled() && report.getOwner() && host.equals(report.getLan())) {
             credential = null;
             if (host.equals(owners.host(fingerprint)) && owners.tls(fingerprint) != null) {
@@ -446,11 +532,42 @@ public final class MainActivity extends AppCompatActivity {
         action("Отмена", false, () -> start(""));
     }
 
+    private void claimImage(Report report) {
+        if (!BuildConfig.IMAGE_BENCH || !RouterCatalog.matchesSelection(selectedBoard,report.getBoard(),report.getModel())) { start("Лабораторная привязка недоступна.");return; }
+        if (credential==null || !sameWifi() || SystemClock.elapsedRealtime()-checkedAt>120000L) { login("Повтори вход и сверку SSH.");return; }
+        String password=credential;credential=null;
+        run("Привязка панели","Проверяем плату через тот же ключ SSH и отправляем только хеш ключа владельца.",()->{
+            if (!sameWifi() || SystemClock.elapsedRealtime()-checkedAt>120_000L) throw new IllegalStateException("Сеть изменилась или подтверждение устарело.");
+            String digest=owners.prepare(fingerprint);
+            String pin=Bridge.claimImage(host,port,fingerprint,password,report.getBoard(),digest);
+            if (!sameWifi()) throw new IllegalStateException("Сеть изменилась. Повтори проверку, не сбрасывай ключ.");
+            String old=owners.tls(fingerprint);
+            if(old!=null && !old.equalsIgnoreCase(pin)) throw new IllegalStateException("Сертификат панели изменился. Повторная привязка остановлена.");
+            Panel panel=Bridge.openPanel(host,pin,owners.reveal(fingerprint));
+            try {
+                JSONObject reply=new JSONObject(panel.request("GET","/api/v1/snapshot",""));
+                if(reply.getInt("status")!=200) throw new IllegalStateException("Панель не ответила.");
+                JSONObject system=new JSONObject(reply.getString("body")).getJSONObject("system");
+                if(!RouterCatalog.matchesSelection(report.getBoard(),system.optString("board"),system.optString("model"))
+                        || !RouterCatalog.SYSTEM.equals(system.optString("release")) || !ReleaseApi.VERSION.equals(system.optString("panelVersion")))
+                    throw new IllegalStateException("Панель не подтверждает точную плату и версию образа.");
+                if(!validPlan(panel.request("GET","/api/v1/plan","")))
+                    throw new IllegalStateException("Панель не смогла прочитать настройки.");
+            } finally { panel.close(); }
+            if(!sameWifi()) throw new IllegalStateException("Сеть изменилась.");
+            owners.finish(fingerprint,host,pin,report.getBoard(),true);return pin;
+        }, pin -> verifyPanel(pin,true), err -> start("Привязка не подтверждена. Ключ сохранён на телефоне. "+err));
+    }
+
     private static final class DownloadFailure extends Exception {
         DownloadFailure(String message) { super(message); }
     }
 
     private void install(Report info, boolean luci) {
+        if (!RouterCatalog.matchesSelection(selectedBoard,info.getBoard(),info.getModel())
+                || !RouterCatalog.legacy(info.getBoard(),info.getModel()) || !info.getImageBoard().isEmpty()) {
+            start("Установка пакета запрещена для этой платы.");return;
+        }
         if (credential == null || SystemClock.elapsedRealtime() - checkedAt > 120_000L) {
             login("Войдите заново."); return;
         }
@@ -479,7 +596,7 @@ public final class MainActivity extends AppCompatActivity {
                             info.getVersion(), info.getManager(), luci, digest, files.pkg(), files.key(), archive)
                     : Bridge.install(host, port, fingerprint, password, info.getBoard(),
                             info.getVersion(), info.getManager(), luci, digest, files.pkg(), files.key());
-            owners.finish(fingerprint, host, tls);
+            owners.finish(fingerprint, host, tls,info.getBoard(),false);
             return tls;
         }, tls -> verifyPanel(tls, true), error -> {
             if (!installing.get()) {
@@ -501,6 +618,7 @@ public final class MainActivity extends AppCompatActivity {
     // A package and a certificate alone do not prove that the phone can use
     // the service. Check the actual owner login and a read-only API request.
     private void verifyPanel(String tls, boolean fresh) {
+        if (!owners.canOpen(fingerprint,BuildConfig.IMAGE_BENCH)) { showPicker();hint("Нужна лабораторная сборка.");return; }
         if (localWifi() == null) {
             panelUnavailable(tls, fresh, "Подключитесь к домашнему Wi-Fi и отключите VPN на телефоне.");
             return;
@@ -541,7 +659,7 @@ public final class MainActivity extends AppCompatActivity {
     private void panelUnavailable(String tls, boolean fresh, String error) {
         heading("Нет связи с панелью", host);
         warning(error);
-        note("Пакет уже установлен, ключ сохранён. Можно повторить проверку без переустановки.");
+        note("Панель уже находится на роутере, ключ сохранён. Можно повторить проверку без переустановки.");
         action("Повторить проверку", true, () -> verifyPanel(tls, fresh));
         action("Показать ключ панели", false, this::showKey);
         action("Проверить роутер по SSH", false, () -> start(""));
@@ -549,6 +667,7 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void openVerifiedPanel(boolean fresh) {
+        if (!owners.canOpen(fingerprint,BuildConfig.IMAGE_BENCH)) { hint("Нужна лабораторная сборка.");return; }
         Intent intent = new Intent(this, PanelActivity.class).putExtra("router", fingerprint);
         if (fresh) intent.putExtra("setup", true);
         openPanelActivity(intent);
@@ -556,12 +675,19 @@ public final class MainActivity extends AppCompatActivity {
 
     private void ready(String tls, boolean fresh) {
         credential = null;
-        manual = anotherRouter = false;
+        manual = anotherRouter = connectionEntry = false;
+        selectedBoard="";
         pickerHeading(fresh);
         initial = savedPicker = true;
         displayedWifi = localWifi();
-        add(new RouterCard(this, "OpenWrt  ·  " + host,
-                displayedWifi == null ? "Настройки Wi-Fi" : "Открыть панель", !revealed, () -> {
+        String savedBoard=owners.board(fingerprint);
+        RouterCatalog.Profile saved=RouterCatalog.find(savedBoard);
+        boolean lab=owners.isImage(fingerprint);
+        boolean allowed=owners.canOpen(fingerprint,BuildConfig.IMAGE_BENCH);
+        add(new RouterCard(this,saved==null?"Ваш роутер":saved.brand+" "+saved.title,RouterArtwork.resource(savedBoard),
+                "OpenWrt  ·  " + host+(lab?"\nЛабораторный образ":""),
+                !allowed ? "Лабораторная сборка нужна" : displayedWifi == null ? "Настройки Wi-Fi" : "Открыть панель", !revealed, () -> {
+            if(!allowed){hint("Нужна лабораторная сборка.");return;}
             if (localWifi() == null) openWifiSettings();
             else openVerifiedPanel(fresh);
         }), 16);
@@ -570,8 +696,10 @@ public final class MainActivity extends AppCompatActivity {
         accountRow();
 
         LinearLayout management = pickerGroup();
-        pickerRow(management, "Проверить обновления", R.drawable.pref_reset, () -> checkUpgrade(tls));
-        pickerRow(management, "Доступ через браузер", R.drawable.np_globe, () ->
+        pickerRow(management,"Добавить роутер",R.drawable.hp_plus,()->showCatalog(""));
+        if(lab) pickerHint("Лабораторный образ обновляется только отдельно на стенде. Пакетное обновление недоступно.");
+        else pickerRow(management, "Проверить обновления", R.drawable.pref_reset, () -> checkUpgrade(tls));
+        if(allowed) pickerRow(management, "Доступ через браузер", R.drawable.np_globe, () ->
             new HomeAlert(this)
                 .setTitle("Панель в браузере")
                 .setMessage("https://" + host + ":9443/\n\nСертификат панели самоподписанный. Сверьте SHA-256 в браузере. Если проверить не удалось, не вводите ключ.\n\n" + tls
@@ -586,12 +714,7 @@ public final class MainActivity extends AppCompatActivity {
         management.addView(extra);
         pickerRow(extra, "Проверить подключение", R.drawable.ic_network, () -> verifyPanel(tls, false));
         pickerRow(extra, "Показать ключ панели", R.drawable.np_shield, this::showKey);
-        pickerRow(extra, "Другой роутер", R.drawable.hp_plus, () -> {
-            anotherRouter = true;
-            host = null;
-            port = 22;
-            start("");
-        });
+        pickerRow(extra, "Другой роутер", R.drawable.hp_plus, () -> showCatalog(""));
         ViewCompat.setStateDescription(more, "Свернуто");
         more.setOnClickListener(v -> {
             boolean expand = extra.getVisibility() == View.GONE;
@@ -687,6 +810,7 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void checkUpgrade(String tls) {
+        if (owners.isImage(fingerprint)) { ready(tls,false);hint("Пакетное обновление для лабораторного образа запрещено.");return; }
         wifi = localWifi();
         if (wifi == null || !sameWifi()) { hint("Подключитесь к домашнему Wi-Fi роутера без VPN."); return; }
         run("Проверяем обновления", "Узнаём версию панели на вашем роутере.", () -> {
@@ -884,6 +1008,16 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void beginScreen() {
+        if(catalogView!=null){
+            root.removeView(catalogView);
+            catalogView=null;
+            catalogState=null;
+            scroll.setVisibility(View.VISIBLE);
+            androidx.core.view.WindowInsetsControllerCompat bars=androidx.core.view.WindowCompat.getInsetsController(getWindow(),getWindow().getDecorView());
+            boolean dark=(getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES;
+            bars.setAppearanceLightStatusBars(!dark);
+            bars.setAppearanceLightNavigationBars(!dark);
+        }
         if (passwordInput != null) {
             passwordInput.setText("");
             passwordInput = null;

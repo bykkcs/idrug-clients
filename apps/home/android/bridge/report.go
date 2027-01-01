@@ -15,9 +15,9 @@ import (
 
 // Report contains only non-secret fields. Free and Tmp are measured in KiB.
 type Report struct {
-	Board, Model, Version, Arch, Manager, Lan string
-	Luci, Installed, Owner, Busy, NeedsEngine bool
-	Free, Tmp                                 int64
+	Board, Model, Version, Arch, Manager, Lan, ImageBoard, ImageTarget, ImageRevision, ImagePayload string
+	Luci, Installed, Owner, Busy, NeedsEngine                                                       bool
+	Free, Tmp                                                                                       int64
 }
 
 var (
@@ -39,6 +39,9 @@ func (r *Report) Check(host string, luci bool) error {
 	}
 	if !privateIPv4(host) {
 		return errHost
+	}
+	if r.ImageBoard != "" {
+		return errors.New("Используйте привязку предустановленной панели; переустановка пакета запрещена")
 	}
 	stock := r.Board == "cudy,wr3000s-v1" && r.Model == "Cudy WR3000S v1"
 	uboot := r.Board == "cudy,wr3000s-v1-ubootmod" && r.Model == "Cudy WR3000S v1 (OpenWrt U-Boot layout)"
@@ -86,6 +89,14 @@ func parseReport(text string) (*Report, error) {
 		}
 		seen[key] = true
 		switch key {
+		case "IMAGE_BOARD":
+			r.ImageBoard = v
+		case "IMAGE_TARGET":
+			r.ImageTarget = v
+		case "IMAGE_REVISION":
+			r.ImageRevision = v
+		case "IMAGE_PAYLOAD":
+			r.ImagePayload = v
 		case "BOARD":
 			r.Board = v
 		case "MODEL":
@@ -131,6 +142,10 @@ func parseReport(text string) (*Report, error) {
 	}
 	// Legacy probes returned the same twelve fields without an engine flag.
 	delete(seen, "NEEDS_ENGINE")
+	delete(seen, "IMAGE_BOARD")
+	delete(seen, "IMAGE_TARGET")
+	delete(seen, "IMAGE_REVISION")
+	delete(seen, "IMAGE_PAYLOAD")
 	if len(seen) != 12 {
 		return nil, errReport
 	}

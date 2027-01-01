@@ -163,6 +163,14 @@ public class InstallerTest {
             assertEquals("192.168.7.1", host);
             assertEquals("fixture-tls", tls);
         }
+        @Implementation protected void finish(String fp,String host,String tls,String board,boolean image) {
+            assertEquals(ReleaseApi.BOARD,board);
+            assertFalse(image);
+            finish(fp,host,tls);
+        }
+        @Implementation protected String board(String fp) {return ReleaseApi.BOARD;}
+        @Implementation protected boolean isImage(String fp) {return false;}
+        @Implementation protected boolean canOpen(String fp,boolean bench) {return fp!=null;}
         @Implementation protected String reveal(String fp) { ownerReads++; return "fixture-key"; }
     }
 
@@ -179,6 +187,7 @@ public class InstallerTest {
     public static class Board {
         @Implementation protected static void __staticInitializer__() {}
         @Implementation protected void __constructor__() {}
+        @Implementation protected String getImageBoard() {return "";}
         @Implementation protected String getModel() { return supported ? "Cudy WR3000S v1" : "Cudy WR3000 v1"; }
         @Implementation protected String getBoard() { return supported ? ReleaseApi.BOARD : "cudy,wr3000-v1"; }
         @Implementation protected String getVersion() { return installed ? "24.10.5" : "25.12.7"; }
@@ -218,6 +227,7 @@ public class InstallerTest {
     }
 
     private static void review(MainActivity activity) throws Exception {
+        activity.selectRouter(ReleaseApi.BOARD,false);
         text(await(activity, "Проверить роутер"), "Проверить роутер").performClick();
         List<TextView> login = await(activity, "Вход в OpenWrt");
         password(login).setText("test-only");
@@ -232,6 +242,7 @@ public class InstallerTest {
     }
 
     private static void quickInstall(MainActivity activity) throws Exception {
+        activity.selectRouter(ReleaseApi.BOARD,false);
         text(await(activity, "Проверить роутер"), "Проверить роутер").performClick();
         List<TextView> login = await(activity, "Вход в OpenWrt");
         assertTrue(login.stream().map(v -> v.getText().toString()).anyMatch(s ->
@@ -445,13 +456,11 @@ public class InstallerTest {
         try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity activity = controller.get();
             quickInstall(activity);
-            List<TextView> failure = await(activity, UNSUPPORTED);
+            List<TextView> failure = await(activity, "Плата или ревизия не совпадает с выбранной моделью. Установка и привязка остановлены.");
             assertNotNull(text(failure, "Cudy WR3000 v1"));
             assertFalse(failure.stream().anyMatch(v -> v.getText().toString().startsWith("Установить")));
-            assertTrue(text(failure, "Назад").performClick());
-            await(activity, "Проверить роутер");
-            assertTrue(calls.contains("check"));
-            assertEquals(List.of("inspect"), calls.stream().filter(c -> !c.equals("check")).toList());
+            assertTrue(text(failure, "К выбору модели").performClick());
+            assertEquals(List.of("inspect"),calls);
             assertTrue(activity.getSharedPreferences("owners-v1", 0).getAll().isEmpty());
             assertNull(shadowOf(activity).getNextStartedActivity());
         }
@@ -478,6 +487,7 @@ public class InstallerTest {
     @Test public void unfinishedPasswordClearedWhenPhoneLocks() throws Exception {
         connectWifi();
         try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            controller.get().selectRouter(ReleaseApi.BOARD,false);
             text(await(controller.get(), "Проверить роутер"), "Проверить роутер").performClick();
             EditText field = password(await(controller.get(), "Вход в OpenWrt"));
             field.setText("test-only");

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"idrug.local/router/internal/imageboard"
 	"io"
 	"io/fs"
 	"os/exec"
@@ -40,7 +41,7 @@ type wifiReader struct {
 // Called under SystemReader.mu. Cache unavailable readings too, so concurrent
 // clients cannot repeatedly start ubus on a busy or unsupported system.
 func (w *wifiReader) sample(root fs.FS, board string, now time.Time) *WiFiStatus {
-	if w.query == nil || (board != "cudy,wr3000s-v1" && board != "cudy,wr3000s-v1-ubootmod") {
+	if w.query == nil || !imageboard.Matches(board) {
 		return nil
 	}
 	if w.last.IsZero() || now.Sub(w.last) >= wifiTTL {
